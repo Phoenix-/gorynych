@@ -15,6 +15,57 @@ internal static class NativeHybridPreview
     static bool Idle(JsonObject state) => Kind(state) == "state_update" && Text(state["state"]) == "idle" &&
         state["background"] is JsonArray { Count: 0 } && state["error"] == null;
 
+    // Once the feed owns ordering, verify any concurrent native work against
+    // the actual subscriber frames. Only one bound text turn is supported.
+    internal static bool Covers(NativeIngress.Cursor start, IReadOnlyList<NativeSessionUpdate> newer,
+        IReadOnlyList<JsonObject> sent, (Guid Connection, string Service, string Native)? binding)
+    {
+        if (newer.Count == 0) return binding == null;
+        if (binding is not { } ids || ids.Connection != start.Connection ||
+            newer.Any(x => x.History || x.SessionId != start.Root || x.OwnerSessionId != null) ||
+            sent.Count != newer.Count + 1 || sent.Count < 5 ||
+            Kind(sent[0]) != "state_update" || Text(sent[0]["state"]) != "running" ||
+            Kind(sent[1]) != "user_message_chunk" || Text(sent[1]["messageId"]) != ids.Service ||
+            !Idle(sent[^1]) || Text(sent[^1]["stopReason"]) != "end_turn") return false;
+
+        int next = 2;
+        bool echoed = false, answered = false;
+        string? replyId = null;
+        foreach (var row in newer)
+        {
+            var patch = row.Update;
+            switch (Kind(patch))
+            {
+                case "user_message_chunk":
+                    if (echoed || answered || Text(patch["messageId"]) != ids.Native ||
+                        patch["content"] is not JsonObject input || Text(input["type"]) != "text" ||
+                        !JsonNode.DeepEquals(patch["content"], sent[1]["content"])) return false;
+                    echoed = true;
+                    continue;
+                case "agent_message_chunk":
+                    if (!echoed || Text(patch["messageId"]) is not { Length: > 0 } id ||
+                        (replyId ??= id) != id || id == ids.Native || id == ids.Service ||
+                        patch["content"] is not JsonObject answer || Text(answer["type"]) != "text") return false;
+                    answered = true;
+                    break;
+                case "state_update":
+                    if (next >= sent.Count || Kind(sent[next]) != "state_update" ||
+                        (next == 2 ? Text(patch["state"]) != "running" : next != sent.Count - 1) ||
+                        patch["background"] is not JsonArray { Count: 0 } || patch["error"] != null ||
+                        Text(patch["state"]) != Text(sent[next]["state"]) ||
+                        Text(patch["stopReason"]) != Text(sent[next]["stopReason"])) return false;
+                    next++;
+                    continue;
+                case "usage_update":
+                case "session_info_update":
+                    break;
+                default: return false;
+            }
+            if (next >= sent.Count || !JsonNode.DeepEquals(V2ClientProjection.Update(row, false), sent[next++])) return false;
+        }
+        return answered && next == sent.Count;
+    }
+
     internal static bool Matches(SessionFeed.HistoricalDialogue old, NativeHostRead.ResumeSample sample)
     {
         var root = old.Checkpoint.Root;
@@ -75,7 +126,11 @@ internal static class NativeHybridPreview
         // A display-only command refresh can abbreviate the original launch.
         if (saved.Take("terminal_update") is not { Count: 4 } display ||
             Text(display["terminalId"]) != tid || Text(display["cwd"]) != cwd ||
-            Text(display["command"]) is not { Length: > 0 } || !Message("agent_message")) return false;
+            Text(display["command"]) is not { Length: > 0 }) return false;
+
+        // Preserve the side of completion on which the answer was published.
+        bool answerLast = !saved.At("agent_message");
+        if (!answerLast && !Message("agent_message")) return false;
 
         var exit = saved.Take("terminal_update");
         if (exit is { Count: 3 } && Text(exit["terminalId"]) == tid &&
@@ -86,12 +141,12 @@ internal static class NativeHybridPreview
             saved.Take("tool_call_update") is not { Count: 4 } end ||
             Text(end["toolCallId"]) != tool || Text(end["name"]) != "exec_command" ||
             Text(end["status"]) != "completed") return false;
-        if (!saved.Done && (saved.Take("terminal_update") is not { Count: 2 } last ||
+        if (saved.At("terminal_update") && (saved.Take("terminal_update") is not { Count: 2 } last ||
             Text(last["terminalId"]) != tid)) return false;
 
-        if (!saved.Done || replay.Take("terminal_update") is not { } introduction ||
+        if (replay.Take("terminal_update") is not { } introduction ||
             replay.Take("tool_call_update") is not { } final || replay.Take("terminal_update") is not { } result ||
-            !replay.Done) return false;
+            (answerLast && !Message("agent_message")) || !saved.Done || !replay.Done) return false;
         var completed = start.DeepClone().AsObject();
         completed["status"] = "completed";
         return Equivalent(terminal, introduction) && Equivalent(completed, final) && Equivalent(exit, result);
@@ -113,6 +168,7 @@ internal static class NativeHybridPreview
     {
         int index;
         internal bool Done => index == rows.Length;
+        internal bool At(string kind) => !Done && Kind(rows[index]) == kind;
         internal JsonObject? Take(string kind) => !Done && Kind(rows[index]) == kind ? rows[index++] : null;
 
         internal bool Message(string role, out string id, out string body)

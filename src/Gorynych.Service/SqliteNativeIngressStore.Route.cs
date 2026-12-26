@@ -16,6 +16,24 @@ internal sealed partial class SqliteNativeIngressStore
 {
     internal readonly record struct Route(Guid Token, Guid? Connection);
 
+    // Diagnostic handoff only. BEGIN IMMEDIATE excludes route changes even
+    // from another process. The callback must never await, write to the wire
+    // or wait for the feed gate. No durable state is changed here.
+    internal bool AdmitSubscriber(NativeScope scope, Guid attachment, Guid connection,
+        SessionFeed.HistoricalDialogue previous, Func<bool> admit)
+    {
+        try
+        {
+            using var db = StorageDatabase.Open(path);
+            using var tx = db.BeginTransaction(deferred: false);
+            using var cmd = ScopedCommand(db, tx, scope);
+            return MayWrite(db, tx, scope, attachment, connection) &&
+                Read(db, tx, scope) == previous.Checkpoint &&
+                MatchesInputs(cmd, new(previous.Digest, null)) && admit();
+        }
+        catch (SqliteException e) { throw new IOException("Cannot verify subscriber route", e); }
+    }
+
     internal Route? ReadRoute(NativeScope scope)
     {
         try

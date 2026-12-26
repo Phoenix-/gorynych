@@ -229,9 +229,57 @@ NativeHybridPreviewRequiresSettledWorkAndFreshRoute exercises a scripted
 restart with distinct tool and terminal IDs, malformed evidence, a new
 receipt, owner revocation and new work during output.
 
-## Same-connection handoff on a quiet root
+## Concurrent delivery on the active diagnostic subscriber
 
-The current NativeHybridNextTurnLive keeps the regular opener to warm the
+NativeHybridConcurrentLive uses the same opt-in environment as
+NativeHybridNextTurnLive. Both use a preopened Codex root and a fresh
+diagnostic ACP v2 connection. The test pauses that connection after its
+first history frame. An ordinary client asks for the random word from
+Steer and receives the entire answer before the pause ends. After resume
+returns the newly attached client asks a different question for the same
+word. Early prompts on the joining connection are refused.
+
+The feed registers a bounded replay tail between two matching host and
+SQLite reads. Any activity during that validation invalidates the opening.
+Once delivery begins the feed orders concurrent rows. The client receives
+the saved history, one marker, the verified idle suffix and the buffered
+rows. Before admission the writer checks the original replay and suffix
+again. A service-only row can arrive without a native advance. For a
+concurrent native turn the diagnostic requires a single source-bound
+service/native ID pair and compares the delivered text, agent chunks,
+session metadata, usage events and state transitions with the host.
+Only state, empty background and completion are checked for state frames.
+Native quota and usage fields can differ from client state metadata.
+Completion can precede the original final answer only when both histories
+agree. The original tool start still comes from saved history.
+
+At an empty tail the feed samples journal position before reserving SQLite.
+A short BEGIN IMMEDIATE excludes route changes and checks attachment,
+connection, predecessor checkpoint and digest. The local writer lock
+serializes admission with revocation. A nonblocking feed gate attempt and
+a final retirement check protect the transition to ordinary fanout. New
+rows or contention require another pass after releasing the reservation.
+No host RPC, journal read or wire write takes place inside the reservation.
+Overflow, changed receipts or commands, unsupported work, missing evidence
+and stale ownership fail the experiment. Discard a failed connection even
+if it has already received frames.
+
+On codex-acp 2.17.0-gorynych.1 with low effort, one run captured 25 source
+updates (cut 16 plus 9), then 20 history frames, one marker and six suffix
+frames. Both clients saw the same 15 updates for the concurrent turn.
+The joined client received another 15 updates for its own question. Both
+answers matched the word. Each native turn contained 14 updates. Run
+`python tools/Gorynych.JournalProbe/check-native-follow.py DIRECTORY --joined-race`
+on a stopped fixture to compare both turns and journal boundaries.
+
+This is a bounded test for one completed concurrent text turn. There is
+no claim of coverage for partially published turns, multiple prompts,
+recovery after another restart, children or new background work. Ordinary
+resume continues to use the journal.
+
+## Earlier same-connection handoff on a quiet root
+
+At 51e4d70 NativeHybridNextTurnLive kept the regular opener to warm the
 replacement host. A fresh diagnostic ACP v2 client then sends session/resume
 from start and session/prompt on one RPC connection. Only an internal test
 overload supplies the writer. There is no client capability or service flag.

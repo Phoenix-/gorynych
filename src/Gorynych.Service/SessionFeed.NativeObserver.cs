@@ -23,6 +23,28 @@ public sealed partial class AgentHost
             scope.Root == feed.SessionId;
         internal bool OnRoute(JsonRpcConnection rpc) => link.Rpc == rpc && Current() && host.RouteOf(scope.Root) == link;
 
+        internal async Task<IReadOnlyList<NativeSessionUpdate>?> ExtensionAsync(Preview preview, CancellationToken ct)
+        {
+            if (await NativeHostRead.SampleAsync(host, link, scope.Root, ct) is not { } latest ||
+                latest.Next.Connection != preview.Sample.Next.Connection ||
+                latest.Next.Position < preview.Sample.Next.Position || !Owns(latest.Next)) return null;
+            int skip = preview.Sample.Tail.Count;
+            var prefix = latest with { Next = preview.Sample.Next, Tail = latest.Tail.Take(skip).ToArray() };
+            if (!preview.SameAs(new(preview.Previous, prefix))) return null;
+            return latest.Tail.Skip(skip).ToArray();
+        }
+
+        internal Action? BeforeAdmissionForTests { get; set; }
+
+        internal bool Admit(Preview preview, JsonRpcConnection rpc, Func<bool> tryJoin)
+        {
+            BeforeAdmissionForTests?.Invoke();
+            return store.AdmitSubscriber(scope, token, preview.Sample.Next.Connection, preview.Previous, () =>
+            {
+                lock (host.linksGate) return OnRoute(rpc) && tryJoin();
+            });
+        }
+
         internal bool Owns(Observation sample) => sample.Attachment == token && Owns(sample.Next);
         internal bool Owns(NativeIngress.Cursor end) => Current() && end.Root == scope.Root &&
             end.Connection == link.NativeConnectionId && host.RouteOf(scope.Root) == link;
@@ -87,42 +109,18 @@ public sealed partial class AgentHost
 
 internal sealed partial class SessionFeed
 {
-    // Test-only, on an already open root. Use the same gate as ordinary
-    // publication. Any queued row makes the sampled boundary ambiguous.
+    // Only the test server supplies a writer. A failed partial replay cannot
+    // fall back on this connection. The ordinary subscription starts at TryAttach.
     internal async Task<long> AttachSettledAsync(ClientConnection client, AgentHost.NativeWriter writer,
         JsonRpcConnection rpc, CancellationToken ct)
     {
-        static JsonRpcException Refused() => new(JsonRpcException.InternalError,
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(SendTimeout);
+        var position = await NativeObserver.JoinAsync(this, writer, client, rpc, timeout.Token);
+        if (position == null) throw new JsonRpcException(JsonRpcException.InternalError,
             "Unproven diagnostic resume boundary. Discard this connection.");
-        bool Quiet() => !Retired && !AgentTurnRunning && TurnGate.CurrentCount == 1 &&
-            Asking == 0 && PendingRequests == 0 && writer.OnRoute(rpc) && !HasSuccessorInput;
-        var tail = new ReplayTail();
-        await gate.WaitAsync(ct);
-        try
-        {
-            if (!Quiet() || Clients().Contains(client)) throw Refused();
-            lock (clientsGate) replayTails.Add(client, tail);
-        }
-        finally { gate.Release(); }
-
-        try
-        {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(SendTimeout);
-            var position = -1L;
-            bool Join()
-            {
-                // Invoked under gate after the second host and SQLite read.
-                if (!Quiet() || tail.Overflowed || !tail.IsEmpty || tail.CommandsChanged) return false;
-                position = Journal.LastPosition;
-                Attach(client);
-                lock (clientsGate) replayTails.Remove(client);
-                return true;
-            }
-            if (!await NativeObserver.JoinAsync(this, writer, client, Join, timeout.Token)) throw Refused();
-            return position;
-        }
-        finally { lock (clientsGate) replayTails.Remove(client); }
+        StopIdle();
+        return position.Value;
     }
 
     // A witness for exactly one output, never a seed for the ordinary feed.
@@ -160,16 +158,128 @@ internal sealed partial class SessionFeed
 
         // One disposable output. No registration, durable continuation or
         // reusable publication position, even when every write succeeds.
-        internal Task<bool> PreviewSettledAsync(CancellationToken ct) => PreviewAsync(null, ct);
+        internal Task<bool> PreviewSettledAsync(CancellationToken ct) => PreviewAsync(ct);
 
         NativeObserver(SessionFeed feed, AgentHost.NativeWriter writer, ClientConnection target) =>
             (this.feed, this.writer, this.target) = (feed, writer, target);
 
-        internal static Task<bool> JoinAsync(SessionFeed feed, AgentHost.NativeWriter writer, ClientConnection client,
-            Func<bool> join, CancellationToken ct) =>
-            new NativeObserver(feed, writer, client).PreviewAsync(join, ct);
+        internal static Task<long?> JoinAsync(SessionFeed feed, AgentHost.NativeWriter writer, ClientConnection client,
+            JsonRpcConnection rpc, CancellationToken ct) =>
+            new NativeObserver(feed, writer, client).JoinAsync(rpc, ct);
 
-        async Task<bool> PreviewAsync(Func<bool>? join, CancellationToken ct)
+        async Task<long?> JoinAsync(JsonRpcConnection rpc, CancellationToken ct)
+        {
+            if (!await ReadyAsync(writer, ct) || await writer.ReadPreviewAsync(ct) is not { } preview) return null;
+            var tail = new ReplayTail();
+            bool Owns() => !tail.Overflowed && !target.Rpc.IsClosed && !feed.Retired &&
+                writer.OnRoute(rpc) && Interlocked.Read(ref feed.nativeReceiptVersion) == 0;
+            bool Quiet() => Owns() && !feed.HasSuccessorInput && !feed.AgentTurnRunning &&
+                feed.TurnGate.CurrentCount == 1 && feed.Asking == 0 && feed.PendingRequests == 0;
+            await feed.gate.WaitAsync(ct);
+            try
+            {
+                if (!Quiet() || feed.Clients().Contains(target)) return null;
+                lock (feed.clientsGate) feed.replayTails.Add(target, tail);
+            }
+            finally { feed.gate.Release(); }
+
+            try
+            {
+                // Refuse ambiguous overlap before the first frame. From this
+                // point onwards the feed alone orders live events for this client.
+                if (await writer.ReadPreviewAsync(ct) is not { } again || !preview.SameAs(again)) return null;
+                await feed.gate.WaitAsync(ct);
+                try { if (!Quiet() || !tail.IsEmpty || tail.CommandsChanged) return null; }
+                finally { feed.gate.Release(); }
+                using var interrupt = ct.Register(() => { _ = target.Rpc.DisposeAsync().AsTask(); });
+                if (!await PrefixAsync(Owns, preview, ct)) return null;
+
+                List<JsonObject> delivered = [];
+                long deliveredBytes = 0;
+                target.DiagnosticFrame = frame => delivered.Add(frame);
+
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    ReplayRow? row;
+                    (Guid Connection, string Service, string Native)? binding;
+                    long position = 0;
+                    await feed.gate.WaitAsync(ct);
+                    try
+                    {
+                        if (!Owns() || tail.CommandsChanged) return null;
+                        binding = tail.Binding;
+                        row = tail.IsEmpty ? null : tail.Take();
+                        if (row == null) position = feed.Journal.LastPosition;
+                    }
+                    finally { feed.gate.Release(); }
+                    if (row != null)
+                    {
+                        deliveredBytes += row.Bytes;
+                        if (deliveredBytes > ReplayTailMaxBytes || delivered.Count >= ReplayTailMaxRows ||
+                            !await DeliverAsync(row, Owns)) return null;
+                        continue;
+                    }
+                    var extension = await writer.ExtensionAsync(preview, ct);
+                    if (extension == null) return null;
+                    bool covered = NativeHybridPreview.Covers(preview.Sample.Next, extension, delivered, binding);
+
+                    // Pin the SQLite route, then the local writer. Never wait
+                    // for the feed gate with either held. Retry on new rows.
+                    bool retry = false;
+                    bool TryJoin()
+                    {
+                        if (!feed.gate.TryEnter()) return retry = true;
+                        try
+                        {
+                            if (!Owns() || tail.CommandsChanged || ct.IsCancellationRequested) return false;
+                            if (!tail.IsEmpty || binding != tail.Binding) return retry = true;
+                            if (!covered) return false;
+                            lock (feed.clientsGate)
+                            {
+                                if (!Owns() || !feed.TryAttach(target)) return false;
+                                feed.replayTails.Remove(target);
+                            }
+                            return true;
+                        }
+                        finally { feed.gate.Release(); }
+                    }
+                    if (!writer.Admit(preview, rpc, TryJoin)) return null;
+                    if (!retry) return position;
+                }
+            }
+            finally
+            {
+                target.DiagnosticFrame = null;
+                lock (feed.clientsGate) feed.replayTails.Remove(target);
+            }
+        }
+
+        async Task<bool> DeliverAsync(ReplayRow row, Func<bool> owns)
+        {
+            if (row.History || row.NativeTarget != null && row.NativeTarget != feed.SessionId) return false;
+            if (row.NonIdleOnly && !target.HasNonIdleV2State(feed.SessionId)) return true;
+            var patch = JsonNode.Parse(row.Model ?? row.Update)!.AsObject();
+            if (SubagentRouting.SessionOf(patch) != null || SubagentRouting.Announcement(patch) != null ||
+                UpdateMetadata.Text(patch["sessionUpdate"]) is "subagent_update" or "replay_complete") return false;
+            if (row.NativeTarget != null) return await SendAsync(owns, feed.SessionId, patch, false);
+            return await feed.SendV2UpdateAsync(target, row.Model == null
+                ? new JournalUpdateFormat.Writer().Encode(patch) : patch, observerOwns: owns);
+        }
+
+        async Task<bool> PrefixAsync(Func<bool> owns, AgentHost.NativeWriter.Preview preview, CancellationToken ct)
+        {
+            if (!await ReplayAsync(owns, preview.Previous, ct)) return false;
+            foreach (var row in preview.Sample.Tail)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (V2ClientProjection.Update(row, false) is not { } patch ||
+                    !await SendAsync(owns, row.SessionId, patch, false)) return false;
+            }
+            return true;
+        }
+
+        async Task<bool> PreviewAsync(CancellationToken ct)
         {
             await serial.WaitAsync(ct);
             try
@@ -180,20 +290,13 @@ internal sealed partial class SessionFeed
                 if (!await ReadyAsync(writer, ct) || !Owns()) return false;
                 outputSealed = true; // Seal the connection before the first possible write.
                 using var interrupt = ct.Register(() => { _ = target.Rpc.DisposeAsync().AsTask(); });
-                if (!await ReplayAsync(Owns, preview.Previous, ct)) return false;
-                foreach (var row in preview.Sample.Tail)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    if (V2ClientProjection.Update(row, false) is not { } patch ||
-                        !await SendAsync(Owns, row.SessionId, patch, false)) return false;
-                }
+                if (!await PrefixAsync(Owns, preview, ct)) return false;
                 if (await writer.ReadPreviewAsync(ct) is not { } after || !preview.SameAs(after)) return false;
                 await feed.gate.WaitAsync(ct);
                 try
                 {
                     ct.ThrowIfCancellationRequested();
-                    return !feed.Retired && !target.Rpc.IsClosed && Owns() && !feed.HasSuccessorInput &&
-                        (join == null || join());
+                    return !feed.Retired && !target.Rpc.IsClosed && Owns() && !feed.HasSuccessorInput;
                 }
                 finally { feed.gate.Release(); }
             }

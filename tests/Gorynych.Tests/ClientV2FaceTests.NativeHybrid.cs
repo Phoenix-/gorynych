@@ -23,14 +23,15 @@ public sealed partial class ClientV2FaceTests
     };
 
     static async Task ResumeHybridAsync(V2Wire wire, string root, string cwd, SessionFeed.HistoricalDialogue old,
-        IReadOnlyList<NativeSessionUpdate> tail, CancellationToken ct)
+        IReadOnlyList<NativeSessionUpdate> tail, CancellationToken ct, bool concurrent = false)
     {
         await wire.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, HybridRequest(root, cwd), ct);
         var expected = old.History.Select(x => x.Patch)
             .Append(new JsonObject { ["sessionUpdate"] = "replay_complete" })
             .Concat(tail.Select(row => V2ClientProjection.Update(row, false))).ToArray();
         var rows = wire.RoutedRows.ToArray();
-        Assert.AreEqual(expected.Length, rows.Length);
+        if (!concurrent) Assert.AreEqual(expected.Length, rows.Length);
+        else Assert.IsTrue(rows.Length > expected.Length);
         for (int i = 0; i < expected.Length; i++)
         {
             Assert.AreEqual(root, rows[i].SessionId);
@@ -39,11 +40,44 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    public void NativeHybridConcurrentTurnRequiresBindingAndFullDelivery()
+    {
+        var connection = Guid.NewGuid();
+        var cursor = new NativeIngress.Cursor(connection, Session, 10);
+        var running = JsonNode.Parse(HybridIdle.Replace("idle", "running"))!.AsObject();
+        var idle = JsonNode.Parse(HybridIdle)!.AsObject();
+        idle["stopReason"] = "end_turn";
+        var reply = UserChunk("reply", "answer");
+        reply["sessionUpdate"] = "agent_message_chunk";
+        NativeSessionUpdate[] input = [new(Session, null, running), new(Session, null, UserChunk("native", "same")),
+            new(Session, null, reply), new(Session, null, idle)];
+        JsonObject[] sent = [running, UserChunk("service", "same"), running, reply, idle];
+        var binding = (connection, "service", "native");
+        Assert.IsTrue(NativeHybridPreview.Covers(cursor, input, sent, binding));
+        Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, sent, null));
+        Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, sent, (Guid.NewGuid(), "service", "native")));
+        Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, sent, (connection, "other", "native")));
+        Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, sent, (connection, "service", "other")));
+        Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, sent[..^1], binding));
+        Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, [.. sent, idle], binding));
+        Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, [running, sent[1], running, reply, running], binding));
+        input[2] = input[2] with { SessionId = "child" };
+        Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, sent, binding));
+        input[2] = new(Session, null, JsonNode.Parse(HybridStart)!.AsObject());
+        Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, sent, binding));
+    }
+
+    [TestMethod]
     [DataRow("join")]
+    [DataRow("join-last-token")]
+    [DataRow("join-last-local")]
+    [DataRow("join-last-retire")]
+    [DataRow("join-last-input")]
     [DataRow("join-input")]
     [DataRow("join-tail")]
     [DataRow("join-receipt")]
     [DataRow("join-route")]
+    [DataRow("join-missing")]
     [DataRow("join-new-work")]
     [DataRow("receipt")]
     [DataRow("route")]
@@ -181,7 +215,27 @@ public sealed partial class ClientV2FaceTests
                         release.Wait(ct);
                     }
                     await using var joined = await ConnectAsync(service, 2, ct, agent: scope.Adapter, diagnostic: writer, trace: Trace);
-                    var opening = ResumeHybridAsync(joined, Session, Path.GetTempPath(), old, preview.Sample.Tail, ct);
+                    var concurrent = change is "join-input" or "join-tail" or "join-last-input";
+                    bool admissionReached = false;
+                    writer.BeforeAdmissionForTests = () =>
+                    {
+                        writer.BeforeAdmissionForTests = null;
+                        admissionReached = true;
+                        switch (change)
+                        {
+                            case "join-last-token":
+                                var other = new SqliteNativeIngressStore(path);
+                                var route = other.ReadRoute(scope)!.Value;
+                                Assert.AreEqual(NativeCommitResult.Committed, other.ChangeRoute(new(scope, route.Token, route.Connection)));
+                                break;
+                            case "join-last-local": _ = writer.DisposeAsync(); break;
+                            case "join-last-retire": feed.Retire(); break;
+                            case "join-last-input":
+                                feed.PublishAsync(UserChunk("local", "new"), null, () => { }, serviceInput: true).GetAwaiter().GetResult();
+                                break;
+                        }
+                    };
+                    var opening = ResumeHybridAsync(joined, Session, Path.GetTempPath(), old, preview.Sample.Tail, ct, concurrent);
                     try
                     {
                         await await Task.WhenAny(first.Task, opening).WaitAsync(ct);
@@ -196,14 +250,22 @@ public sealed partial class ClientV2FaceTests
                             case "join-tail": await feed.PublishAsync(JsonNode.Parse(Chunk("agent", "late", "late"))!.AsObject(), null, () => { }); break;
                             case "join-receipt": feed.NativeReceiptChanged(); break;
                             case "join-route": _ = writer.DisposeAsync(); break;
+                            case "join-missing":
+                                await feed.PublishAsync(UserChunk("local", "new"), null, () => { }, serviceInput: true);
+                                goto case "join-new-work";
                             case "join-new-work": ingress.Append(new(Session, null, JsonNode.Parse(HybridStart)!.AsObject())); break;
                         }
                     }
                     finally { release.Set(); }
-                    if (change == "join")
+                    if (change == "join" || concurrent)
                     {
                         await opening;
                         Assert.AreEqual(before + 1, feed.Clients().Length);
+                        if (concurrent)
+                        {
+                            var extra = joined.Rows.Skip(old.History.Count + 1 + preview.Sample.Tail.Count).Single();
+                            Assert.AreEqual(change == "join-tail" ? "late" : "new", (string?)extra["content"]?["text"]);
+                        }
                         int offset = joined.Rows.Count;
                         var accepted = await joined.Rpc.SendRequestAsync("session/prompt", Prompt("next", Session), ct);
                         while (!joined.Rows.Skip(offset).Any(x => x["stopReason"] != null)) await Task.Delay(10, ct);
@@ -219,11 +281,12 @@ public sealed partial class ClientV2FaceTests
                     {
                         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => opening);
                         Assert.IsTrue(count > 0);
-                        Assert.AreEqual(before, feed.Clients().Length);
+                        Assert.AreEqual(change == "join-last-retire" ? 0 : before, feed.Clients().Length);
                         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => joined.Rpc.SendRequestAsync(
                             "session/prompt", Prompt("next", Session), ct));
                         Assert.AreEqual(1, prompts);
                     }
+                    if (change.StartsWith("join-last-", StringComparison.Ordinal)) Assert.IsTrue(admissionReached);
                     Assert.AreEqual(1, steers);
                     Assert.IsNull(store.ReadContinuation(scope));
                     Assert.AreEqual(old.Checkpoint, store.ReadCheckpoint(scope));
@@ -265,6 +328,14 @@ public sealed partial class ClientV2FaceTests
     static void CheckHybridRejections(SessionFeed.HistoricalDialogue old, NativeHostRead.ResumeSample sample)
     {
         Assert.IsTrue(NativeHybridPreview.Matches(old, sample));
+        var answerLast = old with { History = old.History.OrderBy(x => (string?)x.Patch["messageId"] == "b").ToArray() };
+        var later = sample with { Replay = sample.Replay with
+        {
+            History = sample.Replay.History.OrderBy(x => (string?)x.Update["messageId"] == "b").ToArray()
+        } };
+        Assert.IsTrue(NativeHybridPreview.Matches(answerLast, later));
+        Assert.IsFalse(NativeHybridPreview.Matches(old, later));
+        Assert.IsFalse(NativeHybridPreview.Matches(answerLast, sample));
         void Reject(Func<JsonObject, bool> select, Action<JsonObject> mutate)
         {
             var row = sample.Replay.History.First(x => select(x.Update));

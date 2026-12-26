@@ -24,6 +24,7 @@ internal sealed partial class SessionFeed
         readonly Queue<ReplayRow> rows = new();
         long bytes;
         public volatile bool Overflowed;
+        public (Guid Connection, string Service, string Native)? Binding;
         public bool CommandsChanged { get; set; }
         public bool IsEmpty => rows.Count == 0;
 

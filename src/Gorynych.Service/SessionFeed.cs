@@ -1150,16 +1150,21 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// <summary>Attaches a client and notifies outstanding requests.</summary>
     public void Attach(ClientConnection client)
     {
+        if (TryAttach(client)) StopIdle();
+    }
+
+    bool TryAttach(ClientConnection client)
+    {
         lock (clientsGate)
         {
-            if (retired) return;
+            if (retired) return false;
             clients.Remove(client);
             clients.Add(client);
             CancelDiscardAfterClose();
             if (attachments.TryAdd(client, new object())) ClientsChanged();
+            client.Hold(SessionId);
+            return true;
         }
-        client.Hold(SessionId);
-        StopIdle();
     }
 
     /// <summary>Detaches for an explicit close and, if this was the last client, atomically requests its discard generation.</summary>
@@ -2331,22 +2336,23 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     }
 
     async Task<bool> SendV2UpdateAsync(ClientConnection client, JsonObject row, bool history = false, bool snapshot = false,
-        string? target = null, JsonRpcConnection.NotificationBatch? batch = null, HashSet<string>? replayed = null)
+        string? target = null, JsonRpcConnection.NotificationBatch? batch = null, HashSet<string>? replayed = null,
+        Func<bool>? observerOwns = null)
     {
         target = SubagentRouting.SessionOf(row) ?? target ?? SessionId;
         if (target != SessionId && client.Subagents.RootOf(target) != SessionId) return true;
         if (!history && target == SessionId && UpdateMetadata.Text(row["sessionUpdate"]) != "state_update" &&
             JournalUpdateFormat.TurnState(row) is { } companion &&
-            !await SendV2UpdateAsync(client, companion, batch: batch))
+            !await SendV2UpdateAsync(client, companion, batch: batch, observerOwns: observerOwns))
             return false;
         foreach (var terminal in V2ClientProjection.Terminals(row))
-            if (!await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(terminal, target), batch)) return false;
+            if (observerOwns?.Invoke() == false || !await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(terminal, target), batch)) return false;
         var update = V2ClientProjection.Update(row, history);
         if (update is null) return true;
         if (target != SessionId && UpdateMetadata.Text(update["sessionUpdate"]) == "state_update" &&
             row["_meta"]?[GorynychProtocol.MetaBackgroundKnown] is JsonArray known)
             SetKnownV2Background(update, known.DeepClone().AsArray());
-        return await SendProjectedV2Async(client, update, target, history, snapshot, batch, native: false, replayed);
+        return await SendProjectedV2Async(client, update, target, history, snapshot, batch, native: false, replayed, observerOwns);
     }
 
     internal async Task PublishNativeEntityAsync(string target, JsonObject entity, NativePublication? publication = null)
@@ -2400,10 +2406,15 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     {
         // One projection can emit an introduction, terminal headers and a state.
         // Recheck the isolated writer at each frame, without holding locks over I/O.
-        Task<bool> SendFrameAsync(JsonObject patch, string session) =>
-            observerOwns != null && !observerOwns()
-                ? Task.FromResult(false)
-                : SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(patch, session), batch);
+        Task<bool> SendFrameAsync(JsonObject patch, string session)
+        {
+            if (observerOwns != null)
+            {
+                if (!observerOwns()) return Task.FromResult(false);
+                client.DiagnosticFrame?.Invoke(patch);
+            }
+            return SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(patch, session), batch);
+        }
 
         if (UpdateMetadata.Text(update["sessionUpdate"]) == "tool_call_content_chunk" &&
             update["content"] is JsonObject block && UpdateMetadata.Text(block["type"]) == "session" &&

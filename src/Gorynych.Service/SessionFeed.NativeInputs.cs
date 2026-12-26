@@ -22,6 +22,19 @@ internal sealed partial class SessionFeed
                 Published(barrier);
                 return;
             }
+            // The one-turn handoff has no continuous publication chain.
+            // Retain its exact host binding only until this subscriber joins.
+            lock (clientsGate)
+                foreach (var (client, tail) in replayTails)
+                {
+                    if (client.DiagnosticWriter == null) continue;
+                    if (route == null || tail.Binding != null ||
+                        !Guid.TryParseExact(UpdateMetadata.Text(binding["connection"]), "D", out var connection) ||
+                        UpdateMetadata.Text(binding["serviceId"]) is not { Length: > 0 and <= 256 } service ||
+                        UpdateMetadata.Text(binding["nativeId"]) is not { Length: > 0 and <= 256 } source)
+                        tail.Overflowed = true;
+                    else tail.Binding = (connection, service, source);
+                }
             if (nativeFrontier is null) return;
             var index = Array.FindIndex(nativeInputs, x => !x.Steer && x.Id == UpdateMetadata.Text(binding["serviceId"]));
             if (!ReferenceEquals(route, nativeFrontier.Route) || index < 0 ||

@@ -13,6 +13,7 @@ internal sealed class ClientConnection
 {
     internal AgentHost.NativeWriter? DiagnosticWriter { get; init; }
     internal int DiagnosticResumeStarted;
+    internal Action<JsonObject>? DiagnosticFrame;
     readonly Conductor conductor;
 
     public ClientConnection(Conductor conductor, JsonRpcConnection rpc)

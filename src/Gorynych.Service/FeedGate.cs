@@ -12,6 +12,15 @@ internal sealed class FeedGate(string sessionId)
     TimeSpan waited;
     string operation = "";
 
+    internal bool TryEnter([CallerMemberName] string caller = "")
+    {
+        if (!semaphore.Wait(0)) return false;
+        waited = TimeSpan.Zero;
+        operation = caller;
+        acquired = Stopwatch.GetTimestamp();
+        return true;
+    }
+
     internal async Task WaitAsync(CancellationToken cancellationToken = default,
         [CallerMemberName] string caller = "")
     {

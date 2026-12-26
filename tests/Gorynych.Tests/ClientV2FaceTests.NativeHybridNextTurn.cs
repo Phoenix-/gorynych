@@ -11,7 +11,12 @@ public sealed partial class ClientV2FaceTests
 {
     // Preview is read-only. Only the ordinary ACP client submits the next turn.
     [TestMethod, TestCategory("Live"), DoNotParallelize]
-    public async Task NativeHybridNextTurnLive()
+    public Task NativeHybridNextTurnLive() => NextTurnAsync(false);
+
+    [TestMethod, TestCategory("Live"), DoNotParallelize]
+    public Task NativeHybridConcurrentLive() => NextTurnAsync(true);
+
+    static async Task NextTurnAsync(bool concurrent)
     {
         if (Environment.GetEnvironmentVariable("GORYNYCH_LIVE") != "1" ||
             Environment.GetEnvironmentVariable("GORYNYCH_CODEX_DIALOGUE_ENTRY") is not { Length: > 0 } entry)
@@ -82,14 +87,35 @@ public sealed partial class ClientV2FaceTests
             await CheckHybridWireAsync(writer, original, suffix.Updates, ct, dir);
             var journal = Directory.GetFiles(Path.Combine(dir, "journal"), "*.jsonl").Single();
             File.Copy(journal, Path.Combine(dir, "journal-before.jsonl"));
-            await using var client = await ConnectAsync(service, 2, ct, agent: name, diagnostic: writer);
-            await ResumeHybridAsync(client, root, cwd, original, suffix.Updates, ct);
-            Save("joined", client.Rows);
-            var offset = client.RoutedRows.Count;
+            using var release = new ManualResetEventSlim(!concurrent);
+            var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Trace(string direction, string frame)
+            {
+                if (direction == ">" && frame.Contains(AcpMethods.Client.SessionUpdate) && first.TrySetResult())
+                    release.Wait(ct);
+            }
+            await using var client = await ConnectAsync(service, 2, ct, agent: name, diagnostic: writer, trace: Trace);
+            var opening = ResumeHybridAsync(client, root, cwd, original, suffix.Updates, ct, concurrent);
+            if (concurrent) await await Task.WhenAny(first.Task, opening).WaitAsync(ct);
+            else await opening;
+            var offset = original.History.Count + 1 + suffix.Updates.Count;
+            var otherStart = opener.Rows.Count;
             var seen = observed.Count;
             Assert.AreEqual(suffix.Next, ingress.Read(root).Next);
             const string question = "Return only the test word I asked you to remember. Do not use any tools.";
-            var accepted = await client.Rpc.SendRequestAsync("session/prompt", Prompt(question, root), ct);
+            JsonNode? accepted;
+            try
+            {
+                accepted = await (concurrent ? opener : client).Rpc.SendRequestAsync("session/prompt", Prompt(question, root), ct);
+                if (concurrent)
+                {
+                    while (!opener.Rows.Skip(otherStart).Any(x => x["stopReason"] != null)) await Task.Delay(20, ct);
+                    Save("concurrent", opener.Rows.Skip(otherStart));
+                }
+            }
+            finally { release.Set(); }
+            await opening;
+            Save("joined", client.Rows.Take(offset));
             Assert.IsNotNull(accepted?["messageId"]);
             while (!client.RoutedRows.Skip(offset).Any(x =>
                 (string?)x.Update["state"] == "idle" && x.Update["stopReason"] != null))
@@ -120,6 +146,34 @@ public sealed partial class ClientV2FaceTests
                 Assert.AreEqual(nonce, string.Concat(answer.Select(x => (string?)x["content"]?["text"])).Trim());
                 Assert.IsFalse(rows.Any(x => x["toolCallId"] != null || (string?)x["sessionUpdate"] == "replay_complete"));
                 Assert.AreEqual("end_turn", (string?)rows.Single(x => x["stopReason"] != null)["stopReason"]);
+            }
+            if (concurrent)
+            {
+                File.Copy(journal, Path.Combine(dir, "journal-after.jsonl"));
+                var regular = opener.Rows.Skip(otherStart).ToArray();
+                Assert.AreEqual(regular.Length, wire.Length);
+                for (int i = 0; i < regular.Length; i++)
+                    Assert.IsTrue(JsonNode.DeepEquals(regular[i], wire[i].Update), $"Concurrent frame {i}");
+                int finalStart = client.Rows.Count, nativeStart = observed.Count;
+                const string again = "Repeat that same test word once more. Just the word, no tools.";
+                var receipt = await client.Rpc.SendRequestAsync("session/prompt", Prompt(again, root), ct);
+                while (!client.Rows.Skip(finalStart).Any(x => x["stopReason"] != null)) await Task.Delay(20, ct);
+                var final = client.Rows.Skip(finalStart).ToArray();
+                var raw = observed.Skip(nativeStart).Select(x => x.Update).ToArray();
+                Save("final-live", final);
+                Save("final-source", raw);
+                Assert.AreNotEqual((string?)accepted["messageId"], (string?)receipt!["messageId"]);
+                foreach (var rows in new[] { final, raw })
+                {
+                    var user = rows.Single(x => (string?)x["sessionUpdate"] == "user_message_chunk");
+                    if (rows == final) Assert.AreEqual((string?)receipt["messageId"], (string?)user["messageId"]);
+                    Assert.AreEqual(again, (string?)user["content"]?["text"]);
+                    Assert.AreEqual(nonce, string.Concat(rows.Where(x => (string?)x["sessionUpdate"] == "agent_message_chunk")
+                        .Select(x => (string?)x["content"]?["text"])).Trim());
+                    Assert.AreEqual("end_turn", (string?)rows.Single(x => x["stopReason"] != null)["stopReason"]);
+                }
+                Assert.AreEqual(1, client.Rows.Count(x => (string?)x["sessionUpdate"] == "replay_complete"));
+                Console.WriteLine($"Final turn matched, source={raw.Length}, client={final.Length}");
             }
             await using var stale = new ObserverWire(writer);
             await stale.InitializeAsync(ct);
