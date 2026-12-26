@@ -199,10 +199,12 @@ def hybrid_preview(history, translated, resume, live, suffix):
     require(transcript(translated) == transcript(resume), "different conversation")
     require([role for role, _, _ in messages(translated)] ==
             ["user_message", "agent_message"] * 2, "unexpected message roles")
-    require([p["sessionUpdate"] for p in resume[-3:]] ==
-            ["terminal_update", "tool_call_update", "terminal_update"] and
-            all(p["sessionUpdate"].startswith(("user_message", "agent_message")) for p in resume[:-3]),
+    work = [i for i, p in enumerate(resume) if not p["sessionUpdate"].startswith(("user_message", "agent_message"))]
+    require(len(work) == 3 and work == list(range(work[0], work[0] + 3)) and
+            [resume[i]["sessionUpdate"] for i in work] == ["terminal_update", "tool_call_update", "terminal_update"],
             "unexpected replay work sequence")
+    saved_order = order(history)
+    require(order(resume) == [s for s in saved_order if s != "in_progress"], "completion order changed")
     require(compare_execution(translated, translated, resume)[0] == "matched", "unverified execution")
     terminal = execution(history)[0][1]
     # A capabilities-only patch also projects to an ID-only update. Only the
@@ -236,14 +238,14 @@ def verify_wire(db, frames, wire):
                 "unexpected durable continuation")
 
 
-def verify_next(before, after, source, live, history):
+def verify_next(before, after, source, live, history, prior=()):
     same("journal prefix", before, after[:len(before)])
     def message_rows(rows):
         return [r for r in rows if r["sessionUpdate"] in ("user_message_chunk", "agent_message_chunk")]
 
     # One explicit later prompt. Neither the empty observer nor the sealed
     # preview is a witness for delivery of this turn.
-    old_ids = {p["messageId"] for p in history if "messageId" in p}
+    old_ids = {p["messageId"] for rows in (history, prior) for p in rows if "messageId" in p}
     for rows in (source, live):
         require(not any("toolCallId" in p or p["sessionUpdate"] == "replay_complete" for p in rows),
                 "unexpected work or repeated history")
@@ -267,10 +269,20 @@ def verify_next(before, after, source, live, history):
     require(word not in prior_reply, "challenge already appeared in an assistant answer")
     for seq in chunks:
         require("".join(p["content"]["text"] for p in seq[1:]).strip() == word, "recall mismatch")
-    print("next turn matched across adapter, ordinary client and journal")
+    return client[0]["content"]
 
 
-def audit(directory, db, tool_steer, preview=False, wire=False, next_turn=False):
+def verify_joined_turns(before, middle, after, history, resume, source, live, concurrent,
+                        final_source, final_live):
+    # Compare every projected frame, including states. Native and service user
+    # IDs may differ, but neither identity may reappear in the subsequent turn.
+    same("concurrent delivery", concurrent, live)
+    first = verify_next(before, middle, source, live, history, resume)
+    second = verify_next(middle, after, final_source, final_live, history, resume + source + live)
+    require(first != second, "expected two distinct questions")
+
+
+def audit(directory, db, tool_steer, preview=False, wire=False, next_turn=False, race=False):
     history, resume, suffix, observer = [lines(directory / (name + ".jsonl"))
                                         for name in ("history", "resume", "suffix", "observer")]
     require(history and resume and suffix, "missing history, resume or suffix")
@@ -316,10 +328,18 @@ def audit(directory, db, tool_steer, preview=False, wire=False, next_turn=False)
                 verify_wire(db, frames, lines(directory / "hybrid.jsonl"))
             if next_turn:
                 joined = directory / "joined.jsonl"
-                if joined.exists():
+                if race or joined.exists():
                     same("joined subscriber", frames, lines(joined))
-                verify_next(entries, lines(journal[0]), lines(directory / "next-source.jsonl"),
-                            lines(directory / "next-live.jsonl"), history)
+                source = lines(directory / "next-source.jsonl")
+                live = lines(directory / "next-live.jsonl")
+                if race:
+                    verify_joined_turns(entries, lines(directory / "journal-after.jsonl"), lines(journal[0]),
+                                        history, resume, source, live, lines(directory / "concurrent.jsonl"),
+                                        lines(directory / "final-source.jsonl"), lines(directory / "final-live.jsonl"))
+                    print(f"joined race matched: prefix={len(frames)} concurrent={len(live)} final turn verified")
+                else:
+                    verify_next(entries, lines(journal[0]), source, live, history, resume)
+                    print("next turn matched across adapter, client and journal")
             verdict = "matched isolated hybrid wire" if wire else "offline preview only"
             print(f"{verdict}: history={len(history)} marker=1 suffix={len(suffix)} "
                   f"total={len(frames)}")
@@ -348,13 +368,23 @@ if __name__ == "__main__":
                         help="also require the isolated hybrid.jsonl output and no saved continuation")
     parser.add_argument("--next-turn", action="store_true",
                         help="also verify recall on the ordinary client after the isolated preview")
+    parser.add_argument("--follow", action="store_true",
+                        help="also verify one continuous history and live subscription in following.jsonl")
+    parser.add_argument("--joined-race", action="store_true",
+                        help="require concurrent delivery and a second turn from the joined client")
     args = parser.parse_args()
     try:
         uri = (args.directory / "capture.db").resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as connection:
             connection.execute("BEGIN")
-            wire = args.hybrid_wire or args.next_turn
+            next_turn = args.next_turn or args.follow or args.joined_race
+            wire = args.hybrid_wire or next_turn
             preview = args.hybrid_preview or wire
-            audit(args.directory, connection, args.tool_steer or preview, preview, wire, args.next_turn)
+            frames = audit(args.directory, connection, args.tool_steer or preview, preview, wire, next_turn, args.joined_race)
+            if args.follow:
+                live = lines(args.directory / "next-live.jsonl")
+                following = lines(args.directory / "following.jsonl")
+                same("continuous observer", frames + live, following)
+                print(f"continuous observer matched: prefix={len(frames)} live={len(live)} total={len(following)}")
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
         sys.exit(f"not verified: {error}")

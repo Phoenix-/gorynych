@@ -95,6 +95,41 @@ class ExecutionEvidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check(wire=bad)
 
+    def test_joined_race_requires_distinct_inputs_and_matching_fanout(self):
+        def chunk(role, key, text):
+            return dict(sessionUpdate=role + "_message_chunk", messageId=key,
+                        content=dict(type="text", text=text))
+
+        word = "a123456789"
+        history = [chunk("user", "s", f"Remember the test word {word} for later.")]
+        resume = [dict(history[0], messageId="s-native")]
+        idle = dict(sessionUpdate="state_update", state="idle", stopReason="end_turn")
+        live = [chunk("user", "q1", "Recall?"), chunk("agent", "a1", word), idle]
+        source = [dict(live[0], messageId="n1"), *live[1:]]
+        final = [chunk("user", "q2", "Again?"), chunk("agent", "a2", word), idle]
+        last = [dict(final[0], messageId="n2"), *final[1:]]
+        middle = history + live
+        after = middle + final
+
+        def check(concurrent=live, native=last, client=final, end=after):
+            probe["verify_joined_turns"](history, middle, end, history, resume, source,
+                                         live, concurrent, native, client)
+
+        check()
+        for bad in [live[:-1], live + live, live[::-1], [dict(live[0], messageId="n1"), *live[1:]]]:
+            with self.assertRaises(ValueError):
+                check(concurrent=bad)
+        for key in ["s-native", "q1", "n1", "a1"]:
+            with self.assertRaises(ValueError):
+                check(native=[dict(last[0], messageId=key), *last[1:]])
+        with self.assertRaises(ValueError):
+            check(client=live, native=source, end=middle + live)
+        with self.assertRaises(ValueError):
+            check(end=history + final)
+        repeated = [dict(live[0], messageId="q2"), *final[1:]]
+        with self.assertRaises(ValueError):
+            check(client=repeated, native=[dict(live[0], messageId="n2"), *last[1:]], end=middle + repeated)
+
     def test_isolated_preview(self):
         def message(role, key, *chunks):
             kind = role + "_message"
@@ -106,7 +141,7 @@ class ExecutionEvidence(unittest.TestCase):
         steer = message("user", "s", "steer")
         end = message("agent", "b", "end")
         history = start + message("agent", "a", "wo", "rk") + self.live[:2] + steer + self.live[2:] + end
-        replay = start + message("agent", "a", "work") + steer + end + self.resume
+        replay = start + message("agent", "a", "work") + steer + self.resume + end
         idle = dict(sessionUpdate="state_update", state="idle", background=[])
 
         def preview(rows=replay, live=history, tail=None):
@@ -114,6 +149,8 @@ class ExecutionEvidence(unittest.TestCase):
             return probe["hybrid_preview"](history, history, rows, wire, [idle] if tail is None else tail)
 
         self.assertEqual(preview(), history + [dict(sessionUpdate="replay_complete"), idle])
+        with self.assertRaises(ValueError):
+            preview(rows=start + message("agent", "a", "work") + steer + end + self.resume)
         header = dict(sessionUpdate="terminal_update", terminalId="tty")
         active = dict(idle, background=[dict(type="terminal", terminalId="tty")])
         self.assertEqual(preview(live=history + [header, active]), preview())
