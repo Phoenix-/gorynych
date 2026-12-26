@@ -180,7 +180,7 @@ client. Each answer has 16 KiB of ASCII text. The ingress window is
 service IDs against all 256 prompt responses.
 
 The timer covers AppendTurnAsync, including host RPC, validation,
-SQLite append and full readback. It excludes prompt generation. Managed
+SQLite append and, in the original implementation, full readback. It excludes prompt generation. Managed
 bytes are process-wide allocations across the asynchronous operation.
 Each run reports the upper median over the last 32 turns at each
 checkpoint. The table gives the median of three runs per version on
@@ -197,6 +197,37 @@ with 763d02e under the same test. Run order was old/new/new/old/old/new.
 At 256 turns the three times ranged from 84.47 to 96.66 ms before
 and 75.89 to 172.81 ms after. The allocation reduction was consistent.
 The timing ranges overlap, so the data cannot establish a reliable
-latency improvement. Runtime still requests the whole resume sample
-and rereads the full saved prefix after each commit. The SQLite results
-above cover only a portion of that work.
+latency improvement. Both versions in this comparison requested the
+whole resume sample and reread the full saved prefix after each commit.
+
+### Returning the committed digest
+
+AppendTurnAsync now takes the digest of the serialized row directly
+from AppendHybrid. The transaction verifies the predecessor, requires
+one turn insert and one head update or insert, and rejects additional
+row changes during those writes. A new digest is returned after commit.
+An exact retry receives the stored digest only after verifying the
+prefix and matching the original request. A failed operation does not
+advance the collector. No additional full read follows success.
+
+This digest identifies the collector's own write. Another writer may
+advance immediately afterwards. The next append still compares the
+expected digest and attachment inside the transaction. Reopening a
+session still validates the full prefix and the replacement replay.
+
+Using the same scripted benchmark, a fresh baseline on 3e94425 and
+three runs with direct digest return gave these results. The new column
+is the median of the three upper medians over the last 32 turns.
+
+| Turns | Runtime ms baseline / new | Allocated MB baseline / new |
+| ---: | ---: | ---: |
+| 64 | 42.87 / 24.95 | 26.35 / 21.16 |
+| 128 | 43.99 / 29.28 | 55.99 / 45.88 |
+| 192 | 63.31 / 43.31 | 95.28 / 80.60 |
+| 256 | 84.85 / 57.28 | 117.39 / 96.78 |
+
+At 256 turns the three new times ranged from 53.09 to 58.49 ms.
+Each run independently reopened SQLite and checked all 256 IDs in
+order. These timings describe one machine and scripted workload.
+Host RPC still returns the complete resume sample, and the warm SQLite
+path still hashes the stored rows. Both costs grow with history.

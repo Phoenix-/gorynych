@@ -38,18 +38,22 @@ public sealed class NativeHybridPrefixTests
         var pair = Open().ReadHybrid(scope)!;
         var route = new NativeRouteChange(scope, Open().ReadRoute(scope)?.Token, pair.First.After.Connection);
         Assert.AreEqual(NativeCommitResult.Committed, Open().ChangeRoute(route));
+        string? receipt = null;
         NativeCommitResult Save(string? digest, HybridTurn turn) =>
-            Open().AppendHybrid(scope, route.Token, pair.Preview, digest, turn);
+            Open().AppendHybrid(scope, route.Token, pair.Preview, digest, null, turn, out receipt);
         HybridPrefix Read() => Open().ReadHybridPrefix(scope)!;
         Assert.IsNull(Read());
         Assert.AreEqual(NativeCommitResult.Conflict, Save(null, pair.Second));
         Assert.AreEqual(NativeCommitResult.Committed, Save(null, pair.First));
         var one = Read();
+        Assert.AreEqual(one.Digest, receipt);
         Assert.AreEqual(1, one.Turns.Length);
         Assert.AreEqual(pair.First.Binding, one.Turns[0].Binding);
         Assert.AreEqual(NativeCommitResult.Unchanged, Save(null, pair.First));
+        Assert.AreEqual(one.Digest, receipt);
         Assert.AreEqual(NativeCommitResult.Conflict, Save(null, pair.Second));
         Assert.AreEqual(NativeCommitResult.Conflict, Save(one.Digest, pair.First));
+        Assert.IsNull(receipt);
         Assert.AreEqual(NativeCommitResult.Conflict, Save(one.Digest,
             pair.Second with { After = pair.First.After }));
         Execute("""
@@ -57,7 +61,17 @@ public sealed class NativeHybridPrefixTests
             """);
         Assert.ThrowsExactly<IOException>(() => Save(one.Digest, pair.Second));
         Assert.AreEqual(one.Digest, Read().Digest);
+        Assert.IsNull(receipt);
         Execute("DROP TRIGGER fail");
+        Execute("""
+            CREATE TRIGGER rewrite AFTER UPDATE ON native_hybrid_heads BEGIN
+                UPDATE native_hybrid_turns SET payload=zeroblob(length(payload)) WHERE ordinal=1;
+            END;
+            """);
+        Assert.ThrowsExactly<InvalidDataException>(() => Save(one.Digest, pair.Second));
+        Assert.IsNull(receipt);
+        Assert.AreEqual(one.Digest, Read().Digest);
+        Execute("DROP TRIGGER rewrite");
         Assert.AreEqual(NativeCommitResult.Committed, Save(one.Digest, pair.Second));
         Assert.AreEqual(NativeCommitResult.Unchanged, Save(one.Digest, pair.Second));
         Assert.AreEqual(NativeCommitResult.Conflict, Save(null, pair.First));
@@ -180,7 +194,9 @@ public sealed class NativeHybridPrefixTests
             var turn = Repeat(last, i);
             turn = turn with { After = next, End = next with { Position = next.Position + turn.Source.Length },
                 Binding = (next.Connection, turn.Binding.Service, turn.Binding.Native) };
-            NativeCommitResult Start() => Open().AppendHybridSegment(scope, token, preview, current.Digest, last.End, turn);
+            string? segmentDigest = null;
+            NativeCommitResult Start() => Open().AppendHybrid(scope, token, preview, current.Digest, last.End, turn,
+                out segmentDigest);
             Assert.AreEqual(NativeCommitResult.Conflict, Open().AppendHybrid(scope, token, preview, current.Digest, turn));
             Assert.AreEqual(NativeCommitResult.Conflict, Open().AppendHybridSegment(scope, token, preview,
                 current.Digest, last.After, turn));
@@ -190,8 +206,10 @@ public sealed class NativeHybridPrefixTests
                 current.Digest, last.End, turn));
             Assert.AreEqual(current.Digest, Open().ReadHybridPrefix(scope)!.Digest);
             Assert.AreEqual(NativeCommitResult.Committed, Start());
-            Assert.AreEqual(NativeCommitResult.Unchanged, Start());
             var first = Open().ReadHybridPrefix(scope)!;
+            Assert.AreEqual(first.Digest, segmentDigest);
+            Assert.AreEqual(NativeCommitResult.Unchanged, Start());
+            Assert.AreEqual(first.Digest, segmentDigest);
             Assert.IsTrue(first.Preview.SameAs(two.Preview));
             Assert.IsTrue(first.LatestPreview.SameAs(preview));
             var following = Repeat(turn, i + 1);

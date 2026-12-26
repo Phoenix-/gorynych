@@ -104,15 +104,10 @@ internal sealed partial class SessionFeed
                     return NativeCommitResult.Conflict;
 
                 ct.ThrowIfCancellationRequested();
-                var result = PreviousEnd is { } previous
-                    ? store.AppendHybridSegment(scope, token, Preview, Predecessor!, previous, turn)
-                    : store.AppendHybrid(scope, token, Preview, Predecessor, turn);
+                var result = store.AppendHybrid(scope, token, Preview, Predecessor, PreviousEnd, turn, out var digest);
                 if (result is not (NativeCommitResult.Committed or NativeCommitResult.Unchanged)) return result;
-
-                // Read back the actual head digest. Another advance, even a
-                // valid one, cannot authorize this collector to skip a turn.
-                if (store.ReadHybridPrefix(scope) is not { } saved || saved.Turns[^1].End != turn.End ||
-                    !saved.LatestPreview.SameAs(Preview)) return NativeCommitResult.Conflict;
+                // Pin our own predecessor. A concurrent advance must fail the next CAS.
+                if (digest == null) throw new InvalidDataException("Missing hybrid commit digest");
                 lock (frames)
                 {
                     if (initial == null)
@@ -122,7 +117,7 @@ internal sealed partial class SessionFeed
                         binding = null;
                         remaining = ReplayTailMaxBytes;
                     }
-                    Predecessor = saved.Digest;
+                    Predecessor = digest;
                     PreviousEnd = null;
                     committed = proof;
                     end = turn.End;

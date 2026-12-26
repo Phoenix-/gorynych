@@ -140,11 +140,11 @@ internal sealed partial class SqliteNativeIngressStore
 
     internal NativeCommitResult AppendHybrid(NativeScope scope, Guid attachment, Preview preview,
         string? expectedDigest, HybridTurn turn) =>
-        AppendHybridCore(scope, attachment, preview, expectedDigest, null, turn);
+        AppendHybrid(scope, attachment, preview, expectedDigest, null, turn, out _);
 
     internal NativeCommitResult AppendHybridSegment(NativeScope scope, Guid attachment, Preview preview,
         string expectedDigest, Cursor previousEnd, HybridTurn turn) =>
-        AppendHybridCore(scope, attachment, preview, expectedDigest, previousEnd, turn);
+        AppendHybrid(scope, attachment, preview, expectedDigest, previousEnd, turn, out _);
 
     static bool VerifiedRestart(HybridPrefix saved, NativeHostRead.ResumeSample sample) =>
         sample is { Replay.History.Count: > 0, Tail.Count: > 0 } &&
@@ -156,9 +156,11 @@ internal sealed partial class SqliteNativeIngressStore
         saved.Turns.All(x => x.End.Connection != sample.Next.Connection) &&
         NativeHybridPreview.MatchesRestart(saved, sample);
 
-    NativeCommitResult AppendHybridCore(NativeScope scope, Guid attachment, Preview preview,
-        string? expectedDigest, Cursor? previousEnd, HybridTurn turn)
+    // The returned digest identifies this exact write, never a later writer's head.
+    internal NativeCommitResult AppendHybrid(NativeScope scope, Guid attachment, Preview preview,
+        string? expectedDigest, Cursor? previousEnd, HybridTurn turn, out string? committedDigest)
     {
+        committedDigest = null;
         if (scope.Adapter != "codex-acp" || attachment == Guid.Empty) return NativeCommitResult.Conflict;
         var prior = preview.Previous;
         var entry = new HybridEntry(scope, attachment, prior.Checkpoint, prior.Digest,
@@ -195,7 +197,10 @@ internal sealed partial class SqliteNativeIngressStore
                 // Check it before rejecting reuse of a connection or attachment.
                 if (saved != null && saved.Attachment == attachment && saved.Previous == expectedDigest &&
                     saved.Prefix.Digest == digest && saved.Prefix.LatestPreview.SameAs(preview))
+                {
+                    committedDigest = saved.Prefix.Digest;
                     return NativeCommitResult.Unchanged;
+                }
                 if (saved?.Prefix.Digest != expectedDigest) return NativeCommitResult.Conflict;
 
                 if (previousEnd != null)
@@ -230,6 +235,10 @@ internal sealed partial class SqliteNativeIngressStore
                     """;
                 cmd.ExecuteNonQuery();
             }
+            // The verified prefix must survive the two writes unchanged. Reject
+            // trigger side effects before accounting for unrelated archive eviction.
+            cmd.CommandText = "SELECT total_changes()";
+            var changes = (long)cmd.ExecuteScalar()!;
             cmd.Parameters.AddWithValue("$i", hashes.Count + 1);
             cmd.Parameters.AddWithValue("$bytes", bytes);
             cmd.CommandText = "INSERT INTO native_hybrid_turns(adapter,root,ordinal,payload) VALUES($a,$r,$i,$bytes)";
@@ -240,6 +249,9 @@ internal sealed partial class SqliteNativeIngressStore
                 ON CONFLICT(adapter,root) DO UPDATE SET ordinal=$i,digest=$digest
                 """;
             WriteSingleRow(cmd);
+            cmd.CommandText = "SELECT total_changes()";
+            if ((long)cmd.ExecuteScalar()! - changes != 2)
+                throw new InvalidDataException("Unexpected change while appending hybrid turn");
             FinishGrowth(db, tx, scope, before);
             hashes.Add(digest);
             var nextHint = hashes.Count <= 4096 && ids.All(id => id is { Length: <= 256 })
@@ -247,6 +259,7 @@ internal sealed partial class SqliteNativeIngressStore
                     hashes.ToArray(), ids) : null;
             tx.Commit();
             verifiedAppend = nextHint;
+            committedDigest = digest;
             return NativeCommitResult.Committed;
         }
         catch (JsonException e) { throw new InvalidDataException("Invalid hybrid entry", e); }
