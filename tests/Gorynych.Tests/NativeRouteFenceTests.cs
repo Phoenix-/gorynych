@@ -58,7 +58,9 @@ public sealed class NativeRouteFenceTests
     }
 
     [TestMethod]
-    public void FailedRotationLeavesCurrentWriterUsableAndCandidateBlocked()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void FailedRotationLeavesCurrentWriterUsableAndCandidateBlocked(bool ignored)
     {
         var path = Database();
         var store = new SqliteNativeIngressStore(path);
@@ -69,11 +71,15 @@ public sealed class NativeRouteFenceTests
         var writer = store.Bind(Scope, current.Token);
         var proposed = new NativeRouteChange(Scope, current.Token, current.Connection);
         using var db = StorageDatabase.Open(path);
-        StorageDatabase.Execute(db, """
+        StorageDatabase.Execute(db, ignored ? """
+            CREATE TRIGGER fault BEFORE UPDATE ON native_routes
+            BEGIN SELECT RAISE(IGNORE); END;
+            """ : """
             CREATE TRIGGER fault AFTER UPDATE ON native_routes
             BEGIN SELECT RAISE(ABORT,'rotation fault'); END;
             """);
-        Assert.ThrowsExactly<IOException>(() => store.ChangeRoute(proposed));
+        if (ignored) Assert.ThrowsExactly<InvalidDataException>(() => store.ChangeRoute(proposed));
+        else Assert.ThrowsExactly<IOException>(() => store.ChangeRoute(proposed));
         var reopened = new SqliteNativeIngressStore(path);
         Assert.AreEqual(current.Token, reopened.ReadRoute(Scope)?.Token);
         var candidate = reopened.Bind(Scope, proposed.Token);

@@ -65,7 +65,7 @@ internal sealed partial class SqliteNativeIngressStore
             cmd.Parameters.AddWithValue("$r", change.Scope.Root);
             cmd.Parameters.AddWithValue("$t", change.Token.ToString("D"));
             cmd.Parameters.AddWithValue("$c", (object?)change.Connection?.ToString("D") ?? DBNull.Value);
-            cmd.ExecuteNonQuery();
+            WriteSingleRow(cmd);
             // Always allow revocation, including after a budget reduction.
             UpdateReservation(db, tx, change);
             tx.Commit();
