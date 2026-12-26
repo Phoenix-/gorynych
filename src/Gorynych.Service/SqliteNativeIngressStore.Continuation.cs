@@ -82,6 +82,17 @@ internal sealed partial class SqliteNativeIngressStore
             next.Position < marker.Position || next.Position - marker.Position < proof.Count ||
             proof.Count < sample.Delta.Count)
             return NativeCommitResult.Conflict;
+        int skip = proof.Count - sample.Delta.Count;
+        if (skip == 0)
+        {
+            if (sample.PreviousEnd != null || sample.PreviousPrefix != null)
+                return NativeCommitResult.Conflict;
+        }
+        else if (sample.PreviousEnd is not { } end || sample.PreviousPrefix?.Count != skip ||
+            end.Connection != next.Connection || end.Root != next.Root || end.Position < marker.Position ||
+            end.Position - marker.Position < skip || next.Position - end.Position < sample.Delta.Count)
+            return NativeCommitResult.Conflict;
+
         var delta = sample.Delta.Select(r => r with { Update = r.Update.DeepClone().AsObject() }).ToArray();
         var state = sample.CurrentState.DeepClone();
         try
@@ -93,11 +104,25 @@ internal sealed partial class SqliteNativeIngressStore
             using var cmd = ScopedCommand(db, tx, scope);
             if (!MatchesInputs(cmd, new(sample.Previous.Digest, null))) return NativeCommitResult.Conflict;
             var old = LoadSuffix(cmd, previous, sample.Previous.Digest);
-            int skip = proof.Count - delta.Length;
             if (old != null && (old.Marker != marker || old.Batch.Next.Position > next.Position ||
                 old.Batch.Updates.Count > proof.Count || old.Attachment != sample.Attachment && skip != 0))
                 return NativeCommitResult.Conflict;
-            if (skip > (old?.Batch.Updates.Count ?? 0)) return NativeCommitResult.Gap;
+            if (skip != 0)
+            {
+                if (old == null) return NativeCommitResult.Gap;
+                // Empty advances change the end even when every row is identical.
+                // A lost reply can only be acknowledged after checking both the
+                // claimed starting prefix and the entire result below.
+                if (next == old.Batch.Next)
+                {
+                    if (skip > old.Batch.Updates.Count ||
+                        NativeRangeProof.Create(marker.Position, sample.PreviousEnd!.Value,
+                            old.Batch.Updates.Take(skip).ToArray()) != sample.PreviousPrefix)
+                        return NativeCommitResult.Conflict;
+                }
+                else if (sample.PreviousEnd != old.Batch.Next || sample.PreviousPrefix != old.Batch.Proof)
+                    return NativeCommitResult.Conflict;
+            }
 
             // Replaying the same delta after a lost response must also
             // reproduce the saved prefix. Preserve repeated equal chunks.
@@ -108,11 +133,16 @@ internal sealed partial class SqliteNativeIngressStore
             if (old != null)
             {
                 var count = old.Batch.Updates.Count;
-                if (proof.Count - count > next.Position - old.Batch.Next.Position ||
-                    NativeRangeProof.Create(marker.Position, old.Batch.Next, rows[..count]) != old.Batch.Proof)
+                if (next == old.Batch.Next)
+                {
+                    if (proof != old.Batch.Proof) return NativeCommitResult.Conflict;
+                    if (old.Attachment == sample.Attachment) return NativeCommitResult.Unchanged;
+                }
+                // A growing delta uses the verified stored rows directly.
+                // A full sample must independently reproduce that prefix.
+                else if (skip == 0 && (proof.Count - count > next.Position - old.Batch.Next.Position ||
+                    NativeRangeProof.Create(marker.Position, old.Batch.Next, rows[..count]) != old.Batch.Proof))
                     return NativeCommitResult.Conflict;
-                if (next == old.Batch.Next && old.Attachment == sample.Attachment)
-                    return NativeCommitResult.Unchanged;
             }
 
             var before = BeforeGrowth(db, tx);

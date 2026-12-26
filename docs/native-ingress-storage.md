@@ -119,14 +119,19 @@ complete observed suffix. The suffix uses the existing host range codec.
 The capture checkpoint, graph and published inputs remain unchanged.
 
 Inside one write transaction, check route ownership and the predecessor
-revision even for retries. Reconstruct the full suffix from the retained
-rows and the supplied delta using the new proof count. Verify the old
-prefix at its old end and the entire new range at its new end. Preserve
-identical chunks and empty advances. A retry of the same end and rows on
-the same attachment returns Unchanged. Overlapping samples can extend the
-saved prefix. This checks monotonic extension without requiring the caller
-to name the exact previous end. A new attachment on the same connection
-must supply the full suffix. Changed markers and other successor GUIDs
+revision even for retries. Each delta names the exact previous end and
+range proof. Both must match the saved suffix before growth, even after
+an empty advance. The previous count plus the delta length must equal
+the new proof count. Reconstruct the entire suffix and verify the result,
+preserving identical chunks.
+
+After a lost reply, a retry on the same attachment can return Unchanged
+at the saved end. Verify the claimed starting proof against the retained
+rows and the entire result against the saved proof. This exception never
+permits growth. A full sample omits both previous fields and reproduces
+the whole saved prefix at its old end. A new attachment on the same
+connection requires a full sample.
+Changed markers and other successor GUIDs
 require separate reconciliation. No implicit reset is available.
 
 `ReadContinuation` verifies the predecessor and the saved suffix together

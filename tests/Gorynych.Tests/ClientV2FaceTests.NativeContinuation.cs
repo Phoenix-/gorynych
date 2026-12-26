@@ -25,11 +25,15 @@ public sealed partial class ClientV2FaceTests
             ["sessionUpdate"] = "agent_message_chunk", ["messageId"] = "late",
             ["content"] = new JsonObject { ["type"] = "text", ["text"] = text }
         });
-        Observation Sample(long end, int skip, params NativeSessionUpdate[] rows)
+        Observation Sample(long end, Observation? prior, params NativeSessionUpdate[] rows)
         {
             var next = marker with { Position = end };
             return new(previous, marker, next, route.Token, NativeRangeProof.Create(3, next, rows),
-                rows[skip..], idle.Update);
+                rows[(prior?.Prefix.Count ?? 0)..], idle.Update)
+            {
+                PreviousEnd = prior?.Next,
+                PreviousPrefix = prior?.Prefix,
+            };
         }
         void Sql(string sql)
         {
@@ -51,8 +55,8 @@ public sealed partial class ClientV2FaceTests
         }
 
         Assert.IsNull(store.ReadContinuation(scope));
-        var first = Sample(5, 0, idle, Chunk("a"));
-        var more = Sample(6, 2, idle, Chunk("a"), Chunk("a"));
+        var first = Sample(5, null, idle, Chunk("a"));
+        var more = Sample(6, first, idle, Chunk("a"), Chunk("a"));
         Assert.AreEqual(NativeCommitResult.Gap, store.CommitContinuation(scope, more));
         Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, first));
         Check(5, 2);
@@ -60,17 +64,41 @@ public sealed partial class ClientV2FaceTests
         Assert.ThrowsExactly<IOException>(() => store.CommitContinuation(scope, more));
         Sql("DROP TRIGGER fail_suffix");
         Assert.ThrowsExactly<SqliteNativeIngressStore.CapacityExceededException>(() =>
-            store.CommitContinuation(scope, Sample(6, 2, idle, Chunk("a"), Chunk(new string('x', 1100000)))));
+            store.CommitContinuation(scope, Sample(6, first, idle, Chunk("a"), Chunk(new string('x', 1100000)))));
         Check(5, 2);
         Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, more));
         Assert.AreEqual(NativeCommitResult.Unchanged, BudgetStore(path).CommitContinuation(scope, more));
         Assert.AreEqual(NativeCommitResult.Conflict, store.CommitContinuation(scope, first));
         Assert.AreEqual(NativeCommitResult.Conflict,
-            store.CommitContinuation(scope, Sample(7, 0, idle, Chunk("b"), Chunk("a"))));
+            store.CommitContinuation(scope, Sample(7, null, idle, Chunk("b"), Chunk("a"))));
         Assert.AreEqual(NativeCommitResult.Conflict, store.CommitContinuation(scope, more with { Delta = [Chunk("b")] }));
-        var empty = Sample(10, 3, idle, Chunk("a"), Chunk("a"));
+        var empty = Sample(10, more, idle, Chunk("a"), Chunk("a"));
         Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, empty));
         Assert.AreEqual(NativeCommitResult.Unchanged, store.CommitContinuation(scope, empty));
+        // A competing reader sampled from position 6. The saved row count
+        // still matches after the empty advance to 10, but its cursor is stale.
+        var stale = Sample(11, more, idle, Chunk("a"), Chunk("a"), Chunk("a"));
+        var other = BudgetStore(path);
+        Assert.AreEqual(NativeCommitResult.Conflict, other.CommitContinuation(scope, stale));
+        Assert.AreEqual(NativeCommitResult.Conflict, other.CommitContinuation(scope,
+            Sample(12, more, idle, Chunk("a"), Chunk("a"))));
+        var fresh = Sample(11, empty, idle, Chunk("a"), Chunk("a"), Chunk("a"));
+        void Reject(Observation candidate) =>
+            Assert.AreEqual(NativeCommitResult.Conflict, other.CommitContinuation(scope, candidate));
+        Reject(Sample(10, first, idle, Chunk("a"), Chunk("b")));
+        Reject(Sample(12, first, idle, Chunk("a"), Chunk("a"), Chunk("a")));
+        Reject(Sample(11, null, idle, Chunk("a"), Chunk("a")) with
+        {
+            PreviousEnd = empty.Next, PreviousPrefix = empty.Prefix
+        });
+        Reject(fresh with { PreviousEnd = null });
+        Reject(fresh with { PreviousPrefix = null });
+        Reject(fresh with { PreviousEnd = null, PreviousPrefix = null });
+        Reject(fresh with { PreviousPrefix = more.Prefix });
+        Reject(fresh with { PreviousEnd = more.Next });
+        Reject(fresh with { PreviousPrefix = empty.Prefix with { Count = 2 } });
+        Reject(empty with { PreviousPrefix = more.Prefix with { Digest = "wrong" } });
+        Check(10, 3);
         Sql("UPDATE native_dialogue_v1 SET digest='changed'");
         Assert.AreEqual(previous.Checkpoint, store.ReadCheckpoint(scope));
         Assert.AreEqual(NativeCommitResult.Conflict, store.CommitContinuation(scope, empty));
@@ -87,15 +115,18 @@ public sealed partial class ClientV2FaceTests
         Assert.AreEqual(NativeCommitResult.Committed, store.ChangeRoute(renewed));
         Assert.AreEqual(NativeCommitResult.Conflict, store.CommitContinuation(scope, empty));
         Assert.AreEqual(NativeCommitResult.Conflict, store.CommitContinuation(scope, empty with { Attachment = renewed.Token }));
-        var full = Sample(10, 0, idle, Chunk("a"), Chunk("a")) with { Attachment = renewed.Token };
+        var full = Sample(10, null, idle, Chunk("a"), Chunk("a")) with { Attachment = renewed.Token };
         Assert.AreEqual(NativeCommitResult.Conflict, store.CommitContinuation(scope, full with
         {
             Previous = previous with { Digest = "obsolete" }
         }));
         Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, full));
+        var growth = fresh with { Attachment = renewed.Token };
+        Assert.AreEqual(NativeCommitResult.Committed, other.CommitContinuation(scope, growth));
+        Assert.AreEqual(NativeCommitResult.Unchanged, store.CommitContinuation(scope, growth));
         Assert.AreEqual(NativeCommitResult.Committed, store.ChangeRoute(new(scope, renewed.Token, null)));
-        Assert.AreEqual(NativeCommitResult.Conflict, store.CommitContinuation(scope, full));
-        Check(10, 3);
+        Assert.AreEqual(NativeCommitResult.Conflict, store.CommitContinuation(scope, growth));
+        Check(11, 4);
         Sql("UPDATE native_continuations SET suffix=replace(suffix,'late','fake')");
         Assert.IsNull(BudgetStore(path).ReadContinuation(scope));
         Assert.AreEqual(previous.Digest, SessionFeed.ReadDialogue(scope, BudgetStore(path))!.Digest);
