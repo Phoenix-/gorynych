@@ -426,3 +426,28 @@ upstream acceptance, repeat with the ordinary adapter and the upstream reply
 as the source of the ID. Loss before that reply must remain uncertain without
 automatic resend. Loss on the client side after that reply must preserve the
 accepted ID on a subsequent native open.
+
+## Adapter-issued IDs on a dedicated host
+
+`TransitColdHostLive` uses the stock Codex ACP entry specified by
+`GORYNYCH_TRANSIT_CODEX_ENTRY` with `GORYNYCH_LIVE=1` and the proposed-ID
+experiment disabled. It creates a native session and spends two prompts.
+Each pass starts a fresh AdapterHost and process. The test speaks v2 directly
+through that host, using the single-request TransitAttempt and a fresh
+SessionFeed for each prompt. The normal Conductor and UpstreamV2Adapter
+translation path do not participate. The test reads replay at the host link.
+
+With codex-acp 2.17.0-gorynych.1 the first caller received the adapter ID.
+The second caller disconnected after publication and before receiving
+its response. Each live echo carried the ID from the corresponding adapter
+reply. On two cold resumes, the native history before replay_complete
+contained the expected IDs, roles, text and ordering, including the second
+input on the final read. The second answer reproduced the first code word.
+No service database, journal or identity map was supplied on resume.
+The three processes saw one, one and zero prompts and no Steer.
+
+This demonstrates recoverability after completed native turns and downstream
+response loss. It does not show durability immediately at acknowledgement,
+prove provider consumption, or settle a lost upstream reply. The test waits
+for idle before stopping each process. The ordinary service still publishes
+early. Its client fanout and cancellation need separate integration checks.

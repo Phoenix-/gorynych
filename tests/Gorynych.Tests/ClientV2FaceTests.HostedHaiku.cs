@@ -16,7 +16,10 @@ public sealed partial class ClientV2FaceTests
     {
         public string Name => name;
         public string DisplayName => Name;
-        public Task<AgentInstance> StartAsync(CancellationToken ct)
+        public async Task<AgentInstance> StartAsync(CancellationToken ct) =>
+            UpstreamV2Adapter.Project(await StartNativeAsync(ct), Name, relaySteering: true, ingress: ingress, observeNative: observe, observeBinding: binding);
+
+        internal Task<AgentInstance> StartNativeAsync(CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
             var start = new ProcessStartInfo("node")
@@ -38,7 +41,7 @@ public sealed partial class ClientV2FaceTests
                     await exited;
                     process.Dispose();
                 });
-            return Task.FromResult(UpstreamV2Adapter.Project(native, Name, relaySteering: true, ingress: ingress, observeNative: observe, observeBinding: binding));
+            return Task.FromResult(native);
         }
     }
 
