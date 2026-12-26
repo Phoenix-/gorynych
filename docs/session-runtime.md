@@ -601,14 +601,58 @@ A later checkpoint, missing record or inconsistent content returns no
 dialogue. The checksum detects accidental inconsistency and does not
 authenticate the database. A save is a historical prefix even when its
 native cursor still matches. Service-only publication may have continued
-since then. There is no automatic save on dispatch or crash recovery of
-inputs after the last save.
+since then. Dispatch never waits for a dialogue snapshot. Inputs after
+the last successful save can be missing.
 
 The multi-block fixture revokes the writer and starts a fresh test process
 with only the capture directory. It compares reconstructed message IDs,
 block order and tool states against the original client trace. This reader
 has no live subscription, dispatch or retry authority. Ordinary resume,
 journal retention, coordination receipts and the capture loop are unchanged.
+
+### Automatic checkpoints in the isolated writer
+
+[The experimental loop](../src/Gorynych.Service/AgentHost.NativeDialogue.cs)
+is selected only by supplying a dialogue feed to NativeWriter.RunAsync.
+ArmDialogueAsync can associate a fresh route before its first prompt. Zero
+is the predecessor of the first frame and cannot establish a history by
+itself. The loop needs a fresh scope and a complete host cut. Existing
+checkpoints, gaps, unverified sources and ownership conflicts stop this
+attempt. There is no production flag for this mode.
+
+Start the digest chain with the verified base digest. Each committed range
+extends it with SHA-256 over the previous and next fixed-width ASCII hex
+digests, including empty advances. The v2/ input digest binds the adapter,
+chain and frozen input JSON. Cold read recomputes the chain during range
+verification and validates the projection and echo joins before returning
+anything. The explicit v1 digest remains readable. A writer never needs to
+read back the full native graph per poll. A changed input array or a late
+native Steer receipt invalidates the bounded serialized input cache even
+without a new native position. Updating the digest still writes the bounded
+input row. All database work stays outside the publication gate.
+
+Usage, session information and command inventories occupy stream positions
+but do not count as conversation entities. The last root state is returned
+separately as historical evidence, including background references. It
+does not establish that a process still runs after restart.
+
+[Crash tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeDialogueCrash.cs)
+terminate an isolated producer process at six checkpoints. Before the
+prompt acknowledgement there is no complete dialogue. A running tool and
+its background reference survive. A sent Steer or an injected response
+before receipt commit stays uncertain on keyed retry. After commit the
+same ID is returned without resending. If the patch transaction commits
+but writing the inputs fails, the old input digest cannot authorize the
+advanced graph. A separate service-only update can still be absent from a
+matching historical prefix. Retry decisions always use coordination data.
+
+[Live tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeDialogueLive.cs)
+run only with GORYNYCH_LIVE=1 and the selected local adapter entry point
+(GORYNYCH_CLAUDE_PROCESSING_ENTRY or GORYNYCH_CODEX_DIALOGUE_ENTRY).
+They exercise a timed shell tool, insert-only steering and final idle,
+compare client messages and tool/terminal patches, and check the ID-only
+terminal introductions immediately before background state separately.
+The tests use disposable service directories and real provider sessions.
 
 ## Evidence of steering consumption (#207)
 

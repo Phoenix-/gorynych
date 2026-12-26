@@ -1605,8 +1605,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             }
             alreadyPublished |= legacyOnly && !historical;
             var control = nativeFrontier != null && root && !historical && stateSource is null &&
-                UpdateMetadata.Text(update["sessionUpdate"]) == "session_info_update" &&
-                (endingPrompt is not null || update["title"] is JsonValue) &&
+                UpdateMetadata.Text(update["sessionUpdate"]) is "session_info_update" or "usage_update" &&
+                update["_meta"]?["terminal_exit"] is null &&
                 model is not null && V2ClientProjection.Update(model, history: true) is null;
             BufferReplayTail(outgoing, model, except: except, v2: alreadyPublished ? false : null, represented: control);
             foreach (var client in PublishingClients())

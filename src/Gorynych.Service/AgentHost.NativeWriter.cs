@@ -17,7 +17,7 @@ public sealed partial class AgentHost
         conductor.InvalidateBackgroundEvidence(root, link.Rpc);
     }
 
-    internal sealed class NativeWriter : IAsyncDisposable
+    internal sealed partial class NativeWriter : IAsyncDisposable
     {
         readonly AgentHost host;
         readonly NativeScope scope;
@@ -182,7 +182,7 @@ public sealed partial class AgentHost
 
         // Transfer ownership of this attachment to one worker. Never schedule
         // a new pull while another is outstanding or retry a stale decision.
-        internal Task<Stop> RunAsync(TimeSpan interval, TimeSpan timeout, CancellationToken ct, TimeSpan? idleLimit = null)
+        internal Task<Stop> RunAsync(TimeSpan interval, TimeSpan timeout, CancellationToken ct, TimeSpan? idleLimit = null, SessionFeed? dialogue = null)
         {
             ArgumentOutOfRangeException.ThrowIfLessThan(interval, TimeSpan.FromMilliseconds(1));
             ArgumentOutOfRangeException.ThrowIfLessThan(timeout, TimeSpan.FromMilliseconds(1));
@@ -205,7 +205,11 @@ public sealed partial class AgentHost
                         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
                         attempt.CancelAfter(timeout);
                         NativeCommitResult? result;
-                        try { result = await PullAsync(attempt.Token, true); }
+                        try
+                        {
+                            result = dialogue is null ? await PullAsync(attempt.Token, true)
+                                : await PullDialogueAsync(dialogue, attempt.Token);
+                        }
                         catch (OperationCanceledException) when (!ct.IsCancellationRequested && attempt.IsCancellationRequested)
                         {
                             return Stop.Timeout;
