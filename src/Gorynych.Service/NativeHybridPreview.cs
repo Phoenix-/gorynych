@@ -66,10 +66,18 @@ internal static class NativeHybridPreview
     }
 
     // Historical comparison only. Revalidate the old tool and Steer with
-    // the same rules, then require exactly the four subsequent messages.
-    internal static bool MatchesRestart(SqliteNativeIngressStore.HybridSnapshot saved, NativeHostRead.ResumeSample sample)
+    // the same rules, then require every subsequent pair in order.
+    internal static bool MatchesRestart(SqliteNativeIngressStore.HybridSnapshot saved, NativeHostRead.ResumeSample sample) =>
+        MatchesRestart(saved.Preview.Previous, [saved.First, saved.Second], sample);
+
+    internal static bool MatchesRestart(SqliteNativeIngressStore.HybridPrefix saved, NativeHostRead.ResumeSample sample) =>
+        MatchesRestart(saved.Preview.Previous, saved.Turns, sample);
+
+    static bool MatchesRestart(SessionFeed.HistoricalDialogue previous,
+        SqliteNativeIngressStore.HybridTurn[] turns, NativeHostRead.ResumeSample sample)
     {
-        if (sample.Next.Connection == saved.Second.End.Connection ||
+        if (turns.Length == 0 || sample.Next.Connection == Guid.Empty ||
+            turns.Any(turn => turn.End.Connection == sample.Next.Connection) ||
             sample.Replay.History.Any(x => !x.History || x.SessionId != sample.Next.Root || x.OwnerSessionId != null))
             return false;
         int users = 0, split = 0;
@@ -78,11 +86,11 @@ internal static class NativeHybridPreview
             if (Kind(row.Update) == "user_message" && ++users == 3) break;
             split++;
         }
-        if (users != 3 || !Matches(saved.Preview.Previous, sample with
+        if (users != 3 || !Matches(previous, sample with
             { Replay = sample.Replay with { History = sample.Replay.History.Take(split).ToArray() } })) return false;
 
         var rest = new Transcript(sample.Replay.History.Skip(split).Select(x => x.Update).ToArray());
-        foreach (var turn in new[] { saved.First, saved.Second })
+        foreach (var turn in turns)
         {
             if (!Covers(turn.After, turn.Source, turn.Wire, turn.Binding) ||
                 !rest.Message("user_message", out var user, out var question) || user != turn.Binding.Native ||
