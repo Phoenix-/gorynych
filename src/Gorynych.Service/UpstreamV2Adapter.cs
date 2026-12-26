@@ -747,12 +747,20 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             ownerReopening, classifySteerChunk: candidate is not null, carryNative: batch is null))
         {
             // Earlier buffered v1 expansions do not own this input position.
-            var projection = step != null && (item.Native != null ||
+            var projection = step != null && SubagentRouting.Announcement(item.Update) != null
+                ? item with { Native = update.DeepClone().AsObject(), Step = step }
+                : step != null && (item.Native != null ||
                 item.Update["_meta"]?[GorynychProtocol.MetaUpstreamForeground] is JsonObject)
                 ? item with { Step = step } : item;
             if (steering is null) await SendProjectionAsync(id, projection);
             else steering.Enqueue(id, projection, candidate);
         }
+        // The compatibility face carries only the parent inventory. Preserve the
+        // child's own snapshot on the opted-in, numbered native publication path.
+        if (step != null && owner != null && projectSubagents &&
+            UpdateMetadata.Text(update["sessionUpdate"]) == "state_update")
+            await SendProjectionAsync(id, new(new JsonObject { ["sessionUpdate"] = "session_info_update" },
+                null, update.DeepClone().AsObject(), Step: step));
         // A suppressed echo still occupies a position. Keep its barrier behind
         // earlier buffered updates. Only replay preflight may match its payload.
         if (step != null && owner is null && UpdateMetadata.Text(update["sessionUpdate"]) is

@@ -46,8 +46,8 @@ public sealed partial class AgentHost
                         prior.Next, sample.Tail.Take(skip).ToArray())) return null;
             }
 
-            var reserved = old.History.Select(x => UpdateMetadata.Text(x.Patch["messageId"])).ToHashSet();
-            reserved.UnionWith(old.Inputs.Select(x => x.NativeId));
+            var reserved = old.History.Select(x => (x.Target, UpdateMetadata.Text(x.Patch["messageId"]))).ToHashSet();
+            reserved.UnionWith(old.Inputs.Select(x => (scope.Root, x.NativeId)));
             var state = NativeIngress.ReplacementState(sample.Replay, sample.Tail, reserved);
             ct.ThrowIfCancellationRequested();
             if (state == null || !Attached()) return null;
@@ -67,7 +67,6 @@ public sealed partial class AgentHost
         // every block boundary. Service IDs survive in Previous.
         static bool Matches(SessionFeed.HistoricalDialogue old, NativeIngress.ReplaySlice replay)
         {
-            if (old.History.Any(x => x.Target != replay.End.Root)) return false;
             var bindings = new Dictionary<string, string>();
             foreach (var input in old.Inputs)
                 if (input.NativeId is not { Length: > 0 } native || !bindings.TryAdd(input.Id, native)) return false;
@@ -81,7 +80,7 @@ public sealed partial class AgentHost
                 foreach (var patch in stream)
                 {
                     if (patch == null || UpdateMetadata.Text(patch["sessionUpdate"]) is not { } kind) return null;
-                    if (kind is "tool_call_update" or "tool_call_content_chunk" or
+                    if (kind is "subagent_update" or "tool_call_update" or "tool_call_content_chunk" or
                         "terminal_update" or "terminal_output_chunk")
                     {
                         if (blocks?.Count == 0) return null;
@@ -116,9 +115,19 @@ public sealed partial class AgentHost
                 return blocks?.Count == 0 || result.Count == 0 ? null : result;
             }
 
-            return Transcript(old.History.Select(x => x.Patch), bindings) is { } expected &&
-                JsonNode.DeepEquals(expected, Transcript(replay.History.Select(
-                    row => V2ClientProjection.Update(row, history: true)), null));
+            // The producer can interleave child replays differently. Ordering,
+            // message identity and service-to-native bindings are per session.
+            var incoming = replay.History.ToLookup(x => x.SessionId);
+            var saved = old.History.ToLookup(x => x.Target);
+            if (incoming.Count != saved.Count) return false;
+            foreach (var route in saved)
+            {
+                var map = route.Key == replay.End.Root ? bindings : null;
+                if (Transcript(route.Select(x => x.Patch), map) is not { } expected ||
+                    !JsonNode.DeepEquals(expected, Transcript(incoming[route.Key].Select(
+                        row => V2ClientProjection.Update(row, history: true)), null))) return false;
+            }
+            return true;
         }
     }
 }

@@ -13,6 +13,46 @@ internal readonly record struct SpawnToolEvidence(SpawnLink Link, string ParentR
 /// tool response to authorize a spawn, create a relationship or mark a delivery.</summary>
 internal static class RuntimeSpawnLinks
 {
+    // ACP session content is a display reference. Even a single reference
+    // cannot distinguish creation from waiting on an existing child.
+    internal readonly record struct SessionReference(string Root, string Parent, string ToolCallId, string Child);
+
+    internal static SessionReference[] References(SqliteNativeIngressStore.HistoricalContinuation view)
+    {
+        var root = view.Previous.Checkpoint.Root;
+        var parents = new Dictionary<string, string>(StringComparer.Ordinal);
+        var calls = new Dictionary<(string Parent, string Tool), HashSet<string>>();
+        foreach (var (target, patch) in view.Previous.History.Concat(view.Rows.Select(r => (r.SessionId, r.Update))))
+        {
+            if (SubagentRouting.Announcement(patch) is { } child)
+            {
+                parents.Add(child, target);
+                continue;
+            }
+            var kind = UpdateMetadata.Text(patch["sessionUpdate"]);
+            if (kind is not ("tool_call_update" or "tool_call_content_chunk") ||
+                UpdateMetadata.Text(patch["toolCallId"]) is not { } tool ||
+                !patch.TryGetPropertyValue("content", out var content)) continue;
+            var key = (target, tool);
+            if (!calls.TryGetValue(key, out var links)) calls[key] = links = new(StringComparer.Ordinal);
+            void Add(JsonNode? block)
+            {
+                if (block is JsonObject item && UpdateMetadata.Text(item["type"]) == "session" &&
+                    UpdateMetadata.Text(item["sessionId"]) is { } id && parents.GetValueOrDefault(id) == target)
+                    links.Add(id);
+            }
+            if (kind == "tool_call_content_chunk") Add(content);
+            else
+            {
+                links.Clear();
+                if (content is JsonArray blocks)
+                    foreach (var block in blocks) Add(block);
+            }
+        }
+        return calls.SelectMany(call => call.Value.Select(child =>
+            new SessionReference(root, call.Key.Parent, call.Key.Tool, child))).ToArray();
+    }
+
     // The caller must bind a complete producer result to the original creation.
     // Neither replay nor the lossy diagnostic observer can supply that binding.
     internal static SpawnOriginResult Record(SessionStore store, SpawnToolEvidence evidence, string? parentExecutionId = null)

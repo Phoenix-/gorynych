@@ -9,6 +9,16 @@ namespace Gorynych.Tests;
 public sealed partial class ClientV2FaceTests
 {
     [TestMethod]
+    [DataRow("claude-acp", "tree-nested")]
+    [DataRow("codex-acp", "tree-nested")]
+    [DataRow("claude-acp", "tree-root-first")]
+    [DataRow("codex-acp", "tree-child-first")]
+    [DataRow("claude-acp", "tree-early")]
+    [DataRow("codex-acp", "tree-no-state")]
+    [DataRow("claude-acp", "tree-missing")]
+    [DataRow("codex-acp", "tree-duplicate")]
+    [DataRow("claude-acp", "tree-content")]
+    [DataRow("codex-acp", "tree-reference")]
     [DataRow("claude-acp", "standalone")]
     [DataRow("codex-acp", "standalone")]
     [DataRow("claude-acp", "monitor")]
@@ -40,6 +50,7 @@ public sealed partial class ClientV2FaceTests
         const string terminal = """{"sessionUpdate":"terminal_update","terminalId":"term","output":{"data":"AAE="}}""";
         const string tool = """{"sessionUpdate":"tool_call_update","toolCallId":"watch","title":"Monitor","status":"in_progress","content":[]}""";
         const string watching = """{"sessionUpdate":"state_update","state":"idle","background":[{"type":"tool_call","toolCallId":"watch"},{"type":"terminal","terminalId":"term"}]}""";
+        bool tree = scenario.StartsWith("tree-", StringComparison.Ordinal);
         var calls = 0;
         Guid? previous = null;
         string? serviceId = null;
@@ -83,6 +94,11 @@ public sealed partial class ClientV2FaceTests
                             await Emit(rpc, scenario == "bytes" ? terminal.Replace("AAE=", "AAI=") : terminal);
                             await Emit(rpc, scenario == "tool-id" ? tool.Replace("watch", "other") : tool);
                         }
+                        if (tree)
+                        {
+                            await EmitTreeAsync(rpc, scenario, true);
+                            return new JsonObject();
+                        }
                         await Emit(rpc, """{"sessionUpdate":"replay_complete"}""");
                         await Emit(rpc, scenario == "reuse" ? late.Replace("\"messageId\":\"late\"", "\"messageId\":\"a\"") : late);
                         await Emit(rpc, scenario == "monitor" ? watching : idle);
@@ -119,6 +135,7 @@ public sealed partial class ClientV2FaceTests
                     await LinkHarness.Until(() => ingress.Capture(Session)?.Rows.Any(row =>
                         (string?)row.Update["state"] == "running") == true, "native running").WaitAsync(ct);
                     await Emit(rpc, """{"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"type":"text","text":"done"}}""");
+                    if (tree) await EmitTreeAsync(rpc, scenario, false);
                     if (work)
                     {
                         await Emit(rpc, terminal);
@@ -144,9 +161,44 @@ public sealed partial class ClientV2FaceTests
                     }, ct);
                     await using var writer = await AgentHost.NativeWriter.OpenAsync(service.Agent(name), Session, store, previous, ct);
                     Assert.IsNotNull(writer);
-                    Assert.AreEqual(NativeIngress.ResumeCoverage.RootProjection, ingress.InspectResume(Session));
+                    Assert.AreEqual(tree ? NativeIngress.ResumeCoverage.Child : NativeIngress.ResumeCoverage.RootProjection, ingress.InspectResume(Session));
                     var sample = await writer.ObserveReplacementAsync(null, ct);
-                    if (scenario == "standalone")
+                    if (scenario is "tree-root-first" or "tree-child-first" or "tree-nested")
+                    {
+                        Assert.IsNotNull(sample);
+                        Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, sample));
+                        var retained = new SqliteNativeIngressStore(path).ReadContinuation(scope, sample);
+                        Assert.IsNotNull(retained);
+                        Assert.AreEqual("idle", (string?)retained.LastState["state"]);
+                        var links = RuntimeSpawnLinks.References(retained);
+                        Assert.HasCount(scenario == "tree-nested" ? 2 : 1, links);
+                        Assert.Contains(new RuntimeSpawnLinks.SessionReference(Session, Session, "delegate", "child"), links);
+                        Assert.IsNull(service.Store.ReadSpawnOrigin("child"));
+                        if (scenario == "tree-nested")
+                        {
+                            Assert.Contains(new RuntimeSpawnLinks.SessionReference(Session, "child", "delegate", "leaf"), links);
+                            Assert.AreEqual("child", (string?)retained.LastState["background"]![0]!["sessionId"]);
+                            ingress.Append(new("child", Session, JsonNode.Parse(
+                                """{"sessionUpdate":"tool_call_update","toolCallId":"delegate","content":null}""")!.AsObject()));
+                            var cleared = await writer.ObserveReplacementAsync(sample, ct);
+                            Assert.IsNotNull(cleared);
+                            Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, cleared));
+                            Assert.IsNull(store.ReadContinuation(scope, sample));
+                            Assert.AreEqual("child", RuntimeSpawnLinks.References(store.ReadContinuation(scope, cleared)!).Single().Child);
+                            ingress.Append(new("child", Session, JsonNode.Parse(
+                                """{"sessionUpdate":"tool_call_content_chunk","toolCallId":"delegate","content":{"type":"session","sessionId":"leaf"}}""")!.AsObject()));
+                            var restored = await writer.ObserveReplacementAsync(cleared, ct);
+                            Assert.IsNotNull(restored);
+                            Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, restored));
+                            CollectionAssert.AreEquivalent(links, RuntimeSpawnLinks.References(store.ReadContinuation(scope, restored)!));
+                        }
+                        var child = retained.Rows.Single(r => r.SessionId == "child" && r.Update["state"] != null);
+                        Assert.AreEqual(Session, child.OwnerSessionId);
+                        Assert.AreEqual("running", (string?)child.Update["state"]);
+                        Assert.IsFalse(retained.Rows.Any(r => r.History || (string?)r.Update["sessionUpdate"] == "replay_complete"));
+                        Assert.AreEqual(1, retained.Rows.Count(r => (string?)r.Update["messageId"] == "fresh"));
+                    }
+                    else if (scenario == "standalone")
                     {
                         Assert.IsNotNull(sample);
                         Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, sample));
@@ -251,6 +303,51 @@ public sealed partial class ClientV2FaceTests
                 }
             }
             finally { hosts.BreakAll(); }
+        }
+    }
+
+    static async Task EmitTreeAsync(JsonRpcConnection rpc, string scenario, bool replay)
+    {
+        Task Send(string target, string json) => rpc.SendNotificationAsync("session/update",
+            new JsonObject { ["sessionId"] = target, ["update"] = JsonNode.Parse(json) });
+        const string marker = """{"sessionUpdate":"replay_complete"}""";
+        const string association = """{"sessionUpdate":"subagent_update","sessionId":"child","title":"Worker"}""";
+        const string link = """{"sessionUpdate":"tool_call_update","toolCallId":"delegate","status":"completed","content":[{"type":"session","sessionId":"child"}]}""";
+        const string message = """{"sessionUpdate":"agent_message","messageId":"a","content":[{"type":"text","text":"old"}]}""";
+        const string idle = """{"sessionUpdate":"state_update","state":"idle","background":[]}""";
+        const string fresh = """{"sessionUpdate":"agent_message_chunk","messageId":"fresh","content":{"type":"text","text":"new"}}""";
+        if (replay && scenario == "tree-early") await Send("child", message);
+        await Send(Session, association);
+        await Send(Session, replay && scenario == "tree-reference" ? link.Replace("child", "other") : link);
+        if (replay && scenario != "tree-child-first")
+        {
+            await Send(Session, marker);
+            await Send(Session, fresh);
+            await Send(Session, scenario == "tree-nested"
+                ? """{"sessionUpdate":"state_update","state":"idle","background":[{"type":"subagent","sessionId":"child"}]}"""
+                : idle);
+        }
+        await Send("child", replay && scenario == "tree-content" ? message.Replace("old", "changed") : message);
+        if (scenario == "tree-nested")
+        {
+            await Send("child", association.Replace("child", "leaf"));
+            await Send("child", link.Replace("child", "leaf"));
+            if (replay) await Send("leaf", marker);
+            await Send("leaf", idle);
+        }
+        if (!replay)
+        {
+            await Send("child", idle);
+            return;
+        }
+        if (scenario != "tree-missing") await Send("child", marker);
+        if (scenario == "tree-duplicate") await Send("child", marker);
+        if (scenario != "tree-no-state") await Send("child", idle.Replace("idle", "running"));
+        if (scenario == "tree-child-first")
+        {
+            await Send("child", fresh);
+            await Send(Session, marker);
+            await Send(Session, idle);
         }
     }
 

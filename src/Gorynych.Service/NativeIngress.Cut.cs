@@ -18,7 +18,7 @@ internal sealed partial class NativeIngress
     {
         internal readonly List<Entry> Entities = [];
         internal readonly Dictionary<string, Entry> States = new(StringComparer.Ordinal);
-        internal readonly HashSet<string> Routes = new(StringComparer.Ordinal) { root };
+        readonly Dictionary<string, string?> parents = new(StringComparer.Ordinal) { [root] = null };
         readonly Dictionary<(string Session, string Id), string> messages = [];
         readonly Dictionary<(string Session, string Id), bool> terminals = [];
         // A chunk creates a tool, but background requires an explicit update.
@@ -28,13 +28,15 @@ internal sealed partial class NativeIngress
         internal bool HasTerminal(string session, string id) => terminals.ContainsKey((session, id));
         internal bool HasTool(string session, string id) => activeTools.ContainsKey((session, id));
 
-        internal bool Complete => States.Count == Routes.Count &&
+        internal bool Complete => States.Count == parents.Count &&
             States.Values.All(e => BackgroundKnown(e.Session, e.Decode().Update));
 
         bool BackgroundKnown(string session, JsonObject patch) =>
             patch["background"] is JsonArray work && work.All(item =>
                 item is JsonObject reference && (UpdateMetadata.Text(reference["type"]) switch
                 {
+                    "subagent" => UpdateMetadata.Text(reference["sessionId"]) is { Length: > 0 } child &&
+                        parents.GetValueOrDefault(child) == session,
                     "terminal" => UpdateMetadata.Text(reference["terminalId"]) is { Length: > 0 } key &&
                         terminals.TryGetValue((session, key), out var exited) && !exited,
                     "tool_call" => UpdateMetadata.Text(reference["toolCallId"]) is { Length: > 0 } tool &&
@@ -46,6 +48,8 @@ internal sealed partial class NativeIngress
             (UpdateMetadata.Text(block["type"]) switch
             {
                 "content" => TextBlock(block["content"]),
+                "session" => UpdateMetadata.Text(block["sessionId"]) is { Length: > 0 } child &&
+                    parents.GetValueOrDefault(child) == session,
                 "terminal" => UpdateMetadata.Text(block["terminalId"]) is { Length: > 0 } key &&
                     terminals.ContainsKey((session, key)),
                 _ => false
@@ -88,7 +92,7 @@ internal sealed partial class NativeIngress
         internal bool Apply(Entry entry, JsonObject patch, bool opening)
         {
             var id = entry.Session;
-            if (entry.History || !Routes.Contains(id) || (entry.Owner is null) != (id == root)) return false;
+            if (entry.History || !parents.ContainsKey(id) || (entry.Owner is null) != (id == root)) return false;
             var kind = UpdateMetadata.Text(patch["sessionUpdate"]);
             switch (kind)
             {
@@ -124,7 +128,7 @@ internal sealed partial class NativeIngress
                 case "subagent_update":
                     // Before new returns, child notifications cannot yet be routed.
                     if (opening || UpdateMetadata.Text(patch["sessionId"]) is not { Length: > 0 } child ||
-                        !Routes.Add(child) || patch.Any(p => p.Key is not ("sessionUpdate" or "sessionId" or "title")))
+                        !parents.TryAdd(child, id) || patch.Any(p => p.Key is not ("sessionUpdate" or "sessionId" or "title" or "description" or "cwd")))
                         return false;
                     break;
                 case "user_message" or "agent_message" or "agent_thought":
@@ -149,7 +153,7 @@ internal sealed partial class NativeIngress
     // from the matched replay and validate every later state, including the last
     // state after any intervening terminal exits or tool completions.
     internal static JsonObject? ReplacementState(ReplaySlice replay, IReadOnlyList<NativeSessionUpdate> tail,
-        HashSet<string?> reservedMessages)
+        HashSet<(string Target, string? Id)> reservedMessages)
     {
         var root = replay.End.Root;
         var projection = new Projection(root);
@@ -157,25 +161,26 @@ internal sealed partial class NativeIngress
 
         bool Apply(NativeSessionUpdate row, bool history)
         {
-            if (row.SessionId != root || row.OwnerSessionId != null || row.History != history) return false;
+            if (row.OwnerSessionId != (row.SessionId == root ? null : root) || row.History != history) return false;
             var patch = row.Update;
             switch (UpdateMetadata.Text(patch["sessionUpdate"]))
             {
                 case "state_update" when !history:
-                    state = patch;
+                    if (row.SessionId == root) state = patch;
                     break;
                 case "agent_message_chunk" when !history:
-                    if (reservedMessages.Contains(UpdateMetadata.Text(patch["messageId"]))) return false;
+                    if (reservedMessages.Contains((row.SessionId, UpdateMetadata.Text(patch["messageId"])))) return false;
                     break;
+                case "subagent_update" when history:
                 case "user_message" or "user_message_chunk" or "agent_message" or "agent_message_chunk" when history:
                     break;
                 case "tool_call_update" or "terminal_update":
                     break;
                 case "tool_call_content_chunk":
-                    if (UpdateMetadata.Text(patch["toolCallId"]) is not { } call || !projection.HasTool(root, call)) return false;
+                    if (UpdateMetadata.Text(patch["toolCallId"]) is not { } call || !projection.HasTool(row.SessionId, call)) return false;
                     break;
                 case "terminal_output_chunk":
-                    if (UpdateMetadata.Text(patch["terminalId"]) is not { } id || !projection.HasTerminal(root, id)) return false;
+                    if (UpdateMetadata.Text(patch["terminalId"]) is not { } id || !projection.HasTerminal(row.SessionId, id)) return false;
                     break;
                 default: return false;
             }

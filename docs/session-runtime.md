@@ -616,10 +616,33 @@ journal retention, coordination receipts and the capture loop are unchanged.
 is a read-only experiment. A replacement writer can compare a saved idle
 root, including background work, against a successful resume from start.
 The private host-state request uses `sampleResume` inside the existing
-`_meta` envelope. Its two response keys identify the retained replay and
-the suffix starting exactly at the root marker. Separate range checks bind
-both parts to the same connection, root and marker. Ordinary pulls and
-base installation cannot decode the pair. An older host can decline it.
+`_meta` envelope. The host takes one retained window. Its two response keys
+identify the opening through the first replay marker and the subsequent
+frames. Separate range checks bind both parts to the same connection,
+root and marker. Ordinary pulls and base installation cannot decode the
+pair. An older probe response lacks the new opening key and is rejected.
+
+[ACP child replay](https://agentclientprotocol.com/protocol/v2/session-setup#child-sessions)
+has a boundary per session. The first marker is only a position for
+counting the suffix. It can belong to a descendant. The host requires
+one announcement per child in this subset, one marker per announced
+route including empty children, and a current state on every route by
+successful resume. Missing, duplicate or late markers, conflicting
+owners and unannounced children invalidate the sample. History and
+live updates may interleave across routes. Compare historical patches
+in order within each session and preserve wire order among live updates.
+Only live rows enter continuation storage. Child rows retain the root
+owner and cannot overwrite the root state.
+
+[Session content in a tool call](https://agentclientprotocol.com/protocol/v2/subagents#session-references-in-tool-calls)
+identifies a related session. The supported subset requires an announced
+direct child. RuntimeSpawnLinks.References reconstructs these display
+links by root, immediate parent, tool ID and child, applying content
+replacement, clearing and appends. A wait and a spawn can both reference
+the same child. Neither an announcement nor a reference establishes an
+AHP creation link. That still requires independent creation evidence
+such as SpawnOrigin for the original generation. Missing evidence stays
+unknown. This probe never creates assignments or routes messages.
 
 The comparison requires a native binding for every service input and
 compares message roles, IDs, order and individual text blocks. Adjacent
@@ -641,7 +664,7 @@ Tool and terminal history must match the ordered visible patches, including
 IDs, status, content and output bytes. A differently compacted history may
 therefore be rejected. After the marker the probe accepts new agent text
 chunks, tool and terminal updates, chunks for introduced entities and
-root state. It validates the replacement's references using the host
+state on each route. It validates the replacement's references using the host
 projection. The old background list is historical only. An idle successor
 may list a running Monitor or a terminal with no tool. An empty list
 does not establish an exit. If a listed terminal exits or a listed tool
@@ -652,7 +675,7 @@ saved suffix after removal from the list.
 The fixture also exercises two readers with identical row counts across
 an advance caused by another root. Only the reader with the current end
 and prefix can extend the stored suffix. A verified retry of the same
-result leaves the suffix unchanged. Children, later user inputs and
+result leaves the suffix unchanged. New children after replay, later user inputs and
 unsupported events require separate evidence. Matching visible history cannot establish
 provider retention, service-only inputs since the saved prefix or a live
 publication frontier. The observation grants no authority to install a

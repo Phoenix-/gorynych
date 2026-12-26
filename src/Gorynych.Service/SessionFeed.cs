@@ -2366,7 +2366,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                     await SendProjectedV2Async(client, entity.DeepClone().AsObject(), target,
                         history: false, snapshot: false, batch: null, native: true);
             Published(publication);
-            if (nativeFrontier != null) nativeEntities++;
+            if (nativeFrontier != null && UpdateMetadata.Text(entity["sessionUpdate"]) != "state_update") nativeEntities++;
         }
         catch { BreakPublication(); throw; }
     }

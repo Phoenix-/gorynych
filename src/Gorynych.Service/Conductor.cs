@@ -1929,8 +1929,8 @@ public sealed partial class Conductor : IAsyncDisposable
                 flag.TryGetValue<bool>(out var expanded) && expanded &&
                 UpdateMetadata.Text(update["sessionUpdate"]) is "agent_message_chunk" or "agent_thought_chunk" &&
                 host.IsUpstreamV2(source) && !feed.IsHistoryImport(source);
-            var publication = root is null && options.AcpV2 && @params["_meta"]?[NativePublication.Key] is JsonObject step
-                && !feed.IsHistoryImport(source) ? host.BindPublication(sessionId, source, step) : null;
+            var publication = options.AcpV2 && @params["_meta"]?[NativePublication.Key] is JsonObject step
+                && !feed.IsHistoryImport(source) ? host.BindPublication(root ?? sessionId, source, step) : null;
             var binding = @params["_meta"]?[NativePublication.PromptBinding] as JsonObject;
             if ((binding != null || publication != null) && root is null && options.AcpV2 &&
                 UpdateMetadata.Text(update["sessionUpdate"]) == "session_info_update" &&
@@ -1953,8 +1953,11 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 var standalone = UpdateMetadata.Text(update["sessionUpdate"]) == "session_info_update" &&
                     update["_meta"]?["terminal_exit"] is null;
+                var childFrame = publication != null && supportsSubagents &&
+                    (root != null && standalone && UpdateMetadata.Text(entity["sessionUpdate"]) == "state_update" ||
+                     SubagentRouting.Announcement(update) is { } announced && SubagentRouting.Announcement(entity) == announced);
                 if (options.AcpV2 && !feed.IsHistoryImport(source) &&
-                    UpstreamV2Projection.CarriesNativeEntity(UpdateMetadata.Text(entity["sessionUpdate"]), UpdateMetadata.Text(entity["messageId"])))
+                    (childFrame || UpstreamV2Projection.CarriesNativeEntity(UpdateMetadata.Text(entity["sessionUpdate"]), UpdateMetadata.Text(entity["messageId"]))))
                     nativeEntity = V2ClientProjection.Update(new NativeSessionUpdate(sessionId, root, entity), false);
                 if (standalone)
                 {

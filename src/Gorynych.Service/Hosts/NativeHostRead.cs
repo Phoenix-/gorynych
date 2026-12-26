@@ -55,7 +55,7 @@ internal static class NativeHostRead
 
     // Never interpret a normal pull from an older host as a base.
     // A diagnostic pair only. Neither half can be decoded as a normal pull or a base.
-    const string ReplayKey = "gorynych/nativeReplayProbe";
+    const string ReplayKey = "gorynych/nativeReplayWindow";
     const string SuffixKey = "gorynych/nativeReplaySuffix";
     const long ReplayDomain = -2;
 
@@ -70,10 +70,18 @@ internal static class NativeHostRead
             Envelope(new() { ["root"] = root, ["sampleResume"] = true }), ct);
         if (host.RouteOf(root) != link ||
             Decode(result, root, null, ReplayKey) is not { Proof: not null, Updates.Count: > 0 } replay ||
-            replay.Next.Connection != source || replay.Updates.Any(r => !r.History || r.SessionId != root) ||
-            Decode(result, root, replay.Next, SuffixKey) is not { Proof: not null } suffix ||
-            suffix.Updates.Any(r => r.History || r.SessionId != root)) return null;
-        return new(new(replay.Next, replay.Updates), suffix.Next, suffix.Updates);
+            replay.Next.Connection != source ||
+            Decode(result, root, replay.Next, SuffixKey) is not { Proof: not null } suffix) return null;
+        // The host checked the per-session boundaries before encoding the two
+        // ranges. Keep all live rows in wire order, including early child state.
+        var history = new List<NativeSessionUpdate>();
+        var live = new List<NativeSessionUpdate>();
+        foreach (var row in replay.Updates.Concat(suffix.Updates))
+        {
+            if (UpdateMetadata.Text(row.Update["sessionUpdate"]) == "replay_complete") continue;
+            (row.History ? history : live).Add(row);
+        }
+        return history.Count == 0 ? null : new(new(replay.Next, history), suffix.Next, live);
     }
 
     const string BaseKey = "gorynych/nativeBase";
@@ -106,14 +114,12 @@ internal static class NativeHostRead
         {
             if (request.Count != 2 || sample is not JsonValue option ||
                 !option.TryGetValue<bool>(out var enabledSample) || !enabledSample ||
-                ingress.ReadReplay(root) is not { } replay ||
-                ingress.InspectResume(root) != NativeIngress.ResumeCoverage.RootProjection) return new();
-            var tail = ingress.Read(root, replay.End);
-            if (tail.Gap || tail.DiagnosticAfter != replay.End.Position) return new();
-            var pair = Encode(new(replay.End, false, replay.History)
-                { Proof = NativeRangeProof.Create(ReplayDomain, replay.End, replay.History) }, ReplayKey);
-            pair["_meta"]![SuffixKey] = Payload(tail with { DiagnosticAfter = null,
-                Proof = NativeRangeProof.Create(replay.End.Position, tail.Next, tail.Updates) }, clone: false);
+                ingress.ReadResumeWindow(root) is not { } window) return new();
+            var (opening, tail) = window;
+            var pair = Encode(opening with
+                { Proof = NativeRangeProof.Create(ReplayDomain, opening.Next, opening.Updates) }, ReplayKey);
+            pair["_meta"]![SuffixKey] = Payload(tail with {
+                Proof = NativeRangeProof.Create(opening.Next.Position, tail.Next, tail.Updates) }, clone: false);
             return pair;
         }
         if (request.TryGetPropertyValue("capture", out var capture))
