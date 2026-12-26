@@ -84,6 +84,8 @@ public sealed class NativeHybridProcessTests
         var restored = reopened.ReadHybrid(scope)!;
         Assert.AreEqual(snapshot.First.Binding, restored.First.Binding);
         Assert.AreEqual(snapshot.Second.Binding, restored.Second.Binding);
+        Assert.AreEqual(snapshot.First.End, restored.First.End);
+        Assert.AreEqual(restored.First.End, restored.Second.After);
         Assert.AreEqual(snapshot.Second.End, restored.Second.End);
         Assert.AreEqual(snapshot.Preview.Previous.Checkpoint, reopened.ReadCheckpoint(scope));
     }
