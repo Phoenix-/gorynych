@@ -229,6 +229,41 @@ NativeHybridPreviewRequiresSettledWorkAndFreshRoute exercises a scripted
 restart with distinct tool and terminal IDs, malformed evidence, a new
 receipt, owner revocation and new work during output.
 
+## Next turn after isolated preview
+
+[NativeHybridNextTurnLive](../tests/Gorynych.Tests/ClientV2FaceTests.NativeHybridNextTurn.cs)
+uses GORYNYCH_LIVE=1 and GORYNYCH_CODEX_DIALOGUE_ENTRY. It starts a fresh
+Codex root with a timed command, puts a random word in the insert-only
+Steer and waits for settlement before terminating the host. A regular
+ACP v2 client resumes from start. Journal-first replay can finish before
+native open. Wait for the open gate and verify the retained native replay
+before testing either observer.
+
+On codex-acp 2.17.0-gorynych.1 with low effort, the strict observer
+refused before output. A fresh attachment on the same replacement host
+delivered 26 original frames, one replay marker and six idle suffix frames
+on the disposable observer. The ordinary client asked for the word without
+providing it. It did not occur in the prior assistant answer. The new
+turn returned the exact word in six chunks. The pre-ingress trace had 12
+updates and the ordinary client saw 13, including an extra state update.
+One user input appeared on each side. Their IDs differed. The client
+receipt agrees with the client input and journal. The test does not
+establish a durable binding to the new native user ID.
+
+An additional preview after this turn failed before output. The original
+checkpoint and input digest were unchanged, with no saved continuation.
+The ordinary client was separately attached throughout. This experiment
+cannot authorize live fanout to the disposable observer.
+
+Run `python tools/Gorynych.JournalProbe/check-native-follow.py DIRECTORY --next-turn`
+on the stopped fixture for independent comparison of the wire, next turn
+and unchanged journal prefix. Use `--hybrid-wire` for preview alone.
+[NativeHybridStorageTests](../tests/Gorynych.Tests/NativeHybridStorageTests.cs)
+takes a path-separated GORYNYCH_HYBRID_COPIES list of stopped directories.
+It checks each historical frame after reopening, rejects the stale token
+after same-connection rebinding, and corrupts only a disposable backup to
+check refusal with an intact native graph and a changed Steer binding.
+
 ## Decision by path
 
 | Path | Decision and evidence still needed |

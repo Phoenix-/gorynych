@@ -90,7 +90,7 @@ public sealed partial class ClientV2FaceTests
     }
 
     static async Task<string> CaptureToolDialogueAsync(string name, string entry, string cwd,
-        string dir, string path, CancellationToken ct, bool forReplacement = false)
+        string dir, string path, CancellationToken ct, bool forReplacement = false, string steerText = "Say done.")
     {
         var ingress = new NativeIngress(4096, 8 << 20, trackPublication: true);
         var observed = new System.Collections.Concurrent.ConcurrentQueue<NativeSessionUpdate>();
@@ -143,7 +143,7 @@ public sealed partial class ClientV2FaceTests
             bool Finished() => wire.Rows.Skip(offset).Any(x => (string?)x["toolCallId"] == toolId &&
                 (string?)x["status"] is "completed" or "failed");
             Assert.IsFalse(Finished());
-            var steer = await service.SubmitInsertOnlyAsync(root, [new Gorynych.Acp.TextContent { Text = "Say done." }], "live", ct);
+            var steer = await service.SubmitInsertOnlyAsync(root, [new Gorynych.Acp.TextContent { Text = steerText }], "live", ct);
             Assert.IsFalse(Finished(), "Tool finished before Steer response");
             await LinkHarness.Until(Done, "provider idle").WaitAsync(ct);
             if (forReplacement)

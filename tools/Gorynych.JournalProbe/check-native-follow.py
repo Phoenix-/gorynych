@@ -236,7 +236,41 @@ def verify_wire(db, frames, wire):
                 "unexpected durable continuation")
 
 
-def audit(directory, db, tool_steer, preview=False, wire=False):
+def verify_next(before, after, source, live, history):
+    same("journal prefix", before, after[:len(before)])
+    def message_rows(rows):
+        return [r for r in rows if r["sessionUpdate"] in ("user_message_chunk", "agent_message_chunk")]
+
+    # One explicit later prompt. Neither the empty observer nor the sealed
+    # preview is a witness for delivery of this turn.
+    old_ids = {p["messageId"] for p in history if "messageId" in p}
+    for rows in (source, live):
+        require(not any("toolCallId" in p or p["sessionUpdate"] == "replay_complete" for p in rows),
+                "unexpected work or repeated history")
+        require([p["stopReason"] for p in rows if "stopReason" in p] == ["end_turn"], "turn end")
+    chunks = [message_rows(rows) for rows in (source, live, after[len(before):])]
+    for seq in chunks:
+        require(len(seq) >= 2 and seq[0]["sessionUpdate"] == "user_message_chunk"
+                and all(p["sessionUpdate"] == "agent_message_chunk" for p in seq[1:]), "next turn order")
+        ids = {p["messageId"] for p in seq}
+        require(len(ids) == 2 and all(ids) and not ids.intersection(old_ids) and
+                all(p["messageId"] != seq[0]["messageId"] for p in seq[1:]), "next message identity")
+    native, client, journal = chunks
+    require(client[0]["messageId"] == journal[0]["messageId"], "journal prompt ID")
+    same("assistant chunks", native[1:], client[1:])
+    require(len({seq[1]["messageId"] for seq in chunks}) == 1, "reply ID")
+    require(all(seq[0]["content"] == client[0]["content"] for seq in chunks), "new prompt")
+    steer = [p for p in history if p["sessionUpdate"] == "user_message_chunk"][-1]
+    word = steer["content"]["text"].split("Remember the test word ")[1].split(" ")[0]
+    require(len(word) == 10 and word not in client[0]["content"]["text"], "invalid recall challenge")
+    prior_reply = "".join(p["content"]["text"] for p in history if p["sessionUpdate"] == "agent_message_chunk")
+    require(word not in prior_reply, "challenge already appeared in an assistant answer")
+    for seq in chunks:
+        require("".join(p["content"]["text"] for p in seq[1:]).strip() == word, "recall mismatch")
+    print("next turn matched across adapter, ordinary client and journal")
+
+
+def audit(directory, db, tool_steer, preview=False, wire=False, next_turn=False):
     history, resume, suffix, observer = [lines(directory / (name + ".jsonl"))
                                         for name in ("history", "resume", "suffix", "observer")]
     require(history and resume and suffix, "missing history, resume or suffix")
@@ -253,7 +287,7 @@ def audit(directory, db, tool_steer, preview=False, wire=False):
     def chunks(rows):
         return [{k: row[k] for k in ("sessionUpdate", "messageId", "content")}
                 for row in rows if row["sessionUpdate"] in ("user_message_chunk", "agent_message_chunk")]
-    entries = lines(journal[0])
+    entries = lines(directory / "journal-before.jsonl" if next_turn else journal[0])
     same("journal", chunks(history), chunks(entries))
     user_rows = [p for p in entries if p["sessionUpdate"] == "user_message_chunk"]
     require([bool((p.get("_meta") or {}).get("gorynych/steered")) for p in user_rows] ==
@@ -280,6 +314,9 @@ def audit(directory, db, tool_steer, preview=False, wire=False):
             frames = hybrid_preview(history, translated, resume, lines(directory / "live.jsonl"), suffix)
             if wire:
                 verify_wire(db, frames, lines(directory / "hybrid.jsonl"))
+            if next_turn:
+                verify_next(entries, lines(journal[0]), lines(directory / "next-source.jsonl"),
+                            lines(directory / "next-live.jsonl"), history)
             verdict = "matched isolated hybrid wire" if wire else "offline preview only"
             print(f"{verdict}: history={len(history)} marker=1 suffix={len(suffix)} "
                   f"total={len(frames)}")
@@ -306,12 +343,15 @@ if __name__ == "__main__":
                         help="simulate saved history plus an idle suffix after strict refusal (offline only)")
     parser.add_argument("--hybrid-wire", action="store_true",
                         help="also require the isolated hybrid.jsonl output and no saved continuation")
+    parser.add_argument("--next-turn", action="store_true",
+                        help="also verify recall on the ordinary client after the isolated preview")
     args = parser.parse_args()
     try:
         uri = (args.directory / "capture.db").resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as connection:
             connection.execute("BEGIN")
-            preview = args.hybrid_preview or args.hybrid_wire
-            audit(args.directory, connection, args.tool_steer or preview, preview, args.hybrid_wire)
+            wire = args.hybrid_wire or args.next_turn
+            preview = args.hybrid_preview or wire
+            audit(args.directory, connection, args.tool_steer or preview, preview, wire, args.next_turn)
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
         sys.exit(f"not verified: {error}")

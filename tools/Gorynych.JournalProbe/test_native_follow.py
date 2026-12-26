@@ -70,6 +70,31 @@ class ExecutionEvidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(db, frames, frames)
 
+    def test_next_turn_requires_recall_and_preserves_prior_journal(self):
+        def chunk(role, key, text):
+            return dict(sessionUpdate=role + "_message_chunk", messageId=key,
+                        content=dict(type="text", text=text))
+
+        before = [chunk("user", "steer", "Remember the test word 12345abcde for my next turn.")]
+        question = chunk("user", "next", "What was the test word?")
+        answer = chunk("agent", "answer", "12345abcde")
+        idle = dict(sessionUpdate="state_update", state="idle", stopReason="end_turn")
+        live = [question, answer, idle]
+        source = [dict(question, messageId="native"), answer, idle]
+        journal = before + [question, answer]
+
+        def check(after=journal, wire=live, native=source):
+            probe["verify_next"](before, after, native, wire, before)
+
+        check()
+        for bad in [journal[1:], journal + [question], before + [dict(question, messageId="other"), answer]]:
+            with self.assertRaises(ValueError):
+                check(after=bad)
+        for bad in [live[:-1], live + live, [question, chunk("agent", "answer", "wrong"), idle],
+                    [dict(question, messageId="steer"), answer, idle]]:
+            with self.assertRaises(ValueError):
+                check(wire=bad)
+
     def test_isolated_preview(self):
         def message(role, key, *chunks):
             kind = role + "_message"

@@ -1,0 +1,134 @@
+using System.Collections.Concurrent;
+using System.Text.Json.Nodes;
+using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
+using Gorynych.Service;
+using Writer = Gorynych.Service.AgentHost.NativeWriter;
+
+namespace Gorynych.Tests;
+
+public sealed partial class ClientV2FaceTests
+{
+    // Preview is read-only. Only the ordinary ACP client submits the next turn.
+    [TestMethod, TestCategory("Live"), DoNotParallelize]
+    public async Task NativeHybridNextTurnLive()
+    {
+        if (Environment.GetEnvironmentVariable("GORYNYCH_LIVE") != "1" ||
+            Environment.GetEnvironmentVariable("GORYNYCH_CODEX_DIALOGUE_ENTRY") is not { Length: > 0 } entry)
+        {
+            Assert.Inconclusive("Set GORYNYCH_LIVE=1 and GORYNYCH_CODEX_DIALOGUE_ENTRY.");
+            return;
+        }
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var ct = limit.Token;
+        const string name = "codex-acp";
+        var dir = TestDirs.New();
+        var cwd = TestDirs.New();
+        var path = Path.Combine(dir, "capture.db");
+        Console.WriteLine($"Hybrid next turn evidence {dir}");
+        var nonce = Guid.NewGuid().ToString("N")[..10];
+        var root = await CaptureToolDialogueAsync(name, entry, cwd, dir, path, ct, forReplacement: true,
+            steerText: $"Remember the test word {nonce} for my next turn. For now say only done.");
+        var scope = new NativeScope(name, root);
+        var ingress = new NativeIngress(4096, 8 << 20, trackPublication: true);
+        var observed = new ConcurrentQueue<NativeSessionUpdate>();
+        var adapter = new DialogueProcess(Path.GetFullPath(entry), cwd, name, ingress, observed.Enqueue);
+        var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
+        var store = new SqliteNativeIngressStore(path);
+        var original = SessionFeed.ReadDialogue(scope, store)!;
+        var inputs = store.ReadDialogueData(scope);
+        void Save(string file, IEnumerable<JsonObject> rows) =>
+            File.WriteAllLines(Path.Combine(dir, file + ".jsonl"), rows.Select(x => x.ToJsonString()));
+        try
+        {
+            await using var service = new Conductor(new ConductorOptions
+            {
+                DataDirectory = dir, ServiceId = "live-dialogue", AcpV2 = true,
+                Hosts = hosts, HostToken = InProcessHosts.Token,
+            }, [adapter]);
+            hosts.Service = service;
+            await using var client = await ConnectAsync(service, 2, ct, agent: name);
+            await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, new JsonObject
+            {
+                ["sessionId"] = root, ["cwd"] = cwd, ["mcpServers"] = new JsonArray(),
+                ["replayFrom"] = new JsonObject { ["type"] = "start" },
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = name }
+            }, ct);
+            Assert.AreEqual(1, client.Rows.Count(x => (string?)x["sessionUpdate"] == "replay_complete"));
+            // A journal-first resume may answer before the adapter has opened.
+            var feed = service.Feed(root);
+            await feed.OpenGate.WaitAsync(ct);
+            feed.OpenGate.Release();
+            Assert.IsNotNull(ingress.ReadReplay(root), "Missing native resume after open");
+            var token = store.ReadRoute(scope)!.Value.Token;
+            await using var guard = await Writer.OpenAsync(service.Agent(name), root, store, token, ct);
+            Assert.IsNotNull(guard);
+            var replay = ingress.ReadReplay(root)!;
+            var suffix = ingress.Read(root, replay.End);
+            Save("resume", replay.History.Select(x => x.Update));
+            Save("suffix", suffix.Updates.Select(x => x.Update));
+            Assert.IsTrue(CheckToolReplay(original, replay));
+            await using var strict = new ObserverWire(guard);
+            await strict.InitializeAsync(ct);
+            Assert.AreEqual(Writer.Stop.InvalidResponse, await strict.Output.FollowAsync(
+                TimeSpan.FromMilliseconds(150), TimeSpan.FromSeconds(10), ct));
+            await strict.FlushAsync(ct);
+            Save("observer", strict.Rows.Select(x => x.Patch));
+            Assert.IsEmpty(strict.Rows);
+            // Follow closes its attachment on failure. Rebind on the same host.
+            var renewed = store.ReadRoute(scope)!.Value.Token;
+            await using var writer = await Writer.OpenAsync(service.Agent(name), root, store, renewed, ct);
+            Assert.IsNotNull(writer);
+            await CheckHybridWireAsync(writer, original, suffix.Updates, ct, dir);
+            var journal = Directory.GetFiles(Path.Combine(dir, "journal"), "*.jsonl").Single();
+            File.Copy(journal, Path.Combine(dir, "journal-before.jsonl"));
+            var offset = client.RoutedRows.Count;
+            var seen = observed.Count;
+            Assert.AreEqual(suffix.Next, ingress.Read(root).Next);
+            const string question = "Return only the test word I asked you to remember. Do not use any tools.";
+            var accepted = await client.Rpc.SendRequestAsync("session/prompt", Prompt(question, root), ct);
+            Assert.IsNotNull(accepted?["messageId"]);
+            while (!client.RoutedRows.Skip(offset).Any(x =>
+                (string?)x.Update["state"] == "idle" && x.Update["stopReason"] != null))
+                await Task.Delay(50, ct);
+            var wire = client.RoutedRows.Skip(offset).ToArray();
+            var source = observed.Skip(seen).ToArray();
+            var advance = ingress.Read(root, suffix.Next);
+            Save("next-live", wire.Select(x => x.Update));
+            Save("next-source", source.Select(x => x.Update));
+            Assert.AreEqual((string?)accepted["messageId"], (string?)wire.Single(x =>
+                (string?)x.Update["sessionUpdate"] == "user_message_chunk").Update["messageId"]);
+            Assert.IsFalse(advance.Gap);
+            Assert.AreEqual(suffix.Next.Connection, advance.Next.Connection);
+            Assert.AreEqual((long)source.Length, advance.Next.Position - suffix.Next.Position);
+            Assert.AreEqual(source.Length, advance.Updates.Count);
+            for (int i = 0; i < source.Length; i++)
+            {
+                Assert.AreEqual(root, source[i].SessionId);
+                Assert.IsFalse(source[i].History);
+                Assert.IsTrue(JsonNode.DeepEquals(source[i].Update, advance.Updates[i].Update));
+            }
+            Assert.IsTrue(wire.All(x => x.SessionId == root));
+            foreach (var rows in new[] { wire.Select(x => x.Update), source.Select(x => x.Update) })
+            {
+                var user = rows.Single(x => (string?)x["sessionUpdate"] == "user_message_chunk");
+                Assert.AreEqual(question, (string?)user["content"]?["text"]);
+                var answer = rows.Where(x => (string?)x["sessionUpdate"] == "agent_message_chunk");
+                Assert.AreEqual(nonce, string.Concat(answer.Select(x => (string?)x["content"]?["text"])).Trim());
+                Assert.IsFalse(rows.Any(x => x["toolCallId"] != null || (string?)x["sessionUpdate"] == "replay_complete"));
+                Assert.AreEqual("end_turn", (string?)rows.Single(x => x["stopReason"] != null)["stopReason"]);
+            }
+            await using var stale = new ObserverWire(writer);
+            await stale.InitializeAsync(ct);
+            Assert.IsFalse(await stale.Output.PreviewSettledAsync(ct));
+            await stale.FlushAsync(ct);
+            Assert.IsEmpty(stale.Rows);
+            Assert.IsNull(store.ReadContinuation(scope));
+            Assert.AreEqual(original.Checkpoint, store.ReadCheckpoint(scope));
+            Assert.AreEqual(inputs, store.ReadDialogueData(scope));
+            Assert.AreEqual(original.Digest, SessionFeed.ReadDialogue(scope, store)?.Digest);
+            Console.WriteLine($"Next turn matched, source={source.Length}, client={wire.Length}");
+        }
+        finally { hosts.BreakAll(); }
+    }
+}
