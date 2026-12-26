@@ -71,6 +71,24 @@ The script reads raw SQLite and JSON without invoking the service reader.
 It exits nonzero for both combined runs. A match checks these artifacts
 only. It cannot certify upstream completeness or authorize a live switch.
 
+### Execution evidence
+
+The combined probe reports a separate execution result for one Codex
+shell call. Require an explicit tool-to-terminal content link on both
+sides, consistent IDs, the same raw launch input, final tool status and
+explicit terminal exit. Cross-check the original source against saved
+history first. Missing or ambiguous evidence yields `unknown`. Compare
+the last terminal command and cwd separately. This check covers neither
+output fidelity nor current permissions to interact with the terminal.
+
+The foreground-idle run yielded `unknown`. A later failure cannot supply
+the absent original exit. In the clean run the execution result matched.
+The last live terminal command was the short command, while resume showed
+the full shell invocation. Both had the same raw launch input and cwd.
+Keep the saved chronology and display fields intact. Neither result
+authorizes handoff. Run `python tools/Gorynych.JournalProbe/test_native_follow.py`
+for isolated checks without a capture or provider.
+
 ## Decision by path
 
 | Path | Decision and evidence still needed |

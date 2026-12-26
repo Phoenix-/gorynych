@@ -42,6 +42,49 @@ def updates(batch, root, connection):
     return [r["update"] for r in rows]
 
 
+def execution(rows):
+    """Extract evidence for one Codex shell invocation. Ignore transient permissions."""
+    tools = [p for p in rows if p["sessionUpdate"] == "tool_call_update"]
+    terminals = [p for p in rows if p["sessionUpdate"] == "terminal_update"]
+    require(tools and terminals, "missing execution evidence")
+    tool = tools[0]
+    tool_id = tool["toolCallId"]
+    require(tool_id and all(p["toolCallId"] == tool_id for p in tools), "ambiguous tool")
+    require(tool["name"] == "exec_command" and tool["kind"] == "execute", "unsupported tool")
+    raw = tool["rawInput"]
+    require(raw["command"] and raw["cwd"], "missing launch details")
+    link = tool["content"]
+    require(len(link) == 1 and link[0]["type"] == "terminal", "missing terminal link")
+    terminal_id = link[0]["terminalId"]
+    require(terminal_id and all(p["terminalId"] == terminal_id for p in terminals), "unbound terminal")
+    for patch in tools:
+        for field in ("name", "kind", "rawInput", "content"):
+            require(field not in patch or patch[field] == tool[field], "changed execution identity")
+    statuses = [p["status"] for p in tools if "status" in p]
+    require(statuses and statuses[-1] in ("completed", "failed") and
+            statuses[:-1] in ([], ["in_progress"]), "missing or ambiguous tool result")
+    exits = [p["exitStatus"] for p in terminals if "exitStatus" in p]
+    require(exits and isinstance(exits[-1], dict) and type(exits[-1].get("exitCode")) is int and
+            all(isinstance(e, dict) and e.get("exitCode") is None and e.get("signal") is None
+                for e in exits[:-1]), "missing or ambiguous terminal result")
+    display = {k: p[k] for p in terminals for k in ("command", "cwd") if k in p}
+    require(all(display.get(k) for k in ("command", "cwd")), "missing terminal details")
+    return (tool_id, terminal_id, raw, statuses[-1], exits[-1]), display
+
+
+def compare_execution(source, history, resume):
+    # This narrow verdict cannot authorize replay or replace the ordered comparison.
+    try:
+        original, display = execution(source)
+        require(execution(history) == (original, display), "source and history differ")
+        restored, after = execution(resume)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return "unknown", "unknown"
+    changed = [key for key in ("command", "cwd") if display[key] != after[key]]
+    return ("matched" if original == restored else "different",
+            "different:" + ",".join(changed) if changed else "matched")
+
+
 def check_source(db, directory, scope, connection, end, history, resume):
     source = lines(directory / "source.jsonl")
     live = lines(directory / "live.jsonl")
@@ -80,6 +123,9 @@ def check_source(db, directory, scope, connection, end, history, resume):
     print(f"source={end} cut={cut} tail={len(tail)} tool={statuses[-1][1]} "
           f"background={len(final['background'])} resumed={resumed} exit={exits}")
     print("work order:", order(history), "vs", order(resume))
+    result, display = compare_execution(source, history, resume)
+    print(f"execution_result={result} terminal_display={display}")
+    require(result == "matched", "execution result " + result)
     require(len(statuses) >= 2 and statuses[-1][1] == "completed" and users[1] < statuses[-1][0],
             "tool completion after Steer unproven")
     require(not final["background"], "background work still present")
