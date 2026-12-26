@@ -263,3 +263,136 @@ The live replay guard with a current attachment still refuses root user
 rows without service input evidence. Retain the guard until Runtime can
 prove the publication boundary and exclude omitted local inputs. Never
 fall back to the unbound diagnostic reader for a live subscription.
+
+## Identity before journal replacement
+
+NativeInputIdentityLive is an opt-in ACP v2 test on a new root. Set
+GORYNYCH_LIVE=1 and GORYNYCH_CODEX_DIALOGUE_ENTRY or
+GORYNYCH_CLAUDE_PROCESSING_ENTRY to the corresponding adapter entry.
+Use the same native executable as the service (CLAUDE_CODE_EXECUTABLE
+for an SDK install without a bundled CLI). Capture test stdout with
+--report-trx to find the directory. Keep traces local.
+
+The first prompt requests one five-second sleep. While the tool runs,
+the test submits a Steer. After settlement it sends the identical text
+as an ordinary prompt. The harness records the acknowledged prompt IDs
+and the insertion result, then checks the service IDs against the warm
+journal before reopening. Each of two independent copies keeps the
+session database and receipt, clears host ownership and positions,
+and starts without transcript files, capture or client cursor. A test
+stream logs RPC method names and blocks prompt and steering writes.
+
+On Codex 2.17.0-gorynych.1 the three service IDs differed from all three
+adapter IDs. The latter matched the completed UserMessage client_id
+fields in the original rollout in order. Both cold clients received
+those same three adapter IDs. The two identical texts retained distinct
+IDs. Each restart issued initialize, _session/read and session/resume
+only. A prior trimmed journal matching 64 of 64 user IDs cannot establish
+that service IDs survived from initial submission.
+
+Run the offline check on the stopped test directory and its own native
+rollout. It assumes this small single-incarnation fixture with one text
+chunk per user input. The evidence file is test instrumentation.
+
+    python tools/Gorynych.JournalProbe/history_overlay.py identity DIRECTORY ROLLOUT_JSONL
+
+On each pass the complete observations recovered three service aliases,
+the independent receipt alone recovered the Steer, and the empty set
+recovered none. Giving the Steer a second contradictory target left
+only the first prompt mapped. All four views preserved native events.
+The offline check does not change client output or establish consumption.
+
+The installed Claude adapter 0.119.2-gorynych.2 reported -32000
+(expired login) before tool use. The Claude live case remains unverified.
+
+## Service-issued prompt IDs on the isolated Codex adapter
+
+The [ACP v2 prompt lifecycle](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+identifies user messages and their chunks by messageId. The service
+already supplies its own ID to the adapter in _meta["gorynych/messageId"].
+The test uses this existing private field on a trusted local link.
+No client capability or ordinary adapter behavior changes.
+
+Use a clean checkout of the Codex fork at 28a88dd with its build
+dependencies installed. From the repository root, choose a fresh
+output file and run the following in a disposable PowerShell process.
+
+    $entry = Join-Path $env:TEMP ("prompt-" + [guid]::NewGuid() + ".mjs")
+    node tools/Gorynych.JournalProbe/build-prompt-id-probe.mjs CHECKOUT $entry
+    $env:CODEX_PATH = (Get-Command codex.exe).Source
+    $env:CODEX_CONFIG = '{"model_reasoning_effort":"low"}'
+    $env:GORYNYCH_TEST_PROMPT_ID = '1'
+    $env:GORYNYCH_LIVE = '1'
+    $env:GORYNYCH_CODEX_DIALOGUE_ENTRY = $entry
+    dotnet test --project tests/Gorynych.Tests -c Release --filter "FullyQualifiedName~NativeInputIdentityLive" --report-trx
+
+The builder replaces one unkeyed prompt branch in memory. It requires a
+service-issued UUID and deliberately fails if missing or malformed. It
+does not authenticate callers, handle collisions or negotiate support.
+Never install or expose this adapter. Keyed requests and the independent
+Steer control retain their existing handling.
+
+Run the offline identity command above on the resulting directory and
+the matching Codex rollout. The explicit evidence counts stay 3/1/0.
+The public counts include messages whose ID already matches. Both cold
+copies agreed in each run.
+
+| Adapter | Directly preserved public IDs | With offline Steer receipt |
+| --- | ---: | ---: |
+| Installed 2.17.0-gorynych.1 | 0/3 | 1/3 |
+| Isolated unkeyed prompt change | 2/3 | 3/3 |
+
+Both ordinary prompts kept their IDs through submission, live updates,
+the adapter's native recording, and two independent cold client replays.
+The second prompt repeated the exact Steer text. The actual cold client
+still saw the adapter's separate Steer ID. Applying the receipt is only
+an offline comparison. The only observed upstream methods during each
+recovery were initialize, _session/read and session/resume.
+
+UnkeyedPromptCancelledAfterPublicationKeepsServiceIdWithoutDispatch
+holds ForwardGate until the client has received both the response and
+the input, then sends session/cancel. The adapter receives zero prompts.
+A second client sees the same ID from the retained journal. This is a
+journal-backed reopen. Without an adapter event, an alias cannot recover
+the body after eviction. Keep the original acceptance boundary and
+preserve such entries separately before considering cache removal.
+
+## Alternative acceptance point for a transit prompt
+
+TransitPromptAcceptance exercises a different policy for one unkeyed
+ACP v2 text prompt on a dedicated connection. It keeps the installed
+adapter contract. Only a successful response to this request with a
+nonblank messageId proves insertion. The transport forwards the session
+and text without supplying a public message ID. The adapter ID is used
+for the journal, the attached viewer, the response and journal replay.
+
+The test connects an isolated request handler to a scripted ACP v2
+adapter over two JSON-RPC links. It uses the service's ForwardGate,
+SessionFeed.PublishV2PromptAsync, journal and two real ACP v2 viewers.
+The request handler runs only in the test assembly. It bypasses the
+ordinary Conductor.PromptV2Async and adapter host compatibility path.
+Run the ten cases with the filter FullyQualifiedName~TransitPromptAcceptance.
+
+| Event | Observed outcome |
+| --- | --- |
+| Cancel while waiting for dispatch | Request cancelled, zero adapter prompts, no public input |
+| Cancel in flight, then successful insertion response | Cancel forwarded, confirmed ID retained |
+| Cancel after insertion response but before publication | Same confirmed ID published once |
+| User echo before or after response | No early publication or duplicate input |
+| Adapter response lost after echo | Uncertain outcome, no public ID or automatic retry |
+| Only injected or blank ID in response | No insertion acknowledgement |
+| Caller disconnect after acceptance, before or after journal write | Viewer and journal replay retain one confirmed input |
+
+The barriers separate adapter acceptance, journal publication and the
+caller reply. The dispatch decision and cancellation share a lock. Once
+dispatch is admitted, the write precedes a forwarded session/cancel.
+A caller disconnect cannot cancel completion of the accepted operation.
+
+The single-use handler observes only user echoes. It does not sequence
+early agent output, terminal updates or concurrent producers, handle
+a service crash between acceptance and persistence, or reconcile an
+unknown result on cold resume. Journal replay here uses the retained
+journal. Before changing the real path, carry the insertion response
+through the host independently of turn completion and verify ordering
+against early output and route changes. Keyed requests, local commands,
+queued work and Coordination keep their own acceptance rules.

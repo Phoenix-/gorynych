@@ -90,11 +90,13 @@ public sealed partial class ClientV2FaceTests
     }
 
     static async Task<string> CaptureToolDialogueAsync(string name, string entry, string cwd,
-        string dir, string path, CancellationToken ct, bool forReplacement = false, string steerText = "Say done.")
+        string dir, string path, CancellationToken ct, bool forReplacement = false, string steerText = "Say done.",
+        IdentityProbe? identity = null)
     {
         var ingress = new NativeIngress(4096, 8 << 20, trackPublication: true);
         var observed = new System.Collections.Concurrent.ConcurrentQueue<NativeSessionUpdate>();
-        var adapter = new DialogueProcess(Path.GetFullPath(entry), cwd, name, ingress, observed.Enqueue);
+        var adapter = new DialogueProcess(Path.GetFullPath(entry), cwd, name, ingress, observed.Enqueue,
+            identity == null ? null : identity.Prompts.Enqueue);
         var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
         await using var service = new Conductor(new ConductorOptions
         {
@@ -161,6 +163,25 @@ public sealed partial class ClientV2FaceTests
                 $"checkpoint={store.ReadCheckpoint(scope)?.Position}, inputs={store.ReadDialogueData(scope) != null}, " +
                 string.Join(",", ingress.Read(root).Updates.Select(r => (string?)r.Update["sessionUpdate"]));
             Assert.AreEqual(Conductor.InsertOutcome.Injected, steer.Outcome, Trace());
+            if (identity != null)
+            {
+                Assert.IsTrue(Finished());
+                identity.Native = steer.Native;
+                identity.Steer = steer.MessageId;
+                int start = wire.Rows.Count;
+                var response = await wire.Rpc.SendRequestAsync("session/prompt", Prompt(steerText, root), ct);
+                await LinkHarness.Until(() => identity.Prompts.Count == 2 &&
+                    wire.Rows.Skip(start).Any(x => x["stopReason"] != null), "second idle").WaitAsync(ct);
+                var inputs = service.Feed(root).Journal.CaptureReplay().Events(root).Where(e => e.IsInput).ToArray();
+                Assert.HasCount(3, inputs);
+                Assert.IsTrue(inputs[1].IsSteeredInput);
+                CollectionAssert.AreEqual(new[] { identity.Prompts.First().ServiceMessageId, steer.MessageId,
+                    identity.Prompts.Last().ServiceMessageId }, inputs.Select(e => e.MessageId).ToArray());
+                Assert.AreEqual((string?)response!["messageId"], inputs[2].MessageId);
+                File.WriteAllLines(Path.Combine(dir, "live.jsonl"), wire.Rows.Skip(offset).Select(x => x.ToJsonString()));
+                File.WriteAllLines(Path.Combine(dir, "source.jsonl"), observed.Select(x => x.Update.ToJsonString()));
+                return root;
+            }
             for (int attempt = 0; attempt < 30 && !loop.IsCompleted; attempt++)
             {
                 if (store.ReadCheckpoint(scope) == ingress.Read(root).Next &&
