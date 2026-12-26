@@ -188,3 +188,27 @@ It also explains why matching a rewritten journal to a later native
 read alone cannot establish continuity. The adapter and service can
 agree after replacement while the original client saw different IDs.
 See [identity across clients](ideal-architecture.md#identity-when-another-client-takes-over).
+
+## Retry identity at the insertion boundary
+
+On 2026-12-27 the Codex 2.17.0-gorynych.1 source tests for prompt
+idempotency and steering passed (14). The Claude fork at 057a9a6 passed
+six ACP v2 idempotency tests. Gorynych passed 116 tests covering mailbox
+storage, SQLite, hosted restarts and delivery. These are isolated suites,
+not a demonstration of end-to-end delegation.
+
+Both adapters can recognize an earlier keyed session/prompt by reading
+retained native identities. Codex rejects a failed lookup in the tested
+case. The Claude PromptKeys implementation treats a rejected history read
+as an empty map. A cold instance with a retained ID skipped submission.
+A cold instance with a failed read invoked the simulated submission once,
+as did an empty history. All returned the same ID. Run
+`node tools/Gorynych.JournalProbe/check-prompt-retry.mjs PATH_TO_CLAUDE_ACP`
+against a built adapter. This exercises the real key lookup and a simulated
+send. It does not establish a duplicate execution in Claude Code.
+
+An insert-only steering acknowledgement cannot inherit these guarantees.
+Before delegating retries, test both a failed lookup and a successful but
+incomplete read. Count actual dispatches independently of response IDs.
+Require an explicit guarantee for the selected operation, recipient and
+retention window. A key forgotten by the agent may start a new submission.

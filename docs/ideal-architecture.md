@@ -290,6 +290,43 @@ a client view must never trigger delivery.
 See [input evidence across cache loss](submission-evidence.md) for the
 restart experiments and proposed retention boundaries.
 
+### The bus is a client at the insertion boundary
+
+Separate the promise to carry a letter from the promise to insert a
+message. Coordination accepts a letter from the sender even if the
+recipient is offline. When it submits input it acts as a client of
+the same runtime as an interactive user. It does not need its own
+transcript or a second public prompt ID for that reason.
+
+| Owner | Minimum evidence while an obligation is open |
+| --- | --- |
+| Coordination as sender | Letter IDs, destination and incarnation, frozen batch membership and order, exact submission or enough to reproduce it, retry identity when supported, outcome and any unsettled read or report evidence |
+| Insertion authority | Acceptance or refusal, public message ID and any required retry recognition. Preserve the exposed ID on retained replay. |
+| Adapter | Native evidence and any private mapping needed to supply its public contract |
+| Runtime | In-flight routing and correlation. Persist only evidence still needed by an owner after restart. |
+
+For example, letters A and B can become one inbox prompt. After a lost
+response the sender must know which submission contained A and B. A new
+letter C cannot be appended to a retry of that submission. If a supported
+retry key survives at the recipient, resend only under that same key and
+within its guarantee. With uncertain acceptance and no such guarantee,
+leave the outcome unknown. A deliberate follow-up for unread mail is a
+new submission. An accepted insertion, provider consumption and settlement
+of a report are separate facts.
+
+The bus may need the returned public ID as a reference until settlement
+or longer for promised provenance. It need not keep a second copy of the
+recipient's ID mapping. Likewise a sender's retry key can be durable
+without making the bus responsible for deduplication at the recipient.
+Retaining an input forever is not an ACP requirement.
+
+The target is to delegate insertion where the downstream contract permits.
+Today the service can publish first, the mailbox checks a steered batch
+against journal positions and the parent prompt, and the insert-only
+extension can acknowledge handoff before a native record exists. Do not
+drop that evidence until the corresponding guarantees have moved.
+See [retry experiments](history-overlay-probe.md#retry-identity-at-the-insertion-boundary).
+
 ## Restart one component at a time
 
 For a planned conductor update with a surviving bridge and adapter host:
