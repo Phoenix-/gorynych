@@ -231,3 +231,58 @@ Each run independently reopened SQLite and checked all 256 IDs in
 order. These timings describe one machine and scripted workload.
 Host RPC still returns the complete resume sample, and the warm SQLite
 path still hashes the stored rows. Both costs grow with history.
+
+## Cold reconstruction of the three-turn Codex fixture
+
+[NativeColdPrefixReplay](../tests/Gorynych.Tests/ClientV2FaceTests.NativeColdPrefix.cs)
+takes GORYNYCH_COLD_PREFIX_COPY pointing to the stopped three-turn directory
+checked by check-native-prefix.py. The experiment replays recorded ACP v2
+events through ScriptedAdapter, V2Upstream, an in-process host, Conductor
+and a normal v2 subscriber. It makes no new provider calls. The adapter
+models the transcript, not the original configuration options.
+
+Each run starts in a fresh directory with a SQLite backup of gorynych.db
+and the original prompt receipt sidecar. This single-root fixture has no
+pending host prompts or active mailbox or report deliveries. The test
+clears HostSeen and OtherHostSeen and removes the old attachment because
+the original hosts cannot reconnect. No journal, shadow, capture.db,
+native-capture.db, replay positions or reference traces are supplied to
+the service. The test adapter supplies restart-3-history, replay_complete
+and restart-3-suffix. The warm client trace stays outside the service.
+
+| Native input | Client messages | Exact Steer receipt matches | New prompts / Steers |
+| --- | ---: | ---: | ---: |
+| Complete recorded history | 10 | 1 | 0 / 0 |
+| Steer header and chunk omitted | 9 | 0 | 0 / 0 |
+| Same Steer text with a different native ID | 10 | 0 | 0 / 0 |
+
+Only initialize and session/resume reached the adapter. Complete replay
+preserved role, order and text of all messages, the five assistant IDs,
+the tool ID, completion and exit code 0. Both identical questions remained
+distinct. All five user messages now had native IDs. The rebuilt journal
+lacked the four original end_turn records, the in-progress tool transition
+and the Steer annotation. The tool result followed the assistant reply.
+The native timeline cannot establish the original order of insertion
+relative to the active tool.
+
+The stored Handed receipt survived byte for byte in every run. It ties
+one service Steer ID to a scoped native ID and the original dispatch.
+The parent service prompt ID is present in that dispatch, without a
+native prompt binding. The other three prompts have no retained mapping.
+The receipt can identify a matching native input but cannot supply an
+omitted body or prove consumption. Current journal reconstruction does
+not substitute the service ID even for that exact match.
+
+At updatedAt + 24 hours, both warm and rebuilt journals return the
+original receipt for its key. One millisecond later the warm journal
+still pins it by service ID. The rebuilt journal contains only native IDs,
+so a reservation creates a new Pending receipt. Each lookup uses a fresh
+copy and an explicit time. The test never submits the new reservation.
+This is a loss of incidental retention beyond the guaranteed window.
+
+Treat transcript text as reconstructible only to the extent supplied by
+the harness. Keep retry guarantees independent of cache retention. A
+consumer that promises stable service message IDs needs retained exact
+bindings. A consumer that promises the original turn boundaries and tool
+chronology also needs durable ordering evidence. Neither promise follows
+from a full native resume alone.
