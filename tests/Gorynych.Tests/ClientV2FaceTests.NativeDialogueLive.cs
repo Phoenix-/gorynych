@@ -85,14 +85,20 @@ public sealed partial class ClientV2FaceTests
             Assert.Inconclusive($"Set GORYNYCH_LIVE=1 and {variable} for this adapter.");
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var ct = limit.Token;
-        var cwd = TestDirs.New();
+        var dir = TestDirs.New();
+        await CaptureToolDialogueAsync(name, entry, TestDirs.New(), dir, Path.Combine(dir, "capture.db"), ct);
+    }
+
+    static async Task<string> CaptureToolDialogueAsync(string name, string entry, string cwd,
+        string dir, string path, CancellationToken ct, bool forReplacement = false)
+    {
         var ingress = new NativeIngress(4096, 8 << 20, trackPublication: true);
         var observed = new System.Collections.Concurrent.ConcurrentQueue<NativeSessionUpdate>();
         var adapter = new DialogueProcess(Path.GetFullPath(entry), cwd, name, ingress, observed.Enqueue);
         var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
         await using var service = new Conductor(new ConductorOptions
         {
-            DataDirectory = TestDirs.New(), ServiceId = "live-dialogue", AcpV2 = true,
+            DataDirectory = dir, ServiceId = "live-dialogue", AcpV2 = true,
             Hosts = hosts, HostToken = InProcessHosts.Token,
         }, [adapter]);
         hosts.Service = service;
@@ -114,7 +120,6 @@ public sealed partial class ClientV2FaceTests
         }, ct);
         var root = (string)created!["sessionId"]!;
         var scope = new NativeScope(name, root);
-        var path = Path.Combine(TestDirs.New(), "capture.db");
         var store = new SqliteNativeIngressStore(path);
         await using var writer = await AgentHost.NativeWriter.OpenAsync(service.Agent(name), root, store, null, ct);
         Assert.IsNotNull(writer);
@@ -124,7 +129,7 @@ public sealed partial class ClientV2FaceTests
         await wire.Rpc.SendRequestAsync("session/prompt", Prompt(
             $"Use {tool} once with the exact command {command} and then say done. No other tools.", root), ct);
         bool Done() => wire.Rows.Skip(offset).Any(x => (string?)x["state"] == "idle" && x["stopReason"] != null);
-        await LinkHarness.Until(() => Done() || wire.Rows.Skip(offset).Any(x => x["toolCallId"] != null),
+        await LinkHarness.Until(() => Done() || wire.Rows.Skip(offset).Any(x => x["toolCallId"] != null && (string?)x["status"] == "in_progress"),
             "open tool").WaitAsync(ct);
         if (Done()) Assert.Fail("Provider ended before tool: " +
             ingress.Read(root).Updates.LastOrDefault(x => (string?)x.Update["state"] == "idle").Update?["error"]?.ToJsonString());
@@ -133,8 +138,25 @@ public sealed partial class ClientV2FaceTests
             dialogue: service.Feed(root));
         try
         {
+            var toolId = (string)wire.Rows.Skip(offset).First(x => x["toolCallId"] != null &&
+                (string?)x["status"] == "in_progress")["toolCallId"]!;
+            bool Finished() => wire.Rows.Skip(offset).Any(x => (string?)x["toolCallId"] == toolId &&
+                (string?)x["status"] is "completed" or "failed");
+            Assert.IsFalse(Finished());
             var steer = await service.SubmitInsertOnlyAsync(root, [new Gorynych.Acp.TextContent { Text = "Say done." }], "live", ct);
+            Assert.IsFalse(Finished(), "Tool finished before Steer response");
             await LinkHarness.Until(Done, "provider idle").WaitAsync(ct);
+            if (forReplacement)
+            {
+                // end_turn can leave the shell running. Keep the first host
+                // alive so shutdown cannot be mistaken for natural completion.
+                for (int i = 0; i < 150; i++)
+                {
+                    var state = wire.Rows.LastOrDefault(x => (string?)x["sessionUpdate"] == "state_update");
+                    if (Finished() && state?["background"] is JsonArray { Count: 0 }) break;
+                    await Task.Delay(100, ct);
+                }
+            }
             string Trace() => $"{name} steer={steer.Outcome}, loop={loop.Status}, cut={ingress.Capture(root)?.End.Position}, " +
                 $"checkpoint={store.ReadCheckpoint(scope)?.Position}, inputs={store.ReadDialogueData(scope) != null}, " +
                 string.Join(",", ingress.Read(root).Updates.Select(r => (string?)r.Update["sessionUpdate"]));
@@ -144,7 +166,30 @@ public sealed partial class ClientV2FaceTests
                 if (store.ReadCheckpoint(scope) == ingress.Read(root).Next &&
                     SessionFeed.ReadDialogue(scope, store) is { } view)
                 {
+                    if (forReplacement)
+                    {
+                        File.WriteAllLines(Path.Combine(dir, "live.jsonl"), wire.Rows.Skip(offset).Select(x => x.ToJsonString()));
+                        File.WriteAllLines(Path.Combine(dir, "history.jsonl"), view.History.Select(x => x.Patch.ToJsonString()));
+                        File.WriteAllLines(Path.Combine(dir, "source.jsonl"), observed.Select(x => x.Update.ToJsonString()));
+                    }
                     Assert.HasCount(2, view.Inputs);
+                    if (forReplacement)
+                    {
+                        Assert.IsTrue(Finished(), "No terminal tool status after the settlement window");
+                        Assert.IsEmpty(view.RootState["background"]!.AsArray());
+                    }
+                    Assert.IsTrue(view.Inputs[1].Steer);
+                    Assert.AreEqual(steer.MessageId, view.Inputs[1].Id);
+                    if (forReplacement || steer.Native != null)
+                    {
+                        Assert.IsNotNull(steer.Native);
+                        Assert.AreEqual(steer.Native.MessageId, view.Inputs[1].NativeId);
+                    }
+                    var statuses = view.History.Select(x => x.Patch)
+                        .Where(x => (string?)x["toolCallId"] == toolId && x["status"] != null)
+                        .Select(x => (string)x["status"]!).ToArray();
+                    Assert.Contains("in_progress", statuses);
+                    Console.WriteLine($"Observed tool statuses: {string.Join(",", statuses)}");
                     CollectionAssert.AreEqual(DialogueSequence(wire.Rows.Skip(offset)),
                         DialogueSequence(view.History.Select(x => x.Patch)));
                     static JsonObject[] Work(IEnumerable<JsonObject> rows) => rows.Where(r =>
@@ -177,16 +222,17 @@ public sealed partial class ClientV2FaceTests
                     Assert.IsTrue(JsonNode.DeepEquals(background, view.RootState["background"]));
                     CheckColdDialogue(path, scope, view.Checkpoint, observed.ToArray(),
                         service.Feed(root).Journal, live.ToArray());
-                    return;
+                    return root;
                 }
                 await Task.Delay(100, ct);
             }
-            Assert.Fail(Trace());
+            throw new AssertFailedException(Trace());
         }
         finally
         {
             stop.Cancel();
             await loop.WaitAsync(ct);
+            if (forReplacement) await hosts.KillAsync(name);
         }
     }
 }
