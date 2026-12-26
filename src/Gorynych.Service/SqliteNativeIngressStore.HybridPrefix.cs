@@ -25,7 +25,35 @@ internal sealed partial class SqliteNativeIngressStore
 
     sealed record CheckedPrefix(HybridPrefix Prefix, Guid Attachment, string? Previous, HashSet<string> Ids, HashSet<Guid> Owners);
 
-    static CheckedPrefix? LoadPrefix(SqliteCommand cmd, NativeScope scope, SessionFeed.HistoricalDialogue old)
+    // One writer-local hint. Keep IDs and hashes only, never frames or caller-owned
+    // JSON. A hit still requires the exact bytes of every row in the transaction.
+    sealed record VerifiedAppend(NativeScope Scope, Guid Token, Cursor Checkpoint, string Dialogue,
+        string Sample, Cursor End, string[] Hashes, HashSet<string> Ids);
+
+    volatile VerifiedAppend? verifiedAppend;
+
+    static string SampleHash(NativeHostRead.ResumeSample sample) =>
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(sample, HybridJson.Default.ResumeSample)));
+
+    static bool StillVerified(SqliteCommand cmd, string[] hashes)
+    {
+        cmd.CommandText = "SELECT ordinal,digest FROM native_hybrid_heads WHERE adapter=$a AND root=$r";
+        using (var head = cmd.ExecuteReader())
+            if (!head.Read() || head.GetInt64(0) != hashes.Length || head.GetString(1) != hashes[^1])
+                return false;
+        cmd.CommandText = """
+            SELECT ordinal,payload FROM native_hybrid_turns WHERE adapter=$a AND root=$r ORDER BY ordinal
+            """;
+        using var rows = cmd.ExecuteReader();
+        foreach (var (index, hash) in hashes.Index())
+            if (!rows.Read() || rows.GetInt64(0) != index + 1L || rows[1] is not byte[] bytes ||
+                Convert.ToHexString(SHA256.HashData(bytes)) != hash)
+                return false;
+        return !rows.Read();
+    }
+
+    static CheckedPrefix? LoadPrefix(SqliteCommand cmd, NativeScope scope, SessionFeed.HistoricalDialogue old,
+        List<string>? hashes = null)
     {
         cmd.CommandText = """
             SELECT count(*) FROM sqlite_master WHERE type='table'
@@ -90,6 +118,7 @@ internal sealed partial class SqliteNativeIngressStore
             turns.Add(turn);
             previous = current;
             current = Convert.ToHexString(SHA256.HashData(bytes));
+            hashes?.Add(current);
         }
         if (count != turns.Count || current != digest) throw new InvalidDataException("Incomplete hybrid prefix");
         return preview == null ? null : new(new(preview, turns.ToArray(), current!) { LatestPreview = latest! }, token, previous, seen, owners);
@@ -144,34 +173,52 @@ internal sealed partial class SqliteNativeIngressStore
             if (SessionFeed.DecodeDialogue(scope, view) is not { } old || old.Checkpoint != prior.Checkpoint ||
                 old.Digest != prior.Digest) return NativeCommitResult.Conflict;
             using var cmd = ScopedCommand(db, tx, scope);
-            var saved = LoadPrefix(cmd, scope, old);
-            // The identical first append on a new segment is a valid retry.
-            // Check it before rejecting reuse of a connection or attachment.
-            if (saved != null && saved.Attachment == attachment && saved.Previous == expectedDigest &&
-                saved.Prefix.Digest == digest && saved.Prefix.LatestPreview.SameAs(preview))
-                return NativeCommitResult.Unchanged;
-            if (saved?.Prefix.Digest != expectedDigest) return NativeCommitResult.Conflict;
-
-            // Validate the same frozen representation that will be read back.
             var frozen = JsonSerializer.Deserialize(bytes, HybridJson.Default.HybridEntry)!;
-            if (previousEnd != null)
+            var hint = verifiedAppend;
+            var hashes = new List<string>();
+            Cursor after;
+            HashSet<string> ids;
+            string sampleHash;
+            if (previousEnd == null && hint != null && hint.Scope == scope && hint.Token == attachment &&
+                hint.Checkpoint == old.Checkpoint && hint.Dialogue == old.Digest && hint.Hashes[^1] == expectedDigest &&
+                hint.Sample == SampleHash(preview.Sample) && StillVerified(cmd, hint.Hashes))
             {
-                if (saved == null || saved.Owners.Contains(attachment) || saved.Prefix.Turns[^1].End != previousEnd ||
-                    !VerifiedRestart(saved.Prefix, frozen.Sample!)) return NativeCommitResult.Conflict;
+                after = hint.End;
+                ids = new(hint.Ids, StringComparer.Ordinal);
+                hashes.AddRange(hint.Hashes);
+                sampleHash = hint.Sample;
             }
-            else if (saved != null)
+            else
             {
-                if (saved.Attachment != attachment || !saved.Prefix.LatestPreview.SameAs(preview))
-                    return NativeCommitResult.Conflict;
+                var saved = LoadPrefix(cmd, scope, old, hashes);
+                // The identical first append on a new segment is a valid retry.
+                // Check it before rejecting reuse of a connection or attachment.
+                if (saved != null && saved.Attachment == attachment && saved.Previous == expectedDigest &&
+                    saved.Prefix.Digest == digest && saved.Prefix.LatestPreview.SameAs(preview))
+                    return NativeCommitResult.Unchanged;
+                if (saved?.Prefix.Digest != expectedDigest) return NativeCommitResult.Conflict;
+
+                if (previousEnd != null)
+                {
+                    if (saved == null || saved.Owners.Contains(attachment) || saved.Prefix.Turns[^1].End != previousEnd ||
+                        !VerifiedRestart(saved.Prefix, frozen.Sample!)) return NativeCommitResult.Conflict;
+                }
+                else if (saved != null)
+                {
+                    if (saved.Attachment != attachment || !saved.Prefix.LatestPreview.SameAs(preview))
+                        return NativeCommitResult.Conflict;
+                }
+                else if (frozen.Sample is not { Replay.History.Count: > 0, Tail.Count: > 0 } sample ||
+                    !ValidInitialSample(old, sample)) return NativeCommitResult.Conflict;
+                after = frozen.Sample?.Next ?? saved!.Prefix.Turns[^1].End;
+                ids = saved?.Ids ?? HybridIdentities(old);
+                sampleHash = SampleHash(frozen.Sample ?? saved!.Prefix.LatestPreview.Sample);
             }
-            else if (frozen.Sample is not { Replay.History.Count: > 0, Tail.Count: > 0 } sample ||
-                !ValidInitialSample(old, sample)) return NativeCommitResult.Conflict;
-            var after = frozen.Sample?.Next ?? saved!.Prefix.Turns[^1].End;
-            if (!ValidateHybridTurn(frozen.Turn, after, saved?.Ids ?? HybridIdentities(old), scope.Root))
+            if (!ValidateHybridTurn(frozen.Turn, after, ids, scope.Root))
                 return NativeCommitResult.Conflict;
 
             var before = BeforeGrowth(db, tx);
-            if (saved == null)
+            if (hashes.Count == 0)
             {
                 cmd.CommandText = """
                     CREATE TABLE IF NOT EXISTS native_hybrid_turns(
@@ -183,7 +230,7 @@ internal sealed partial class SqliteNativeIngressStore
                     """;
                 cmd.ExecuteNonQuery();
             }
-            cmd.Parameters.AddWithValue("$i", (saved?.Prefix.Turns.Length ?? 0) + 1);
+            cmd.Parameters.AddWithValue("$i", hashes.Count + 1);
             cmd.Parameters.AddWithValue("$bytes", bytes);
             cmd.CommandText = "INSERT INTO native_hybrid_turns(adapter,root,ordinal,payload) VALUES($a,$r,$i,$bytes)";
             WriteSingleRow(cmd);
@@ -194,7 +241,12 @@ internal sealed partial class SqliteNativeIngressStore
                 """;
             WriteSingleRow(cmd);
             FinishGrowth(db, tx, scope, before);
+            hashes.Add(digest);
+            var nextHint = hashes.Count <= 4096 && ids.All(id => id is { Length: <= 256 })
+                ? new VerifiedAppend(scope, attachment, old.Checkpoint, old.Digest, sampleHash, frozen.Turn.End,
+                    hashes.ToArray(), ids) : null;
             tx.Commit();
+            verifiedAppend = nextHint;
             return NativeCommitResult.Committed;
         }
         catch (JsonException e) { throw new InvalidDataException("Invalid hybrid entry", e); }
