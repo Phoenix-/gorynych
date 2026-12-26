@@ -194,6 +194,41 @@ and exits nonzero for the reordered fixture even when the C# refusal test
 passes. Joined text is diagnostic only. This check is specific to these
 fixtures and does not certify arbitrary databases or authenticate data.
 
+### Isolated hybrid output
+
+[NativeHybridPreview](../src/Gorynych.Service/NativeHybridPreview.cs) accepts
+one narrow Codex case on a dedicated ACP v2 observer. It compares four
+text messages by role and ID using the two durable service-to-native
+bindings. Only this comparison joins contiguous text chunks. It checks
+one linked shell command and terminal, launch details, completed status,
+exit 0 and an empty background list. A shorter display command in the
+saved stream stays in place. The successor may supply session metadata
+and usage followed by idle, with no pending work or child sessions.
+
+[PreviewSettledAsync](../src/Gorynych.Service/SessionFeed.NativeObserver.cs)
+writes the **saved publication order**, one replay marker and the new
+idle suffix. In the first live run the source delivered a terminal
+refresh before the Steer echo. The client already had the accepted
+Steer before that refresh. Replaying raw source order would change
+the conversation. The isolated observer received 20 saved frames, one
+marker and six successor frames. The strict observer on a different
+connection rejected the same reordered replay and received zero.
+
+The observer reads the verified predecessor under the new attachment,
+checks for service inputs and validates both windows again after writing.
+A changed window can invalidate the result after frames have gone out.
+Local revocation and newly observed native receipts stop the next frame.
+Discard the output on failure. Even a successful preview seals the
+connection for further publication. It grants no live subscription,
+cursor, input permission or durable continuation. Ordinary replay still
+requires exact overlap.
+
+Run NativeFollowToolSteerLive with the Codex entry to compare
+`hybrid.jsonl` with the original history, marker and projected suffix.
+NativeHybridPreviewRequiresSettledWorkAndFreshRoute exercises a scripted
+restart with distinct tool and terminal IDs, malformed evidence, a new
+receipt, owner revocation and new work during output.
+
 ## Decision by path
 
 | Path | Decision and evidence still needed |

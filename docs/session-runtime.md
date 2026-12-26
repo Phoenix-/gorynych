@@ -748,6 +748,10 @@ The optional `NativeFollowToolSteerLive` variant runs the tool and Steer on
 the first host and retains source and live frames alongside the history.
 See the [combined probe](native-cutover-review.md#tool-steer-and-replacement-on-one-codex-root)
 for the observed refusal and the distinction between end_turn and tool exit.
+On reordered Codex work this test first tries a separate
+[one-shot hybrid output](native-cutover-review.md#isolated-hybrid-output).
+Only that disposable connection receives the preview. It has no publication
+position and cannot resume or send a prompt.
 
 This is a bounded diagnostic. It repeatedly reads the retained window
 and the previous dialogue, including on idle polls. It does not subscribe

@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.JsonRpc;
+using Gorynych.Service.Hosts;
 using Observation = Gorynych.Service.AgentHost.NativeWriter.Observation;
 using Continuation = Gorynych.Service.SqliteNativeIngressStore.HistoricalContinuation;
 
@@ -18,8 +19,29 @@ public sealed partial class AgentHost
         internal SessionFeed.NativeObserver ObserveOn(DuplexLink pipe) =>
             host.CreateObserver(this, scope.Root, pipe);
 
-        internal bool Owns(Observation sample) => Current() && sample.Attachment == token &&
-            sample.Next.Connection == link.NativeConnectionId && host.RouteOf(scope.Root) == link;
+        internal bool Owns(Observation sample) => sample.Attachment == token && Owns(sample.Next);
+        internal bool Owns(NativeIngress.Cursor end) => Current() && end.Root == scope.Root &&
+            end.Connection == link.NativeConnectionId && host.RouteOf(scope.Root) == link;
+
+        internal sealed record Preview(SessionFeed.HistoricalDialogue Previous, NativeHostRead.ResumeSample Sample)
+        {
+            internal bool SameAs(Preview other) =>
+                Previous.Checkpoint == other.Previous.Checkpoint && Previous.Digest == other.Previous.Digest &&
+                Sample.Next == other.Sample.Next && Sample.Replay.End == other.Sample.Replay.End &&
+                NativeRangeProof.Create(NativeHostRead.ReplayDomain, Sample.Replay.End, Sample.Replay.History) ==
+                    NativeRangeProof.Create(NativeHostRead.ReplayDomain, other.Sample.Replay.End, other.Sample.Replay.History) &&
+                NativeRangeProof.Create(Sample.Replay.End.Position, Sample.Next, Sample.Tail) ==
+                    NativeRangeProof.Create(other.Sample.Replay.End.Position, other.Sample.Next, other.Sample.Tail);
+        }
+
+        internal async Task<Preview?> ReadPreviewAsync(CancellationToken ct)
+        {
+            if (scope.Adapter != "codex-acp" || !Current() || link.NativeConnectionId is not Guid connection ||
+                await NativeHostRead.SampleAsync(host, link, scope.Root, ct) is not { } sample ||
+                SessionFeed.ReadReplacementDialogue(scope, store, token, connection) is not { } old ||
+                !NativeHybridPreview.Matches(old, sample) || !Owns(sample.Next)) return null;
+            return new(old, sample);
+        }
 
         internal async Task<Continuation?> ReadForObserverAsync(Observation sample, CancellationToken ct, bool allowGrowth)
         {
@@ -73,7 +95,7 @@ internal sealed partial class SessionFeed
         readonly SemaphoreSlim serial = new(1, 1);
         volatile ObserverPosition? sent;
         internal ObserverPosition? LastPublished => sent;
-        bool failed;
+        volatile bool outputSealed;
 
         internal NativeObserver(Conductor service, SessionFeed feed, AgentHost.NativeWriter writer, DuplexLink pipe)
         {
@@ -94,13 +116,45 @@ internal sealed partial class SessionFeed
 
         internal Action<string, string>? Trace { set => target.Rpc.Trace = value; }
 
+        // One disposable output. No registration, durable continuation or
+        // reusable publication position, even when every write succeeds.
+        internal async Task<bool> PreviewSettledAsync(CancellationToken ct)
+        {
+            await serial.WaitAsync(ct);
+            try
+            {
+                if (outputSealed || sent != null || !await ReadyAsync(writer, ct) ||
+                    await writer.ReadPreviewAsync(ct) is not { } preview) return false;
+                bool Owns() => writer.Owns(preview.Sample.Next) && Interlocked.Read(ref feed.nativeReceiptVersion) == 0;
+                if (!await ReadyAsync(writer, ct) || !Owns()) return false;
+                outputSealed = true; // Seal the connection before the first possible write.
+                using var interrupt = ct.Register(() => { _ = target.Rpc.DisposeAsync().AsTask(); });
+                if (!await ReplayAsync(Owns, preview.Previous, ct)) return false;
+                foreach (var row in preview.Sample.Tail)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (V2ClientProjection.Update(row, false) is not { } patch ||
+                        !await SendAsync(Owns, row.SessionId, patch, false)) return false;
+                }
+                if (await writer.ReadPreviewAsync(ct) is not { } after || !preview.SameAs(after)) return false;
+                await feed.gate.WaitAsync(ct);
+                try
+                {
+                    ct.ThrowIfCancellationRequested();
+                    return !feed.Retired && !target.Rpc.IsClosed && Owns() && !feed.HasSuccessorInput;
+                }
+                finally { feed.gate.Release(); }
+            }
+            finally { serial.Release(); }
+        }
+
         internal Task<AgentHost.NativeWriter.Stop> FollowAsync(TimeSpan interval, TimeSpan timeout,
             CancellationToken ct, TimeSpan? idleLimit = null) =>
             writer.FollowAsync(this, interval, timeout, ct, idleLimit);
 
         internal async Task<bool> ReadyAsync(AgentHost.NativeWriter owner, CancellationToken ct)
         {
-            if (owner != writer || !target.IsV2 || target.Rpc.IsClosed) return false;
+            if (outputSealed || owner != writer || !target.IsV2 || target.Rpc.IsClosed) return false;
             await feed.gate.WaitAsync(ct);
             try { return !feed.Retired && !feed.HasSuccessorInput; }
             finally { feed.gate.Release(); }
@@ -125,7 +179,7 @@ internal sealed partial class SessionFeed
             bool started = false;
             try
             {
-                if (failed || !target.IsV2 || target.Rpc.IsClosed) return null;
+                if (outputSealed || !target.IsV2 || target.Rpc.IsClosed) return null;
                 var view = await writer.ReadForObserverAsync(sample, ct, allowGrowth: committed);
                 if (view == null) return null;
                 var skip = sent?.Prefix.Count ?? 0;
@@ -140,7 +194,7 @@ internal sealed partial class SessionFeed
                 if (sent == next) return sent;
                 started = true;
                 Func<bool> owns = () => writer.Owns(sample);
-                if (sent == null && !await ReplayAsync(owns, view, ct)) return null;
+                if (sent == null && !await ReplayAsync(owns, view.Previous, ct)) return null;
                 foreach (var row in view.Rows.Skip(skip))
                 {
                     ct.ThrowIfCancellationRequested();
@@ -155,7 +209,7 @@ internal sealed partial class SessionFeed
             }
             finally
             {
-                if (started) failed = true;
+                if (started) outputSealed = true;
                 serial.Release();
             }
         }
@@ -174,10 +228,10 @@ internal sealed partial class SessionFeed
             finally { feed.gate.Release(); }
         }
 
-        async Task<bool> ReplayAsync(Func<bool> owns, Continuation view, CancellationToken ct)
+        async Task<bool> ReplayAsync(Func<bool> owns, HistoricalDialogue previous, CancellationToken ct)
         {
             List<string> routes = [feed.SessionId];
-            foreach (var (session, patch) in view.Previous.History)
+            foreach (var (session, patch) in previous.History)
             {
                 ct.ThrowIfCancellationRequested();
                 if (!await SendAsync(owns, session, patch.DeepClone().AsObject(), true)) return false;

@@ -61,6 +61,33 @@ public sealed partial class ClientV2FaceTests
         return Tool(rows) > resumed;
     }
 
+    static async Task CheckHybridWireAsync(Writer writer, SessionFeed.HistoricalDialogue original,
+        IReadOnlyList<NativeSessionUpdate> tail, CancellationToken ct, string? dir = null)
+    {
+        await using var wire = new ObserverWire(writer);
+        await wire.InitializeAsync(ct);
+        bool accepted = await wire.Output.PreviewSettledAsync(ct);
+        await wire.FlushAsync(ct);
+        var frames = wire.Rows.ToArray();
+        if (dir != null)
+            File.WriteAllLines(Path.Combine(dir, "hybrid.jsonl"), frames.Select(x => x.Patch.ToJsonString()));
+        Assert.IsTrue(accepted, $"Hybrid rejected after {frames.Length} frames");
+        Assert.IsNull(wire.Output.LastPublished);
+        var expected = original.History.Select(x => x.Patch)
+            .Append(new JsonObject { ["sessionUpdate"] = "replay_complete" })
+            .Concat(tail.Select(row => V2ClientProjection.Update(row, false))).ToArray();
+        Assert.AreEqual(expected.Length, frames.Length);
+        for (int i = 0; i < frames.Length; i++)
+        {
+            Assert.AreEqual(original.Checkpoint.Root, frames[i].Target);
+            Assert.IsTrue(JsonNode.DeepEquals(expected[i], frames[i].Patch), $"Hybrid frame {i}");
+        }
+        Assert.IsFalse(await wire.Output.PreviewSettledAsync(ct));
+        await wire.FlushAsync(ct);
+        Assert.HasCount(frames.Length, wire.Rows);
+        Console.WriteLine($"Hybrid verified {original.History.Count} + 1 + {tail.Count} frames");
+    }
+
     static async Task FollowLiveAsync(string name, string variable, bool toolSteer)
     {
         var entry = Environment.GetEnvironmentVariable(variable);
@@ -145,6 +172,15 @@ public sealed partial class ClientV2FaceTests
                     var token = store.ReadRoute(scope)!.Value.Token;
                     await using var writer = await Writer.OpenAsync(service.Agent(name), root, store, token, ct);
                     Assert.IsNotNull(writer);
+                    if (reordered)
+                    {
+                        var replay = ingress.ReadReplay(root)!;
+                        var expectedTail = ingress.Read(root, replay.End).Updates;
+                        await CheckHybridWireAsync(writer, original, expectedTail, ct, dir);
+                        Assert.IsNull(store.ReadContinuation(scope));
+                        Assert.AreEqual(checkpoint, store.ReadCheckpoint(scope));
+                        Assert.AreEqual(inputs, store.ReadDialogueData(scope));
+                    }
                     await using var observer = new ObserverWire(writer);
                     await observer.InitializeAsync(ct);
                     using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);

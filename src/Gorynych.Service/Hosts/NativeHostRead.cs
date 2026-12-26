@@ -57,7 +57,7 @@ internal static class NativeHostRead
     // A diagnostic pair only. Neither half can be decoded as a normal pull or a base.
     const string ReplayKey = "gorynych/nativeReplayWindow";
     const string SuffixKey = "gorynych/nativeReplaySuffix";
-    const long ReplayDomain = -2;
+    internal const long ReplayDomain = -2;
 
     internal sealed record ResumeSample(NativeIngress.ReplaySlice Replay, NativeIngress.Cursor Next,
         IReadOnlyList<NativeSessionUpdate> Tail);
