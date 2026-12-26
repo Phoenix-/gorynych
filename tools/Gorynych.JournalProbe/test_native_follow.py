@@ -103,11 +103,12 @@ class ExecutionEvidence(unittest.TestCase):
         word = "a123456789"
         history = [chunk("user", "s", f"Remember the test word {word} for later.")]
         resume = [dict(history[0], messageId="s-native")]
-        idle = dict(sessionUpdate="state_update", state="idle", stopReason="end_turn")
-        live = [chunk("user", "q1", "Recall?"), chunk("agent", "a1", word), idle]
-        source = [dict(live[0], messageId="n1"), *live[1:]]
-        final = [chunk("user", "q2", "Again?"), chunk("agent", "a2", word), idle]
-        last = [dict(final[0], messageId="n2"), *final[1:]]
+        running = dict(sessionUpdate="state_update", state="running", background=[])
+        idle = dict(running, state="idle", stopReason="end_turn")
+        live = [running, chunk("user", "q1", "Recall?"), running, chunk("agent", "a1", word), idle]
+        source = [running, dict(live[1], messageId="n1"), *live[3:]]
+        final = [running, chunk("user", "q2", "Again?"), running, chunk("agent", "a2", word), idle]
+        last = [running, dict(final[1], messageId="n2"), *final[3:]]
         middle = history + live
         after = middle + final
 
@@ -121,14 +122,18 @@ class ExecutionEvidence(unittest.TestCase):
                 check(concurrent=bad)
         for key in ["s-native", "q1", "n1", "a1"]:
             with self.assertRaises(ValueError):
-                check(native=[dict(last[0], messageId=key), *last[1:]])
+                check(native=[running, dict(last[1], messageId=key), *last[2:]])
         with self.assertRaises(ValueError):
             check(client=live, native=source, end=middle + live)
         with self.assertRaises(ValueError):
             check(end=history + final)
-        repeated = [dict(live[0], messageId="q2"), *final[1:]]
+        repeated = [running, dict(live[1], messageId="q2"), *final[2:]]
         with self.assertRaises(ValueError):
-            check(client=repeated, native=[dict(live[0], messageId="n2"), *last[1:]], end=middle + repeated)
+            check(client=repeated, native=[running, dict(live[1], messageId="n2"), *last[2:]], end=middle + repeated)
+        for bad in [last[1:], [running, last[2], last[1], idle],
+                    [*last[:-1], dict(idle, background=[{"type": "terminal"}])]]:
+            with self.assertRaises(ValueError):
+                check(native=bad)
 
     def test_isolated_preview(self):
         def message(role, key, *chunks):

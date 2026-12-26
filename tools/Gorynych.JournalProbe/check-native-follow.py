@@ -272,11 +272,46 @@ def verify_next(before, after, source, live, history, prior=()):
     return client[0]["content"]
 
 
+def verify_text_flow(source, wire):
+    # The conductor publishes its own running state and input before the
+    # native echo. Keep every other position. State metadata and usage
+    # snapshots are projected separately and are outside this comparison.
+    def kind(row):
+        return row["sessionUpdate"]
+
+    def state(row, phase):
+        require(kind(row) == "state_update" and row["state"] == phase
+                and row.get("background") == [] and row.get("error") is None
+                and row.get("stopReason") == ("end_turn" if phase == "idle" else None),
+                "unexpected foreground boundary")
+
+    require(len(wire) == len(source) + 1 and len(source) >= 4, "unexpected turn length")
+    state(wire[0], "running")
+    require(kind(wire[1]) == "user_message_chunk", "missing service input")
+    for rows in (source, wire[2:]):
+        state(rows[0], "running")
+        state(rows[-1], "idle")
+    echoed = False
+    expected = []
+    for row in source[1:-1]:
+        if kind(row) == "user_message_chunk":
+            require(not echoed and row["content"] == wire[1]["content"], "unexpected native input")
+            echoed = True
+        else:
+            require(kind(row) in ("session_info_update", "usage_update") or
+                    (echoed and kind(row) == "agent_message_chunk"), "unaccounted native work")
+            expected.append(row)
+    require(echoed, "missing native input")
+    same("native updates", expected, wire[3:-1])
+
+
 def verify_joined_turns(before, middle, after, history, resume, source, live, concurrent,
                         final_source, final_live):
     # Compare every projected frame, including states. Native and service user
     # IDs may differ, but neither identity may reappear in the subsequent turn.
     same("concurrent delivery", concurrent, live)
+    verify_text_flow(source, live)
+    verify_text_flow(final_source, final_live)
     first = verify_next(before, middle, source, live, history, resume)
     second = verify_next(middle, after, final_source, final_live, history, resume + source + live)
     require(first != second, "expected two distinct questions")
