@@ -42,6 +42,46 @@ public sealed partial class ClientV2FaceTests
         }
     }
 
+    [TestMethod]
+    public async Task UnkeyedPromptCancelledAfterPublicationKeepsServiceIdWithoutDispatch()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var agent = new TurnAgent("turns");
+        await using var service = new Conductor(new ConductorOptions
+        {
+            DataDirectory = TestDirs.New(), ServiceId = "cancel-before-dispatch", AcpV2 = true
+        }, [agent]);
+        await using var client = await ConnectAsync(service, 2, ct);
+        var created = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionNew,
+            new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+        var root = (string)created!["sessionId"]!;
+        var feed = service.Feed(root);
+        string id;
+        await feed.ForwardGate.WaitAsync(ct);
+        try
+        {
+            var response = await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionPrompt, Prompt("same", root), ct);
+            id = (string)response!["messageId"]!;
+            await LinkHarness.Until(() => client.Rows.Any(row => (string?)row["sessionUpdate"] == "user_message_chunk"
+                && (string?)row["messageId"] == id), "published user input").WaitAsync(ct);
+            Assert.IsEmpty(agent.Prompts);
+            var epoch = feed.PromptCancelEpoch;
+            await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = root });
+            await LinkHarness.Until(() => feed.PromptCancelEpoch != epoch, "cancel before dispatch").WaitAsync(ct);
+        }
+        finally { feed.ForwardGate.Release(); }
+
+        await LinkHarness.Until(() => client.Rows.Any(row => (string?)row["stopReason"] == "cancelled"),
+            "cancelled turn").WaitAsync(ct);
+        Assert.IsEmpty(agent.Prompts);
+        Assert.AreEqual(id, feed.Journal.CaptureReplay().Events(root).Single(row => row.IsInput).MessageId);
+        await using var reader = await ConnectAsync(service, 2, ct);
+        await reader.Rpc.SendRequestAsync(AcpMethods.Agent.SessionResume, HybridRequest(root, Path.GetTempPath()), ct);
+        Assert.AreEqual(id, (string?)reader.Rows.Single(row => (string?)row["sessionUpdate"] == "user_message_chunk")["messageId"]);
+        Assert.IsEmpty(agent.Prompts);
+    }
+
     sealed class IdentityProbe
     {
         internal readonly ConcurrentQueue<NativePromptBinding> Prompts = new();
@@ -130,6 +170,15 @@ public sealed partial class ClientV2FaceTests
                 var matches = native.Select(id => id != null && users.Count(u => u == id) == 1).ToArray();
                 Console.WriteLine($"pass={pass} users={users.Length} matched={string.Join(",", matches)} receipts=" +
                     feed.Journal.ReadSteerEvidence(new(name, root), replay.History).Count);
+                if (name == "codex-acp" && Environment.GetEnvironmentVariable("GORYNYCH_TEST_PROMPT_ID") == "1")
+                {
+                    Assert.AreEqual(services[0], native[0]);
+                    Assert.AreNotEqual(services[1], native[1]);
+                    Assert.AreEqual(services[2], native[2]);
+                    CollectionAssert.AreEqual(native, users);
+                    CollectionAssert.AreEqual(native, client.Rows.Where(r => (string?)r["sessionUpdate"] == "user_message")
+                        .Select(r => (string?)r["messageId"]).ToArray());
+                }
                 if (previous != null) CollectionAssert.AreEqual(previous, users);
                 previous = users;
                 Assert.AreEqual(1, client.Rows.Count(x => (string?)x["sessionUpdate"] == "replay_complete"));

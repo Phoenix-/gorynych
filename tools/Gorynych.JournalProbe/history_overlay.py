@@ -208,6 +208,11 @@ def identity(directory, transcript):
             if actual != want or [row for row, _ in view] != history:
                 raise ValueError(f"invalid {label} overlay on pass {i}")
             counts[label] = sum(map(bool, actual))
+            # Explicit links and preserved public IDs are different measurements.
+            # A matching adapter ID needs no separate overlay entry.
+            if label in ("receipt", "empty"):
+                public = [link or key for link, key in zip(actual, native)]
+                counts[f"public_{label}"] = sum(a == b for a, b in zip(public, service))
     return counts
 
 

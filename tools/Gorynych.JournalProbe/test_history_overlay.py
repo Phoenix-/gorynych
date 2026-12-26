@@ -73,7 +73,15 @@ class OverlayTests(unittest.TestCase):
             save("live", messages("service"))
             for name in ("source", "cold-1", "cold-2", "client-1", "client-2"):
                 save(name, messages("native"))
-            self.assertEqual(identity(directory, transcript), {"full": 3, "receipt": 1, "empty": 0, "ambiguous": 1})
+            counts = identity(directory, transcript)
+            self.assertEqual(counts, {"full": 3, "receipt": 1, "empty": 0, "ambiguous": 1,
+                                      "public_receipt": 1, "public_empty": 0})
+            for index in (0, 2):
+                pairs[index]["service"] = pairs[index]["native"]
+            save("pairs", pairs)
+            save("live", messages("service"))
+            direct = identity(directory, transcript)
+            self.assertEqual((direct["public_receipt"], direct["public_empty"]), (3, 2))
             swapped = list(messages("native"))
             save("client-2", swapped[:2] + swapped[4:] + swapped[2:4])
             with self.assertRaisesRegex(ValueError, "cold inputs"):

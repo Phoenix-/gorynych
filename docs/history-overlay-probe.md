@@ -135,3 +135,55 @@ The offline check does not change client output or establish consumption.
 
 The installed Claude adapter 0.119.2-gorynych.2 reported -32000
 (expired login) before tool use. The Claude live case remains unverified.
+
+## Service-issued prompt IDs on the isolated Codex adapter
+
+The [ACP v2 prompt lifecycle](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+identifies user messages and their chunks by messageId. The service
+already supplies its own ID to the adapter in _meta["gorynych/messageId"].
+The test uses this existing private field on a trusted local link.
+No client capability or ordinary adapter behavior changes.
+
+Use a clean checkout of the Codex fork at 28a88dd with its build
+dependencies installed. From the repository root, choose a fresh
+output file and run the following in a disposable PowerShell process.
+
+    $entry = Join-Path $env:TEMP ("prompt-" + [guid]::NewGuid() + ".mjs")
+    node tools/Gorynych.JournalProbe/build-prompt-id-probe.mjs CHECKOUT $entry
+    $env:CODEX_PATH = (Get-Command codex.exe).Source
+    $env:CODEX_CONFIG = '{"model_reasoning_effort":"low"}'
+    $env:GORYNYCH_TEST_PROMPT_ID = '1'
+    $env:GORYNYCH_LIVE = '1'
+    $env:GORYNYCH_CODEX_DIALOGUE_ENTRY = $entry
+    dotnet test --project tests/Gorynych.Tests -c Release --filter "FullyQualifiedName~NativeInputIdentityLive" --report-trx
+
+The builder replaces one unkeyed prompt branch in memory. It requires a
+service-issued UUID and deliberately fails if missing or malformed. It
+does not authenticate callers, handle collisions or negotiate support.
+Never install or expose this adapter. Keyed requests and the independent
+Steer control retain their existing handling.
+
+Run the offline identity command above on the resulting directory and
+the matching Codex rollout. The explicit evidence counts stay 3/1/0.
+The public counts include messages whose ID already matches. Both cold
+copies agreed in each run.
+
+| Adapter | Directly preserved public IDs | With offline Steer receipt |
+| --- | ---: | ---: |
+| Installed 2.17.0-gorynych.1 | 0/3 | 1/3 |
+| Isolated unkeyed prompt change | 2/3 | 3/3 |
+
+Both ordinary prompts kept their IDs through submission, live updates,
+the adapter's native recording, and two independent cold client replays.
+The second prompt repeated the exact Steer text. The actual cold client
+still saw the adapter's separate Steer ID. Applying the receipt is only
+an offline comparison. The only observed upstream methods during each
+recovery were initialize, _session/read and session/resume.
+
+UnkeyedPromptCancelledAfterPublicationKeepsServiceIdWithoutDispatch
+holds ForwardGate until the client has received both the response and
+the input, then sends session/cancel. The adapter receives zero prompts.
+A second client sees the same ID from the retained journal. This is a
+journal-backed reopen. Without an adapter event, an alias cannot recover
+the body after eviction. Keep the original acceptance boundary and
+preserve such entries separately before considering cache removal.
