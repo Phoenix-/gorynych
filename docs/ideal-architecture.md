@@ -11,6 +11,31 @@ A useful test is to ask who can answer a retry after everyone else restarts.
 That participant needs enough evidence to answer it. A component that merely
 observed the operation may be able to forget it as soon as it disconnects.
 
+## Target for the transport core
+
+The transport core owns no durable state and assigns no public message
+identities. It routes requests, correlates in-flight work and relays the
+insertion authority's answer. A fresh core can reconnect using the state
+of the participants. A local cache can accelerate this, but discarding it
+must never change the answer to a retry or the identity of a retained
+message. A component that accepts work before forwarding it has taken on
+an additional role and must own the consequences of that acceptance.
+
+The inter-agent bus is a reliable client of this transport. It keeps its
+outbox, delivery keys and outstanding obligations. The receiving agent
+owns insertion and its retained transcript. A single process or database
+can serve several roles without transferring these duties to the core.
+
+Before adding a persistent field, identify the promise that would break
+without it, its owner and the point at which the owner can forget it.
+Prefer removing a dependency on a second transcript over building a
+universal history store. Product archives, service-only facts and
+coordination records belong to the features that need them.
+
+This is a migration criterion. The current service still accepts some
+inputs locally. Keep its receipts, bindings and journal evidence until a
+replacement passes cold retry, cancellation and client handover tests.
+
 ## Two ways to say “run the tests”
 
 **A user sends a prompt.** The client submits “run the tests” with key K to
