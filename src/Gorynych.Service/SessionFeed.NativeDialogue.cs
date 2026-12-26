@@ -89,9 +89,15 @@ internal sealed partial class SessionFeed
             $"dialogue-v1/{scope.Adapter}/{graph.Digest}/{json}")));
     }
 
-    internal static HistoricalDialogue? ReadDialogue(NativeScope scope, SqliteNativeIngressStore store)
+    internal static HistoricalDialogue? ReadDialogue(NativeScope scope, SqliteNativeIngressStore store) =>
+        DecodeDialogue(scope, store.ReadDialogueView(scope));
+
+    internal static HistoricalDialogue? ReadReplacementDialogue(NativeScope scope,
+        SqliteNativeIngressStore store, Guid attachment, Guid connection) =>
+        DecodeDialogue(scope, store.ReadReplacementView(scope, attachment, connection));
+
+    static HistoricalDialogue? DecodeDialogue(NativeScope scope, SqliteNativeIngressStore.NativeView? view)
     {
-        var view = store.ReadDialogueView(scope);
         if (view?.Inputs is not { } saved || view.Base is not { } cut ||
             NativeIngress.RestoreProjection(cut, view.Tail) is not { } rows ||
             (saved.Digest.StartsWith("v2/", StringComparison.Ordinal)

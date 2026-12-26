@@ -20,8 +20,10 @@ public sealed partial class AgentHost
                 route.Connection == link.NativeConnectionId;
 
             ct.ThrowIfCancellationRequested();
-            if (!Attached() || SessionFeed.ReadDialogue(scope, store) is not { } old ||
-                old.Checkpoint.Connection == link.NativeConnectionId ||
+            // Read the predecessor and the successor's binding in one snapshot.
+            // The host round trip outlives that snapshot, so recheck Attached below.
+            if (!Current() || link.NativeConnectionId is not Guid connection ||
+                SessionFeed.ReadReplacementDialogue(scope, store, token, connection) is not { } old ||
                 UpdateMetadata.Text(old.RootState["state"]) != "idle" ||
                 old.RootState["background"] is not JsonArray { Count: 0 } ||
                 await NativeHostRead.SampleAsync(host, link, scope.Root, ct) is not { } sample ||
