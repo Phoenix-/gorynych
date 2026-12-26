@@ -1,0 +1,191 @@
+using System.Text.Json.Nodes;
+using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
+using Gorynych.Service;
+using Gorynych.Service.Hosts;
+using Writer = Gorynych.Service.AgentHost.NativeWriter;
+
+namespace Gorynych.Tests;
+
+public sealed partial class ClientV2FaceTests
+{
+    const string HybridTerminal = """{"sessionUpdate":"terminal_update","terminalId":"shell","command":"sh sleep","cwd":"tmp"}""";
+    const string HybridStart = """{"sessionUpdate":"tool_call_update","toolCallId":"job","name":"exec_command","kind":"execute","status":"in_progress","rawInput":{"command":"sh sleep","cwd":"tmp"},"content":[{"type":"terminal","terminalId":"shell"}]}""";
+    const string HybridExit = """{"sessionUpdate":"terminal_update","terminalId":"shell","exitStatus":{"exitCode":0,"signal":null}}""";
+    const string HybridIdle = """{"sessionUpdate":"state_update","state":"idle","background":[]}""";
+
+    [TestMethod]
+    [DataRow("receipt")]
+    [DataRow("route")]
+    [DataRow("new-work")]
+    public async Task NativeHybridPreviewRequiresSettledWorkAndFreshRoute(string change)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        var ct = limit.Token;
+        var dir = TestDirs.New();
+        var scope = new NativeScope("codex-acp", Session);
+        var path = Path.Combine(dir, "capture.db");
+        int prompts = 0, steers = 0;
+        static Task Emit(JsonRpcConnection rpc, string json) => rpc.SendNotificationAsync("session/update",
+            new JsonObject { ["sessionId"] = Session, ["update"] = JsonNode.Parse(json) });
+        static string Chunk(string role, string id, string text) =>
+            $$$"""{"sessionUpdate":"{{{role}}}_message_chunk","messageId":"{{{id}}}","content":{"type":"text","text":"{{{text}}}"}}""";
+        foreach (bool resume in new[] { false, true })
+        {
+            var store = new SqliteNativeIngressStore(path);
+            var ingress = new NativeIngress(64, 65536, trackPublication: true);
+            var agent = new ScriptedAdapter(scope.Adapter, async (transport, req, _) =>
+            {
+                var rpc = transport.Rpc;
+                switch (req.Method)
+                {
+                    case "initialize":
+                        return JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}},"_meta":{"steering":{"supported":true},"gorynych/steeringMessageId":true}}""");
+                    case "session/new": return new JsonObject { ["sessionId"] = Session };
+                    case "session/prompt":
+                        Interlocked.Increment(ref prompts);
+                        await Emit(rpc, """{"sessionUpdate":"state_update","state":"running","background":[]}""");
+                        await Emit(rpc, Chunk("user", "p", "work"));
+                        await Emit(rpc, Chunk("agent", "a", "on"));
+                        await Emit(rpc, Chunk("agent", "a", " it"));
+                        await Emit(rpc, HybridTerminal);
+                        await Emit(rpc, HybridStart);
+                        return new JsonObject { ["messageId"] = "p" };
+                    case GorynychProtocol.MethodSteering:
+                        Interlocked.Increment(ref steers);
+                        await Emit(rpc, Chunk("user", "s", "finish"));
+                        return JsonNode.Parse("""{"outcome":"injected","_meta":{"gorynych/steeringMessageId":"s"}}""");
+                    case "session/resume":
+                        foreach (var (role, id, text) in new[] { ("user","p","work"), ("agent","a","on it"),
+                            ("user","s","finish"), ("agent","b","done") })
+                        {
+                            await Emit(rpc, $$$"""{"sessionUpdate":"{{{role}}}_message","messageId":"{{{id}}}","content":[],"_meta":null}""");
+                            await Emit(rpc, Chunk(role, id, text));
+                        }
+                        await Emit(rpc, HybridTerminal);
+                        await Emit(rpc, HybridStart.Replace("in_progress", "completed"));
+                        await Emit(rpc, HybridExit);
+                        await Emit(rpc, """{"sessionUpdate":"replay_complete"}""");
+                        await Emit(rpc, """{"sessionUpdate":"usage_update","used":2,"size":100}""");
+                        await Emit(rpc, HybridIdle);
+                        return new JsonObject();
+                    default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+                }
+            });
+            var adapter = new V2Upstream(agent, ingress: ingress);
+            var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
+            try
+            {
+                await using var service = new Conductor(new ConductorOptions
+                {
+                    DataDirectory = dir, ServiceId = "hybrid", AcpV2 = true, Hosts = hosts, HostToken = InProcessHosts.Token
+                }, [adapter]);
+                hosts.Service = service;
+                if (!resume)
+                {
+                    await using var wire = await ConnectAsync(service, 2, ct);
+                    await wire.Rpc.SendRequestAsync("session/new", new JsonObject { ["cwd"] = Path.GetTempPath() }, ct);
+                    var feed = service.Feed(Session);
+                    await using var owner = await Writer.OpenAsync(service.Agent(scope.Adapter), Session, store, null, ct);
+                    Assert.IsNotNull(owner);
+                    Assert.IsTrue(await owner.ArmDialogueAsync(feed, ct));
+                    await wire.Rpc.SendRequestAsync("session/prompt", Prompt("work"), ct);
+                    await LinkHarness.Until(() => wire.Rows.Any(x => x["toolCallId"] != null), "tool").WaitAsync(ct);
+                    var insertion = await service.SubmitInsertOnlyAsync(Session, [new TextContent { Text = "finish" }], "key", ct);
+                    Assert.AreEqual(Conductor.InsertOutcome.Injected, insertion.Outcome);
+                    var rpc = agent.Current!.Rpc;
+                    await Emit(rpc, HybridTerminal.Replace("sh sleep", "sleep"));
+                    await Emit(rpc, Chunk("agent", "b", "done"));
+                    await Emit(rpc, HybridExit);
+                    await Emit(rpc, """{"sessionUpdate":"tool_call_update","toolCallId":"job","name":"exec_command","status":"completed"}""");
+                    await Emit(rpc, """{"sessionUpdate":"terminal_update","terminalId":"shell","capabilities":null}""");
+                    await Emit(rpc, HybridIdle.Replace("\"background\"", "\"stopReason\":\"end_turn\",\"background\""));
+                    await LinkHarness.Until(() => wire.Rows.Any(x => x["stopReason"] != null), "idle").WaitAsync(ct);
+                    using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    var run = owner.RunAsync(TimeSpan.FromMilliseconds(20), TimeSpan.FromSeconds(5), stop.Token, dialogue: feed);
+                    try
+                    {
+                        await LinkHarness.Until(() => SessionFeed.ReadDialogue(scope, store)?.Inputs.Length == 2 ||
+                            run.IsCompleted, "saved inputs").WaitAsync(ct);
+                        Assert.IsFalse(run.IsCompleted);
+                    }
+                    finally { stop.Cancel(); await run; }
+                    continue;
+                }
+
+                var old = SessionFeed.ReadDialogue(scope, store)!;
+                await using var client = await TestClient.ConnectAsync(service, "test");
+                await client.Rpc.SendRequestAsync(AcpMethods.Agent.SessionLoad, new JsonObject
+                {
+                    ["sessionId"] = Session, ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray(),
+                    ["_meta"] = new JsonObject { [GorynychProtocol.MetaAgent] = scope.Adapter }
+                }, ct);
+                var token = store.ReadRoute(scope)!.Value.Token;
+                await using var writer = await Writer.OpenAsync(service.Agent(scope.Adapter), Session, store, token, ct);
+                Assert.IsNotNull(writer);
+                Assert.IsNull(await writer.ObserveReplacementAsync(null, ct));
+                var preview = await writer.ReadPreviewAsync(ct);
+                Assert.IsNotNull(preview);
+                CheckHybridRejections(old, preview.Sample);
+                await CheckHybridWireAsync(writer, old, preview.Sample.Tail, ct);
+                await using var interrupted = new ObserverWire(writer);
+                await interrupted.InitializeAsync(ct);
+                interrupted.Output.Trace = (direction, frame) =>
+                {
+                    if (direction != ">" || !frame.Contains(AcpMethods.Client.SessionUpdate)) return;
+                    interrupted.Output.Trace = null;
+                    switch (change)
+                    {
+                        case "receipt": service.Feed(Session).NativeReceiptChanged(); break;
+                        case "route": _ = writer.DisposeAsync(); break;
+                        case "new-work": ingress.Append(new(Session, null, JsonNode.Parse(HybridStart)!.AsObject())); break;
+                    }
+                };
+                Assert.IsFalse(await interrupted.Output.PreviewSettledAsync(ct));
+                await interrupted.FlushAsync(ct);
+                Assert.IsNotEmpty(interrupted.Rows);
+                if (change != "new-work") Assert.HasCount(1, interrupted.Rows);
+                Assert.IsFalse(await interrupted.Output.PreviewSettledAsync(ct));
+                Assert.IsNull(interrupted.Output.LastPublished);
+                await using var blocked = new ObserverWire(writer);
+                await blocked.InitializeAsync(ct);
+                Assert.IsFalse(await blocked.Output.PreviewSettledAsync(ct));
+                await blocked.FlushAsync(ct);
+                Assert.IsEmpty(blocked.Rows);
+                Assert.IsNull(store.ReadContinuation(scope));
+                Assert.AreEqual(old.Checkpoint, store.ReadCheckpoint(scope));
+                Assert.AreEqual(1, prompts);
+                Assert.AreEqual(1, steers);
+            }
+            finally { hosts.BreakAll(); }
+        }
+    }
+
+    static void CheckHybridRejections(SessionFeed.HistoricalDialogue old, NativeHostRead.ResumeSample sample)
+    {
+        Assert.IsTrue(NativeHybridPreview.Matches(old, sample));
+        void Reject(Func<JsonObject, bool> select, Action<JsonObject> mutate)
+        {
+            var row = sample.Replay.History.First(x => select(x.Update));
+            var changed = row.Update.DeepClone().AsObject();
+            mutate(changed);
+            var replay = sample.Replay with { History = sample.Replay.History.Select(x =>
+                x == row ? x with { Update = changed } : x).ToArray() };
+            Assert.IsFalse(NativeHybridPreview.Matches(old, sample with { Replay = replay }));
+        }
+        Reject(x => x["toolCallId"] != null, x => x["status"] = "failed");
+        Reject(x => x["toolCallId"] != null, x => x["rawInput"]!["command"] = "different");
+        Reject(x => x["toolCallId"] != null, x => x["content"]![0]!["terminalId"] = "other");
+        Reject(x => x["exitStatus"] != null, x => x["exitStatus"]!["exitCode"] = -1);
+        Reject(x => (string?)x["messageId"] == "s", x => x["messageId"] = "other");
+        Reject(x => (string?)x["messageId"] == "a" && x["content"] is JsonObject, x => x["content"]!["text"] = "changed");
+        var tail = sample.Tail;
+        Assert.IsFalse(NativeHybridPreview.Matches(old, sample with { Tail = [tail[^1], tail[^1]] }));
+        Assert.IsFalse(NativeHybridPreview.Matches(old, sample with { Tail = [tail[^1] with { OwnerSessionId = Session }] }));
+        Assert.IsFalse(NativeHybridPreview.Matches(old, sample with { Tail = [
+            new(Session, null, JsonNode.Parse(HybridStart)!.AsObject()), tail[^1]] }));
+        Assert.IsFalse(NativeHybridPreview.Matches(old with { History = old.History
+            .Where(x => x.Patch["exitStatus"] == null).ToArray() }, sample));
+    }
+}
