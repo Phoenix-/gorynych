@@ -76,6 +76,13 @@ internal sealed partial class SqliteNativeIngressStore
                 active.Connection == end.Connection && active.Position > end.Position)
                 return NativeCommitResult.Conflict;
 
+            // A standalone cut cannot rebind the saved inputs to another
+            // graph. Preserve the last paired prefix, including on a new GUID.
+            if (dialogue == null && HasInputTable(cmd))
+            {
+                cmd.CommandText = "SELECT 1 FROM native_dialogue_v1 WHERE adapter=$a AND root=$r";
+                if (cmd.ExecuteScalar() != null) return NativeCommitResult.Conflict;
+            }
             cmd.Parameters.AddWithValue("$snapshot", json);
             ReplaceView(cmd, db, tx, actual != null);
             if (dialogue?.Data is { } data)
@@ -137,7 +144,17 @@ internal sealed partial class SqliteNativeIngressStore
         catch (InvalidDataException) { return null; }
     }
 
-    NativeView? ReadSnapshot(NativeScope scope, bool verify, Guid? attachment, bool dialogue = false)
+    // The returned graph belongs to the predecessor. Check its successor
+    // in the same SQLite snapshot, without making the old cursor live.
+    internal NativeView? ReadReplacementView(NativeScope scope, Guid attachment, Guid connection)
+    {
+        if (attachment == Guid.Empty || connection == Guid.Empty) return null;
+        try { return ReadSnapshot(scope, true, attachment, dialogue: true, successor: connection); }
+        catch (InvalidDataException) { return null; }
+    }
+
+    NativeView? ReadSnapshot(NativeScope scope, bool verify, Guid? attachment, bool dialogue = false,
+        Guid? successor = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Adapter);
         ArgumentException.ThrowIfNullOrWhiteSpace(scope.Root);
@@ -146,7 +163,8 @@ internal sealed partial class SqliteNativeIngressStore
             using var db = StorageDatabase.OpenReadOnly(path);
             using var tx = db.BeginTransaction(deferred: true);
             if (Read(db, tx, scope) is not { } checkpoint) return null;
-            if (attachment is { } token && !MayWrite(db, tx, scope, token, checkpoint.Connection))
+            if (successor == checkpoint.Connection) return null;
+            if (attachment is { } token && !MayWrite(db, tx, scope, token, successor ?? checkpoint.Connection))
                 return null;
             using var cmd = ScopedCommand(db, tx, scope);
             var inputs = dialogue ? ReadInputs(cmd) : null;

@@ -12,7 +12,7 @@ internal partial class DialogueJson : JsonSerializerContext;
 internal sealed partial class SessionFeed
 {
     internal sealed record HistoricalDialogue(NativeIngress.Cursor Checkpoint, PublishedInput[] Inputs,
-        IReadOnlyList<(string Target, JsonObject Patch)> History, JsonObject RootState);
+        IReadOnlyList<(string Target, JsonObject Patch)> History, JsonObject RootState, string Digest);
 
     // Take a historical cut only. Later publication can make this a prefix
     // even without moving the native checkpoint. Never use it to attach live.
@@ -89,9 +89,15 @@ internal sealed partial class SessionFeed
             $"dialogue-v1/{scope.Adapter}/{graph.Digest}/{json}")));
     }
 
-    internal static HistoricalDialogue? ReadDialogue(NativeScope scope, SqliteNativeIngressStore store)
+    internal static HistoricalDialogue? ReadDialogue(NativeScope scope, SqliteNativeIngressStore store) =>
+        DecodeDialogue(scope, store.ReadDialogueView(scope));
+
+    internal static HistoricalDialogue? ReadReplacementDialogue(NativeScope scope,
+        SqliteNativeIngressStore store, Guid attachment, Guid connection) =>
+        DecodeDialogue(scope, store.ReadReplacementView(scope, attachment, connection));
+
+    static HistoricalDialogue? DecodeDialogue(NativeScope scope, SqliteNativeIngressStore.NativeView? view)
     {
-        var view = store.ReadDialogueView(scope);
         if (view?.Inputs is not { } saved || view.Base is not { } cut ||
             NativeIngress.RestoreProjection(cut, view.Tail) is not { } rows ||
             (saved.Digest.StartsWith("v2/", StringComparison.Ordinal)
@@ -104,7 +110,7 @@ internal sealed partial class SessionFeed
             if (inputs is not { Length: > 0 and <= 128 } || !UniqueBindings(inputs)) return null;
             return PrepareNativeHistory(scope, rows, inputs, SteerIds(inputs), out var history)
                 ? new(view.Checkpoint, inputs, history, rows.Single(r => r.SessionId == scope.Root &&
-                    UpdateMetadata.Text(r.Update["sessionUpdate"]) == "state_update").Update) : null;
+                    UpdateMetadata.Text(r.Update["sessionUpdate"]) == "state_update").Update, saved.Digest) : null;
         }
         catch (JsonException) { return null; }
     }

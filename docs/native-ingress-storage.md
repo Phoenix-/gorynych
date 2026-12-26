@@ -85,6 +85,29 @@ No service flag enables eviction. Back up diagnostic evidence before opting in.
 See [archive pressure tests](../tests/Gorynych.Tests/NativeArchiveBudgetTests.cs)
 and [the workload measurements](native-proof-cost.md).
 
+### Historical dialogue across a connection change
+
+The ordinary installer can retry the identical base. Once a scope has
+saved dialogue inputs, a different standalone base returns Conflict.
+Replacing just the graph would strand the old input bindings and invalidate
+the last readable history. A matching root and numeric position on a new
+connection do not establish that the graph is a continuation. InstallDialogue
+remains restricted to a fresh scope.
+
+ReadReplacementDialogue reads the active successor token and connection,
+predecessor checkpoint, verified ranges and input revision in one SQLite
+snapshot. It requires different connection GUIDs. Return the predecessor's
+cursor and input digest together. Inputs can change without cursor motion.
+A replay observation must revalidate both, the live link and the attachment
+before acting on a sample. Revoking the successor leaves ordinary historical
+reads available. The predecessor cursor is never a live cursor on the new
+connection. This read neither advances a checkpoint nor authorizes delivery.
+
+[The replacement regression](../tests/Gorynych.Tests/ClientV2FaceTests.NativeDialogueBudget.cs)
+uses a real scripted prompt and Steer, then a different host with a valid
+independent cut ending at the same position. It checks the original transcript
+after rejected installs, attachment renewal and revocation.
+
 ## Reading one consistent view
 
 ReadView(scope) reads checkpoint, active base and ordered patches from a
