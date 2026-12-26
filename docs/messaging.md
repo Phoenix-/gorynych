@@ -142,6 +142,12 @@ steers a running subagent at its next step boundary and starts a turn for an idl
   outside those bounds in the journal interval cannot prove the message unread.
   During reconnect or session load, catch-up can publish an earlier buffered
   step after a live steering acceptance. Treat that ordering as ambiguous.
+  Before requesting replay on a returning host, the mailbox suspends the
+  insertion stamp in each confirmed pending check and records a handshake
+  token. Only that handshake may restore the stamp after the host reports
+  coverage. A replayed terminal cannot settle a check while it waits.
+  Eviction, missing coverage or another restart during that wait leaves
+  the result unknown, even when the journal contains a terminal.
   Log the affected mailbox IDs when a check settles as unknown.
   Only a proven absence of a subsequent step triggers automatic redelivery.
 
