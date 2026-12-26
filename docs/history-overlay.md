@@ -86,3 +86,5 @@ the native source can reconstruct the rest. Preserve legacy history where
 it cannot. Keep the compatible reader, backups and rollback path until
 the comparison proves the promised view and recovery behavior. Today's
 journal still carries recovery evidence. Deleting it is unsafe.
+
+See the [offline measurements and identity checks](history-overlay-probe.md).
