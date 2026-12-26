@@ -96,7 +96,7 @@ internal sealed partial class SessionFeed
         SqliteNativeIngressStore store, Guid attachment, Guid connection) =>
         DecodeDialogue(scope, store.ReadReplacementView(scope, attachment, connection));
 
-    static HistoricalDialogue? DecodeDialogue(NativeScope scope, SqliteNativeIngressStore.NativeView? view)
+    internal static HistoricalDialogue? DecodeDialogue(NativeScope scope, SqliteNativeIngressStore.NativeView? view)
     {
         if (view?.Inputs is not { } saved || view.Base is not { } cut ||
             NativeIngress.RestoreProjection(cut, view.Tail) is not { } rows ||

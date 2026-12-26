@@ -1,0 +1,147 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Gorynych.Service.Hosts;
+using Microsoft.Data.Sqlite;
+using Cursor = Gorynych.Service.NativeIngress.Cursor;
+using Observation = Gorynych.Service.AgentHost.NativeWriter.Observation;
+
+namespace Gorynych.Service;
+
+internal sealed partial class SqliteNativeIngressStore
+{
+    // One bounded, historical observation per scope. The marker and end
+    // are not recovery checkpoints and this type grants no live authority.
+    internal sealed record HistoricalContinuation(SessionFeed.HistoricalDialogue Previous,
+        Cursor Marker, Cursor End, IReadOnlyList<NativeSessionUpdate> Rows, JsonObject LastState);
+
+    sealed record SavedSuffix(Guid Attachment, Cursor Marker, NativeIngress.Batch Batch);
+
+    static SavedSuffix? LoadSuffix(SqliteCommand cmd, Cursor previous, string digest)
+    {
+        cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_continuations'";
+        if (cmd.ExecuteScalar() is null) return null;
+        cmd.CommandText = """
+            SELECT predecessor,position,digest,attachment,connection,marker,suffix
+            FROM native_continuations WHERE adapter=$a AND root=$r
+            """;
+        using var row = cmd.ExecuteReader();
+        if (!row.Read()) return null;
+        if (row.GetString(0) != previous.Connection.ToString("D") || row.GetInt64(1) != previous.Position ||
+            row.GetString(2) != digest ||
+            !Guid.TryParseExact(row.GetString(3), "D", out var attachment) || attachment == Guid.Empty ||
+            !Guid.TryParseExact(row.GetString(4), "D", out var connection) || connection == Guid.Empty ||
+            connection == previous.Connection || row.GetInt64(5) <= 0)
+            throw new InvalidDataException("Invalid continuation binding");
+        var marker = new Cursor(connection, previous.Root, row.GetInt64(5));
+        var batch = NativeHostRead.DecodeSuffix(JsonNode.Parse(row.GetString(6)), marker);
+        if (batch?.Proof == null || LastState(batch.Updates, previous.Root) == null)
+            throw new InvalidDataException("Invalid continuation suffix");
+        return new(attachment, marker, batch);
+    }
+
+    static JsonObject? LastState(IReadOnlyList<NativeSessionUpdate> rows, string root)
+    {
+        JsonObject? last = null;
+        foreach (var row in rows)
+        {
+            if (row.OwnerSessionId != null || row.SessionId != root || row.History) return null;
+            if (UpdateMetadata.Text(row.Update["sessionUpdate"]) is not { Length: > 0 } kind) return null;
+            if (kind == "state_update") last = row.Update;
+        }
+        return last;
+    }
+
+    internal HistoricalContinuation? ReadContinuation(NativeScope scope)
+    {
+        try
+        {
+            using var db = StorageDatabase.OpenReadOnly(path);
+            using var tx = db.BeginTransaction(deferred: true);
+            var view = ReadSnapshot(db, tx, scope, true, null, true, null);
+            if (SessionFeed.DecodeDialogue(scope, view) is not { } previous) return null;
+            using var cmd = ScopedCommand(db, tx, scope);
+            if (LoadSuffix(cmd, previous.Checkpoint, previous.Digest) is not { } old) return null;
+            return new(previous, old.Marker, old.Batch.Next, old.Batch.Updates,
+                LastState(old.Batch.Updates, scope.Root)!);
+        }
+        catch (Exception e) when (e is InvalidDataException or JsonException) { return null; }
+        catch (SqliteException e) { throw new IOException("Cannot read native continuation", e); }
+    }
+
+    // Only Runtime can attest the replay overlap. It supplies either the
+    // entire observation or a delta plus the proof of the complete suffix.
+    internal NativeCommitResult CommitContinuation(NativeScope scope, Observation sample)
+    {
+        var previous = sample.Previous.Checkpoint;
+        var marker = sample.Marker;
+        var next = sample.Next;
+        var proof = sample.Prefix;
+        if (sample.Attachment == Guid.Empty || previous.Root != scope.Root || marker.Root != scope.Root ||
+            next.Root != scope.Root || marker.Connection == previous.Connection || marker.Connection == Guid.Empty ||
+            next.Connection != marker.Connection || marker.Position <= 0 || proof.After != marker.Position ||
+            next.Position < marker.Position || next.Position - marker.Position < proof.Count ||
+            proof.Count < sample.Delta.Count)
+            return NativeCommitResult.Conflict;
+        var delta = sample.Delta.Select(r => r with { Update = r.Update.DeepClone().AsObject() }).ToArray();
+        var state = sample.CurrentState.DeepClone();
+        try
+        {
+            using var db = StorageDatabase.Open(path);
+            using var tx = db.BeginTransaction(deferred: false);
+            if (!MayWrite(db, tx, scope, sample.Attachment, next.Connection) || Read(db, tx, scope) != previous)
+                return NativeCommitResult.Conflict;
+            using var cmd = ScopedCommand(db, tx, scope);
+            if (!MatchesInputs(cmd, new(sample.Previous.Digest, null))) return NativeCommitResult.Conflict;
+            var old = LoadSuffix(cmd, previous, sample.Previous.Digest);
+            int skip = proof.Count - delta.Length;
+            if (old != null && (old.Marker != marker || old.Batch.Next.Position > next.Position ||
+                old.Batch.Updates.Count > proof.Count || old.Attachment != sample.Attachment && skip != 0))
+                return NativeCommitResult.Conflict;
+            if (skip > (old?.Batch.Updates.Count ?? 0)) return NativeCommitResult.Gap;
+
+            // Replaying the same delta after a lost response must also
+            // reproduce the saved prefix. Preserve repeated equal chunks.
+            NativeSessionUpdate[] rows = skip == 0 ? delta : [.. old!.Batch.Updates.Take(skip), .. delta];
+            if (LastState(rows, scope.Root) is not { } last || !JsonNode.DeepEquals(last, state) ||
+                NativeRangeProof.Create(marker.Position, next, rows) != proof)
+                return NativeCommitResult.Conflict;
+            if (old != null)
+            {
+                var count = old.Batch.Updates.Count;
+                if (proof.Count - count > next.Position - old.Batch.Next.Position ||
+                    NativeRangeProof.Create(marker.Position, old.Batch.Next, rows[..count]) != old.Batch.Proof)
+                    return NativeCommitResult.Conflict;
+                if (next == old.Batch.Next && old.Attachment == sample.Attachment)
+                    return NativeCommitResult.Unchanged;
+            }
+
+            var before = BeforeGrowth(db, tx);
+            cmd.CommandText = """
+                CREATE TABLE IF NOT EXISTS native_continuations(
+                    adapter TEXT NOT NULL, root TEXT NOT NULL, predecessor TEXT NOT NULL,
+                    position INTEGER NOT NULL, digest TEXT NOT NULL, attachment TEXT NOT NULL,
+                    connection TEXT NOT NULL, marker INTEGER NOT NULL, suffix TEXT NOT NULL,
+                    PRIMARY KEY(adapter,root))
+                """;
+            cmd.ExecuteNonQuery();
+            cmd.CommandText = """
+                INSERT INTO native_continuations(adapter,root,predecessor,position,digest,attachment,connection,marker,suffix)
+                VALUES($a,$r,$p,$n,$d,$t,$c,$m,$s)
+                ON CONFLICT(adapter,root) DO UPDATE SET attachment=$t,suffix=$s
+                """;
+            cmd.Parameters.AddWithValue("$p", previous.Connection.ToString("D"));
+            cmd.Parameters.AddWithValue("$n", previous.Position);
+            cmd.Parameters.AddWithValue("$d", sample.Previous.Digest);
+            cmd.Parameters.AddWithValue("$t", sample.Attachment.ToString("D"));
+            cmd.Parameters.AddWithValue("$c", next.Connection.ToString("D"));
+            cmd.Parameters.AddWithValue("$m", marker.Position);
+            cmd.Parameters.AddWithValue("$s", NativeHostRead.EncodeSuffix(new(next, false, rows) { Proof = proof }));
+            WriteSingleRow(cmd);
+            FinishGrowth(db, tx, scope, before);
+            tx.Commit();
+            return NativeCommitResult.Committed;
+        }
+        catch (JsonException e) { throw new InvalidDataException("Invalid stored continuation", e); }
+        catch (SqliteException e) { throw new IOException("Cannot save native continuation", e); }
+    }
+}

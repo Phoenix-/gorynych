@@ -166,6 +166,12 @@ internal static class NativeHostRead
         return payload;
     }
 
+    internal static string EncodeSuffix(NativeIngress.Batch batch) =>
+        Envelope(Payload(batch, clone: true), SuffixKey).ToJsonString();
+
+    internal static NativeIngress.Batch? DecodeSuffix(JsonNode? value, NativeIngress.Cursor marker) =>
+        Decode(value, marker.Root, marker, SuffixKey);
+
     internal static JsonArray EncodeRows(NativeIngress.Batch batch, bool clone = false)
     {
         var rows = new JsonArray();

@@ -162,28 +162,34 @@ internal sealed partial class SqliteNativeIngressStore
         {
             using var db = StorageDatabase.OpenReadOnly(path);
             using var tx = db.BeginTransaction(deferred: true);
-            if (Read(db, tx, scope) is not { } checkpoint) return null;
-            if (successor == checkpoint.Connection) return null;
-            if (attachment is { } token && !MayWrite(db, tx, scope, token, successor ?? checkpoint.Connection))
-                return null;
-            using var cmd = ScopedCommand(db, tx, scope);
-            var inputs = dialogue ? ReadInputs(cmd) : null;
-            if (dialogue && inputs == null) return null;
-            var snapshot = ReadBase(cmd, checkpoint);
-            if (verify && snapshot?.Proof == null) return null;
-            List<(long After, long Next)>? bounds = verify ? [] : null;
-            var tail = ReadPatches(cmd, checkpoint, snapshot?.End.Position ?? 0, bounds);
-            string? chain = dialogue ? snapshot!.Proof!.Digest : null;
-            if (verify && !Covered(cmd, snapshot!.End, checkpoint, tail, bounds!, ref chain)) return null;
-            return new(snapshot, tail, checkpoint)
-            {
-                Inputs = inputs, DialogueChain = chain,
-                BeforeEmptySuffix = bounds == null ? null : bounds.Count == 0 ? snapshot!.End :
-                    checkpoint with { Position = bounds[^1].Next }
-            };
+            return ReadSnapshot(db, tx, scope, verify, attachment, dialogue, successor);
         }
         catch (SqliteException e) { throw new IOException("Cannot read native view", e); }
         catch (JsonException e) { throw new InvalidDataException("Invalid native view JSON", e); }
+    }
+
+    static NativeView? ReadSnapshot(SqliteConnection db, SqliteTransaction tx, NativeScope scope,
+        bool verify, Guid? attachment, bool dialogue, Guid? successor)
+    {
+        if (Read(db, tx, scope) is not { } checkpoint) return null;
+        if (successor == checkpoint.Connection) return null;
+        if (attachment is { } token && !MayWrite(db, tx, scope, token, successor ?? checkpoint.Connection))
+            return null;
+        using var cmd = ScopedCommand(db, tx, scope);
+        var inputs = dialogue ? ReadInputs(cmd) : null;
+        if (dialogue && inputs == null) return null;
+        var snapshot = ReadBase(cmd, checkpoint);
+        if (verify && snapshot?.Proof == null) return null;
+        List<(long After, long Next)>? bounds = verify ? [] : null;
+        var tail = ReadPatches(cmd, checkpoint, snapshot?.End.Position ?? 0, bounds);
+        string? chain = dialogue ? snapshot!.Proof!.Digest : null;
+        if (verify && !Covered(cmd, snapshot!.End, checkpoint, tail, bounds!, ref chain)) return null;
+        return new(snapshot, tail, checkpoint)
+        {
+            Inputs = inputs, DialogueChain = chain,
+            BeforeEmptySuffix = bounds == null ? null : bounds.Count == 0 ? snapshot!.End :
+                checkpoint with { Position = bounds[^1].Next }
+        };
     }
 
     static NativeIngress.HostCut? ReadBase(SqliteCommand cmd, NativeIngress.Cursor checkpoint)

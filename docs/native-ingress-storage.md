@@ -108,6 +108,39 @@ uses a real scripted prompt and Steer, then a different host with a valid
 independent cut ending at the same position. It checks the original transcript
 after rejected installs, attachment renewal and revocation.
 
+### Retaining a successor observation
+
+The storage experiment accepts a Runtime observation through
+`CommitContinuation`. Runtime checks the replay overlap from the beginning
+on every sample. SQLite stores one successor per scope in
+`native_continuations`, created on first successful write. The row binds the
+old checkpoint and input digest to the new attachment, replay marker and
+complete observed suffix. The suffix uses the existing host range codec.
+The capture checkpoint, graph and published inputs remain unchanged.
+
+Inside one write transaction, check route ownership and the predecessor
+revision even for retries. Reconstruct the full suffix from the retained
+rows and the supplied delta using the new proof count. Verify the old
+prefix at its old end and the entire new range at its new end. Preserve
+identical chunks and empty advances. A retry of the same end and rows on
+the same attachment returns Unchanged. Overlapping samples can extend the
+saved prefix. This checks monotonic extension without requiring the caller
+to name the exact previous end. A new attachment on the same connection
+must supply the full suffix. Changed markers and other successor GUIDs
+require separate reconciliation. No implicit reset is available.
+
+`ReadContinuation` verifies the predecessor and the saved suffix together
+in one read transaction, including after revocation. A failed verification
+yields no continuation. The observation grants no recovery, dispatch or
+publication authority. It cannot certify missing service inputs or let a
+reader skip a lost replay window. Runtime activation remains separate.
+
+Each extension rewrites the bounded suffix under the ordinary capture
+budget. Cost scales with the full observed window. The
+[storage test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeContinuation.cs)
+supplies synthetic observations over a scripted predecessor and checks
+rollback, stale samples, lost replies, repeated chunks and cold reads.
+
 ## Reading one consistent view
 
 ReadView(scope) reads checkpoint, active base and ordered patches from a

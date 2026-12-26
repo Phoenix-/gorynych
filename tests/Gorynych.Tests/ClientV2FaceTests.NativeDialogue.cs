@@ -34,6 +34,7 @@ public sealed partial class ClientV2FaceTests
         .Select(r => $"{r["messageId"] ?? r["toolCallId"]}/{(r["content"] as JsonObject)?["text"] ?? r["status"]}").ToArray();
 
     [TestMethod]
+    [DataRow("claude-acp", "continuation")]
     [DataRow("claude-acp", "budget")]
     [DataRow("claude-acp", "none")]
     [DataRow("codex-acp", "none")]
@@ -125,7 +126,7 @@ public sealed partial class ClientV2FaceTests
         var before = observer.Rows.Count();
         var accepted = await writer.TryReplayAsync(feed, target,
             new SessionOpenTiming(new JsonRpcRequest(JsonValue.Create(0)!, "session/resume", null), true, null), ct);
-        Assert.AreEqual(scenario is "budget" or "none" or "echo" or "blocks", accepted);
+        Assert.AreEqual(scenario is "continuation" or "budget" or "none" or "echo" or "blocks", accepted);
         var scope = new NativeScope(name, Session);
         Assert.IsNull(SessionFeed.ReadDialogue(scope, store));
         Assert.AreEqual(accepted, await writer.SaveDialogueAsync(feed, ct));
@@ -159,7 +160,9 @@ public sealed partial class ClientV2FaceTests
             Assert.IsFalse(store.SaveDialogueData(scope, token, cold.Checkpoint, null, different));
             Assert.IsFalse(store.SaveDialogueData(scope, Guid.NewGuid(), cold.Checkpoint, data.Digest, different));
             Assert.AreEqual(data, store.ReadDialogueData(scope));
-            if (scenario == "budget")
+            if (scenario == "continuation")
+                CheckContinuation(path, scope, token, cold);
+            else if (scenario == "budget")
                 await CheckDialoguePressure(path, scope, ingress, feed, writer, ct);
             else if (multi)
             {
