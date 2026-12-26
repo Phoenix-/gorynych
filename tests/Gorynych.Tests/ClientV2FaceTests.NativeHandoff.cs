@@ -16,6 +16,8 @@ public sealed partial class ClientV2FaceTests
     [DataRow("claude-acp", "id")]
     [DataRow("codex-acp", "order")]
     [DataRow("claude-acp", "changed")]
+    [DataRow("codex-acp", "duplicate")]
+    [DataRow("claude-acp", "reuse")]
     [DataRow("codex-acp", "missing")]
     [DataRow("claude-acp", "split")]
     public async Task NativeHandoffRequiresExactOverlap(string name, string scenario)
@@ -55,6 +57,7 @@ public sealed partial class ClientV2FaceTests
                         Assert.AreEqual("start", (string?)req.Params?["replayFrom"]?["type"]);
                         const string user = """{"sessionUpdate":"user_message","messageId":"native-prompt","content":[{"type":"text","text":"work"}]}""";
                         const string reply = """{"sessionUpdate":"agent_message","messageId":"a","content":[{"type":"text","text":"done"}]}""";
+                        if (scenario == "duplicate") await Emit(rpc, user);
                         if (scenario == "order") await Emit(rpc, reply);
                         await Emit(rpc, scenario == "id" ? user.Replace("native-prompt", "other") : user);
                         if (scenario is not ("missing" or "order"))
@@ -65,7 +68,7 @@ public sealed partial class ClientV2FaceTests
                                 _ => reply,
                             });
                         await Emit(rpc, """{"sessionUpdate":"replay_complete"}""");
-                        await Emit(rpc, late);
+                        await Emit(rpc, scenario == "reuse" ? late.Replace("\"messageId\":\"late\"", "\"messageId\":\"a\"") : late);
                         await Emit(rpc, idle);
                         return new JsonObject();
                     default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
@@ -92,6 +95,8 @@ public sealed partial class ClientV2FaceTests
                     await Emit(rpc, idle);
                     await LinkHarness.Until(() => ingress.Capture(Session) != null, "opening").WaitAsync(ct);
                     using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    var run = writer.RunAsync(TimeSpan.FromMilliseconds(30), TimeSpan.FromSeconds(10), stop.Token, dialogue: feed);
+                    await LinkHarness.Until(() => store.ReadCheckpoint(scope) != null, "base").WaitAsync(ct);
                     var answer = await live.Rpc.SendRequestAsync("session/prompt", Prompt("work"), ct);
                     serviceId = (string)answer!["messageId"]!;
                     // Client acceptance can precede upstream dispatch.
@@ -99,12 +104,9 @@ public sealed partial class ClientV2FaceTests
                         (string?)row.Update["state"] == "running") == true, "native running").WaitAsync(ct);
                     await Emit(rpc, """{"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"type":"text","text":"done"}}""");
                     await Emit(rpc, """{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[]}""");
-                    await LinkHarness.Until(() => live.Rows.Any(r => (string?)r["stopReason"] == "end_turn"),
-                        "published idle").WaitAsync(ct);
-                    var run = writer.RunAsync(TimeSpan.FromMilliseconds(30), TimeSpan.FromSeconds(10), stop.Token, dialogue: feed);
                     await LinkHarness.Until(() => SessionFeed.ReadDialogue(scope, store) is
                         { Inputs: [{ NativeId: "native-prompt" }] } snapshot &&
-                        (string?)snapshot.RootState["state"] == "idle", "bound idle dialogue").WaitAsync(ct);
+                        (string?)snapshot.RootState["stopReason"] == "end_turn", "bound idle dialogue").WaitAsync(ct);
                     stop.Cancel();
                     Assert.AreEqual(AgentHost.NativeWriter.Stop.Cancelled, await run.WaitAsync(ct));
                     previous = store.ReadRoute(scope)!.Value.Token;
@@ -130,6 +132,10 @@ public sealed partial class ClientV2FaceTests
                         Assert.AreNotEqual(before.Checkpoint.Connection, sample.Next.Connection);
                         Assert.AreEqual("idle", (string?)sample.CurrentState["state"]);
                         Assert.AreEqual("late", (string?)sample.Delta.First().Update["messageId"]);
+                        Assert.IsNull(await writer.ObserveReplacementAsync(sample with
+                        {
+                            Previous = sample.Previous with { Digest = "other" }
+                        }, ct));
                         Assert.IsEmpty((await writer.ObserveReplacementAsync(sample, ct))!.Delta);
                         ingress.Append(new(Session, null, JsonNode.Parse(late)!.AsObject()));
                         var next = await writer.ObserveReplacementAsync(sample, ct);
