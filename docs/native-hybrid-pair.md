@@ -44,3 +44,10 @@ list of stopped joined-race directories from before snapshot storage.
 It supplies synthetic positions and bindings on disposable copies. This
 tests transaction rollback, lost responses, stale owners and corruption.
 Only the integrated live experiment exercises the actual host bindings.
+
+NativeHybridProcessTests takes GORYNYCH_HYBRID_RESTART_COPY pointing at
+one stopped two-replacement fixture. It reuses both captured turns on a
+disposable backup with a fresh attachment. The parent detects the commit
+through a separate SQLite reader and kills only its own test writer before
+acknowledgement. Reopening and retrying must return Unchanged. This tests
+loss of the writer process, without simulating a machine power failure.
