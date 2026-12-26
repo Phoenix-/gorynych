@@ -79,7 +79,7 @@ internal sealed partial class SessionFeed
             !inputs.Any(other => other.Id != x.Id && other.Id == x.NativeId));
     }
 
-    // Bind both independently read records to the exact verified graph,
+    // Bind the stored input snapshot to the exact verified graph,
     // including the connection and checkpoint. This is a consistency check.
     static string DialogueDigest(NativeScope scope, NativeIngress.Cursor checkpoint,
         IReadOnlyList<NativeSessionUpdate> rows, string json)
@@ -91,9 +91,9 @@ internal sealed partial class SessionFeed
 
     internal static HistoricalDialogue? ReadDialogue(NativeScope scope, SqliteNativeIngressStore store)
     {
-        if (store.ReadDialogueData(scope) is not { } saved) return null;
         var view = store.ReadDialogueView(scope);
-        if (view?.Base is not { } cut || NativeIngress.RestoreProjection(cut, view.Tail) is not { } rows ||
+        if (view?.Inputs is not { } saved || view.Base is not { } cut ||
+            NativeIngress.RestoreProjection(cut, view.Tail) is not { } rows ||
             (saved.Digest.StartsWith("v2/", StringComparison.Ordinal)
                 ? ChainDigest(scope, view.DialogueChain!, saved.Json)
                 : DialogueDigest(scope, view.Checkpoint, rows, saved.Json)) != saved.Digest) return null;

@@ -6,6 +6,22 @@ caller a result. While Gorynych alone owes delivery, it needs the actual
 input. After a proven transfer it may need only identities and evidence,
 provided the new owner can also supply any content still promised to clients.
 
+## Delivery belongs to the logical submitter
+
+An inserted message enters the shared session history once. Delivery status,
+uncertainty, retries and dismissal belong to the logical initiator of that
+submission. Return status through the originating client or agent session.
+Reconnecting can replace a transport without changing the initiator. A new
+observer of the same conversation does not acquire another submitter's
+pending list, acknowledgements or dismissal rights. When the initiator
+cannot be established, do not infer it from text, timing, a new connection
+or the active viewer.
+
+This is a routing requirement for future faces. The dialogue checkpoint
+stores shared history and binding evidence only. UI selection and delivery
+notifications remain deferred. Dismissing an item cannot retract its shared
+history, authorize another send or prove provider consumption.
+
 ## Two different failures
 
 [PendingInputAcrossFaceReplacement](../tests/Gorynych.Tests/AhpFaceTests.ColdQueue.cs)

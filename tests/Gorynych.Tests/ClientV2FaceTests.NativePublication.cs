@@ -161,6 +161,8 @@ public sealed partial class ClientV2FaceTests
             Assert.AreEqual(At(opening.Length + tail.Length - 1), Witness(scope));
             Assert.AreEqual(baseEnd, reopened.ReadVerifiedView(scope)?.Checkpoint);
             Assert.IsFalse(await Replay(), "capture is behind publication");
+            Assert.IsNull(await feed.PrepareDialogueAsync(scope, null, final, final, "test",
+                range.Rows, () => Witness(scope), ct), "blocked publication must defer the combined write");
             Assert.AreEqual(before, observer.Rows.Count);
             Assert.AreEqual(NativeCommitResult.Committed, await writer.ReceiveAsync(ct));
             Assert.IsNull(NativeRangeOracle.Check(path, scope, baseEnd, final, [range]));

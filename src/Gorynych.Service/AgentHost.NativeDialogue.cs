@@ -24,39 +24,43 @@ public sealed partial class AgentHost
         async Task<NativeCommitResult?> PullDialogueAsync(SessionFeed feed, CancellationToken ct)
         {
             if (!Current() || feed.SessionId != scope.Root) return null;
-            NativeCommitResult result;
-            if (progress is null)
+            var previous = progress;
+            NativeIngress.HostCut? cut = null;
+            NativeIngress.Batch? batch = null;
+            SessionFeed.DialogueProgress? candidate;
+            if (previous is null)
             {
                 if (bound.ReadCheckpoint(scope) != null) return NativeCommitResult.Conflict;
                 var start = new NativeIngress.Cursor(link.NativeConnectionId!.Value, scope.Root, 0);
-                var cut = await NativeHostRead.CaptureAsync(host, link, start, ct);
+                cut = await NativeHostRead.CaptureAsync(host, link, start, ct);
                 if (!Current()) return null;
                 if (cut?.Proof is null) return NativeCommitResult.Gap;
-                ct.ThrowIfCancellationRequested();
-                result = store.InstallBase(scope, token, null, cut, link.HostId!);
-                if (result != NativeCommitResult.Committed) return result;
-                progress = new(cut.End, cut.Proof.Digest, store.ReadDialogueData(scope)?.Digest);
+                candidate = await feed.PrepareDialogueAsync(scope, null, cut.End, cut.End, cut.Proof.Digest,
+                    cut.Rows, () => Published(feed, scope), ct);
             }
             else
             {
-                var after = progress.Checkpoint;
-                var batch = await NativeHostRead.ReadAsync(host, link, scope.Root, after, ct);
+                var after = previous.Checkpoint;
+                batch = await NativeHostRead.ReadAsync(host, link, scope.Root, after, ct);
                 if (!Current() || batch is null) return null;
-                if (batch.Gap || batch.Proof is null) return NativeCommitResult.Gap;
-                ct.ThrowIfCancellationRequested();
-                result = bound.TryCommit(scope, after, batch, link.HostId!);
-                if (result == NativeCommitResult.Committed)
-                {
-                    progress.Checkpoint = batch.Next;
-                    progress.Chain = batch.Proof.Extend(progress.Chain);
-                    if (batch.Updates.Count != 0) progress.Boundary = batch.Next;
-                }
-                else if (result != NativeCommitResult.Unchanged) return result;
+                if (batch.Gap || batch.DiagnosticAfter != null || batch.Proof is null) return NativeCommitResult.Gap;
+                var chain = batch.Next == after ? previous.Chain : batch.Proof.Extend(previous.Chain);
+                var boundary = batch.Updates.Count == 0 ? previous.Boundary : batch.Next;
+                candidate = await feed.PrepareDialogueAsync(scope, previous, batch.Next, boundary, chain,
+                    batch.Updates, () => Published(feed, scope), ct);
             }
 
-            // Publication can lag a committed batch. Retry on unchanged pulls
-            // too, without reading the full history or driving the provider.
-            await feed.CheckpointInputsAsync(scope, store, token, () => Published(feed, scope), progress, ct);
+            // Publication or a binding can lag the pull. Keep the last complete
+            // prefix and repull from its cursor, never from a staged candidate.
+            ct.ThrowIfCancellationRequested();
+            if (!Current()) return null;
+            if (candidate is null) return NativeCommitResult.Unchanged;
+            var result = cut != null
+                ? store.InstallDialogue(scope, token, null, cut, link.HostId!, null, candidate.Data)
+                : store.CommitDialogue(scope, token, previous!.Checkpoint, batch!, link.HostId!,
+                    previous.Data?.Digest, candidate.Data);
+            if (result is NativeCommitResult.Committed or NativeCommitResult.Unchanged)
+                progress = candidate;
             return result;
         }
     }
@@ -78,16 +82,9 @@ internal sealed partial class SessionFeed
         finally { gate.Release(); }
     }
 
-    internal sealed class DialogueProgress(NativeIngress.Cursor start, string chain, string? expected)
-    {
-        internal NativeIngress.Cursor Checkpoint = start, Boundary = start;
-        internal string Chain = chain;
-        internal string? Expected = expected;
-        internal PublishedInput[]? FrozenFrom;
-        internal long ReceiptVersion;
-        internal string? Json;
-        internal string? SavedChain;
-    }
+    internal sealed record DialogueProgress(NativeIngress.Cursor Checkpoint, NativeIngress.Cursor Boundary,
+        string Chain, PublishedInput[] Source, long ReceiptVersion, PublishedInput[] Frozen,
+        HashSet<string> Echoes, SqliteNativeIngressStore.DialogueData? Data);
 
     // The receipt may be committed after its visible input with no new
     // native frame. Invalidate once instead of rereading the sidecar on idle.
@@ -97,34 +94,54 @@ internal sealed partial class SessionFeed
     static string ChainDigest(NativeScope scope, string chain, string json) =>
         "v2/" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{scope.Adapter}/{chain}/{json}")));
 
-    internal async Task CheckpointInputsAsync(NativeScope scope, SqliteNativeIngressStore store, Guid token,
-        Func<NativeIngress.Cursor?> published, DialogueProgress progress, CancellationToken ct)
+    internal async Task<DialogueProgress?> PrepareDialogueAsync(NativeScope scope, DialogueProgress? previous,
+        NativeIngress.Cursor checkpoint, NativeIngress.Cursor boundary, string chain,
+        IReadOnlyList<NativeSessionUpdate> rows, Func<NativeIngress.Cursor?> published, CancellationToken ct)
     {
         var inputs = nativeInputs;
-        if (inputs.Length == 0 || inputs.Any(x => !x.Steer && x.NativeId is null)) return;
         var revision = Interlocked.Read(ref nativeReceiptVersion);
-        if (!ReferenceEquals(inputs, progress.FrozenFrom) || revision != progress.ReceiptVersion)
+        var reuse = previous != null && ReferenceEquals(previous.Source, inputs) && revision == previous.ReceiptVersion;
+        if (inputs.Any(x => !x.Steer && x.NativeId is null)) return null;
+        var frozen = reuse ? previous!.Frozen : inputs.Length == 0 ? inputs : FreezeInputs(scope, inputs);
+        if (frozen is null || !reuse && previous != null && previous.Frozen.Any(old => old.NativeId != null &&
+            !frozen.Any(x => x.Id == old.Id && x.NativeId == old.NativeId))) return null;
+
+        var seen = previous?.Echoes ?? [];
+        if (rows.Any(r => r.SessionId == scope.Root &&
+            UpdateMetadata.Text(r.Update["sessionUpdate"]) is "user_message" or "user_message_chunk"))
         {
-            var frozen = FreezeInputs(scope, inputs);
-            if (frozen is null) return;
-            progress.Json = JsonSerializer.Serialize(frozen, DialogueJson.Default.PublishedInputArray);
-            progress.FrozenFrom = inputs;
-            progress.ReceiptVersion = revision;
-            progress.SavedChain = null;
+            // A partial echo can straddle two polls. Re-read the complete
+            // range once the binding and all blocks have reached the feed.
+            var matches = new Dictionary<PublishedInput, (string Native, int Count)>();
+            var ids = SteerIds(frozen);
+            foreach (var row in rows)
+                if (row.SessionId == scope.Root &&
+                    UpdateMetadata.Text(row.Update["sessionUpdate"]) is "user_message" or "user_message_chunk" &&
+                    !MatchEcho(row, frozen, ids, matches)) return null;
+            seen = new(seen, StringComparer.Ordinal);
+            foreach (var (input, match) in matches)
+                if (match.Count != input.Blocks.Length || !seen.Add(match.Native)) return null;
         }
-        else if (progress.SavedChain == progress.Chain) return;
-        var json = progress.Json!;
-        var digest = ChainDigest(scope, progress.Chain, json);
-        if (digest == progress.Expected)
+
+        SqliteNativeIngressStore.DialogueData? data = null;
+        if (inputs.Length != 0)
         {
-            progress.SavedChain = progress.Chain;
-            return;
+            if (reuse && previous!.Chain == chain) data = previous.Data;
+            else
+            {
+                var json = reuse ? previous!.Data!.Json :
+                    JsonSerializer.Serialize(frozen, DialogueJson.Default.PublishedInputArray);
+                data = new(json, ChainDigest(scope, chain, json));
+            }
         }
-        if (await CommitInputsAsync(scope, store, token, published, ct, inputs, progress.Checkpoint,
-            progress.Boundary, progress.Expected, new(json, digest)))
+        // No SQLite, sidecar reads or JSON work while publication is blocked.
+        await gate.WaitAsync(ct);
+        try
         {
-            progress.Expected = digest;
-            progress.SavedChain = progress.Chain;
+            if (Retired || !ReferenceEquals(inputs, nativeInputs) || revision != Interlocked.Read(ref nativeReceiptVersion) ||
+                published() is not { } cursor || cursor != checkpoint && cursor != boundary) return null;
+            return new(checkpoint, boundary, chain, inputs, revision, frozen, seen, data);
         }
+        finally { gate.Release(); }
     }
 }

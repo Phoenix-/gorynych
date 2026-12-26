@@ -89,6 +89,33 @@ internal sealed partial class SessionFeed
         finally { lifecycle.Release(); }
     }
 
+    static bool MatchEcho(NativeSessionUpdate row, PublishedInput[] inputs,
+        IReadOnlyDictionary<string, string> receipts,
+        Dictionary<PublishedInput, (string Native, int Count)> echoes)
+    {
+        var sourceKind = UpdateMetadata.Text(row.Update["sessionUpdate"]);
+        if (row.OwnerSessionId != null || UpdateMetadata.Text(row.Update["messageId"]) is not { Length: > 0 } native)
+            return false;
+        var prompt = Array.Find(inputs, x => !x.Steer && x.NativeId == native);
+        var input = receipts.TryGetValue(native, out var proof)
+            ? Array.Find(inputs, x => x.Steer && x.Id == proof) : prompt;
+        if (input is null || prompt != null && prompt != input ||
+            inputs.Any(x => x != input && x.Id == native)) return false;
+        echoes.TryGetValue(input, out var seen);
+        if (seen.Native != null && seen.Native != native) return false;
+        var count = seen.Count;
+        bool Match(JsonNode? block) => count < input.Blocks.Length &&
+            JsonNode.DeepEquals(block, JsonNode.Parse(input.Blocks[count++])!["content"]);
+        if (sourceKind == "user_message")
+        {
+            if (count != 0 || row.Update["content"] is not JsonArray full ||
+                full.Count != input.Blocks.Length || !full.All(Match)) return false;
+        }
+        else if (!Match(row.Update["content"])) return false;
+        echoes[input] = (native, count);
+        return true;
+    }
+
     static bool PrepareNativeHistory(NativeScope scope, IReadOnlyList<NativeSessionUpdate> rows,
         PublishedInput[] inputs, IReadOnlyDictionary<string, string> receipts,
         out List<(string Target, JsonObject Patch)> history)
@@ -119,25 +146,7 @@ internal sealed partial class SessionFeed
             var sourceKind = UpdateMetadata.Text(row.Update["sessionUpdate"]);
             if (inputs.Length != 0 && row.SessionId == root && sourceKind is "user_message" or "user_message_chunk")
             {
-                if (row.OwnerSessionId != null || UpdateMetadata.Text(row.Update["messageId"]) is not { Length: > 0 } native)
-                    return false;
-                var prompt = Array.Find(inputs, x => !x.Steer && x.NativeId == native);
-                var input = receipts.TryGetValue(native, out var proof)
-                    ? Array.Find(inputs, x => x.Steer && x.Id == proof) : prompt;
-                if (input is null || prompt != null && prompt != input ||
-                    inputs.Any(x => x != input && x.Id == native)) return false;
-                echoes.TryGetValue(input, out var seen);
-                if (seen.Native != null && seen.Native != native) return false;
-                var count = seen.Count;
-                bool Match(JsonNode? block) => count < input.Blocks.Length &&
-                    JsonNode.DeepEquals(block, JsonNode.Parse(input.Blocks[count++])!["content"]);
-                if (sourceKind == "user_message")
-                {
-                    if (count != 0 || row.Update["content"] is not JsonArray full ||
-                        full.Count != input.Blocks.Length || !full.All(Match)) return false;
-                }
-                else if (!Match(row.Update["content"])) return false;
-                echoes[input] = (native, count);
+                if (!MatchEcho(row, inputs, receipts, echoes)) return false;
                 continue;
             }
             if (sourceKind is not ("state_update" or "session_info_update" or "usage_update" or "available_commands_update")) entityIndex++;

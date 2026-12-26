@@ -592,8 +592,8 @@ kinds and known native IDs. All full reads, projection and hashing happen
 outside the feed gate. Under the gate it checks the input list identity
 and publication frontier. A separate SQLite transaction checks the route
 token, checkpoint, prior input digest and database budget before replacing
-one row per scope in `native_dialogue_v1`. The table is created only on an
-explicit save. A failed transaction leaves the previous record intact.
+one row per scope in `native_dialogue_v1`. The table is created lazily on
+the first input write. This explicit API remains available for diagnostics. A failed transaction leaves the previous record intact.
 
 ReadDialogue is an offline projection. It checks the stored inputs against
 the adapter and the verified graph including root, connection and position.
@@ -631,20 +631,41 @@ native Steer receipt invalidates the bounded serialized input cache even
 without a new native position. Updating the digest still writes the bounded
 input row. All database work stays outside the publication gate.
 
+The automatic writer stages a candidate from the last successful commit.
+It checks newly observed user echoes against complete ordered blocks and
+their bindings. A partial echo, missing acknowledgement or lagging feed
+defers the write. The next poll starts from the committed cursor. If the
+source window has expired by then, the attempt stops at Gap. The feed
+gate protects only admission of the immutable input revision, route and
+publication frontier. A later publication belongs to a subsequent cut.
+
+The initial installation and subsequent advances each use one SQLite
+transaction for native data, proof, checkpoint and dialogue inputs. The
+writer checks route token, expected cursor and preceding input digest
+before accepting an unchanged poll. A receipt can update the inputs at
+the same position. An empty advance still changes the chain. Input growth
+uses the ordinary budget even during installation. A failure rolls back
+the entire write, including any eviction. Only after success does Runtime
+adopt the new chain and input revision. Cold read checks the graph and
+inputs in one SQLite snapshot. This does not make the provider request
+or the coordination receipt part of the capture transaction.
+
 Usage, session information and command inventories occupy stream positions
 but do not count as conversation entities. The last root state is returned
 separately as historical evidence, including background references. It
 does not establish that a process still runs after restart.
 
 [Crash tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeDialogueCrash.cs)
-terminate an isolated producer process at six checkpoints. Before the
+terminate an isolated producer process at nine checkpoints. Before the
 prompt acknowledgement there is no complete dialogue. A running tool and
 its background reference survive. A sent Steer or an injected response
 before receipt commit stays uncertain on keyed retry. After commit the
-same ID is returned without resending. If the patch transaction commits
-but writing the inputs fails, the old input digest cannot authorize the
-advanced graph. A separate service-only update can still be absent from a
-matching historical prefix. Retry decisions always use coordination data.
+same ID is returned without resending. A forced error on updating the
+inputs leaves the previous graph readable at position four. A successful
+advance exposes position five with its message. Other cases include
+installing an initial cut with inputs and waiting for a receipt after an
+early echo. A service-only update can still be absent from a matching
+historical prefix. Retry decisions always use coordination data.
 
 [Live tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeDialogueLive.cs)
 run only with GORYNYCH_LIVE=1 and the selected local adapter entry point

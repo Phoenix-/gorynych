@@ -18,6 +18,9 @@ public sealed partial class ClientV2FaceTests
     [DataRow("ack")]
     [DataRow("handed")]
     [DataRow("between")]
+    [DataRow("cut")]
+    [DataRow("advanced")]
+    [DataRow("early")]
     public async Task NativeDialogueCrash(string point)
     {
         const string key = "GORYNYCH_DIALOGUE_CRASH";
@@ -86,6 +89,8 @@ public sealed partial class ClientV2FaceTests
                 case GorynychProtocol.MethodSteering:
                     File.AppendAllText(calls, "S");
                     if (point == "sent") await Hold();
+                    if (point == "early")
+                        await Emit("""{"sessionUpdate":"user_message_chunk","messageId":"native-steer","content":{"type":"text","text":"work"}}""");
                     return new JsonObject
                     {
                         ["outcome"] = "injected",
@@ -107,14 +112,20 @@ public sealed partial class ClientV2FaceTests
         if (!worker)
         {
             var cold = Read();
-            if (point is "prompt" or "between") Assert.IsNull(cold);
+            if (point == "prompt")
+            {
+                Assert.IsNull(cold);
+                Assert.AreEqual(1L, store.ReadCheckpoint(scope)?.Position);
+            }
             else
             {
                 Assert.IsNotNull(cold);
+                Assert.AreEqual(point is "advanced" or "early" ? 5L : 4L, cold.Checkpoint.Position);
+                Assert.AreEqual(point == "advanced", cold.History.Any(x => (string?)x.Patch["messageId"] == "m"));
                 Assert.AreEqual("native-prompt", cold.Inputs[0].NativeId);
                 Assert.AreEqual("t", (string?)cold.RootState["background"]![0]!["toolCallId"]);
                 Assert.AreEqual("in_progress", (string?)cold.History.Single(x => x.Patch["toolCallId"] != null).Patch["status"]);
-                if (point == "handed") Assert.AreEqual("native-steer", cold.Inputs[1].NativeId);
+                if (point is "handed" or "early") Assert.AreEqual("native-steer", cold.Inputs[1].NativeId);
                 if (point == "ack")
                 {
                     Assert.HasCount(2, cold.Inputs);
@@ -122,15 +133,15 @@ public sealed partial class ClientV2FaceTests
                     Assert.IsNull(cold.Inputs[1].NativeId);
                 }
             }
-            if (point is "sent" or "ack" or "handed")
+            if (point is "sent" or "ack" or "handed" or "early")
             {
                 var retry = await Steer();
-                Assert.AreEqual(point == "handed" ? Conductor.InsertOutcome.Injected : Conductor.InsertOutcome.Uncertain, retry.Outcome);
+                Assert.AreEqual(point is "handed" or "early" ? Conductor.InsertOutcome.Injected : Conductor.InsertOutcome.Uncertain, retry.Outcome);
                 Assert.IsNull(retry.Consumption);
-                if (point == "handed") Assert.AreEqual(cold!.Inputs[1].Id, retry.MessageId);
+                if (point is "handed" or "early") Assert.AreEqual(cold!.Inputs[1].Id, retry.MessageId);
                 else Assert.IsNull(retry.Native);
             }
-            Assert.AreEqual(point is "sent" or "ack" or "handed" ? "PS" : "P", File.ReadAllText(calls));
+            Assert.AreEqual(point is "sent" or "ack" or "handed" or "early" ? "PS" : "P", File.ReadAllText(calls));
             return;
         }
 
@@ -145,17 +156,24 @@ public sealed partial class ClientV2FaceTests
             ["sessionId"] = Session, ["update"] = JsonNode.Parse("""{"sessionUpdate":"state_update","state":"idle","background":[]}"""),
         });
         await LinkHarness.Until(() => ingress.Capture(Session) != null, "opening").WaitAsync(ct);
-        var run = writer.RunAsync(TimeSpan.FromMilliseconds(30), TimeSpan.FromSeconds(10), ct, dialogue: feed);
-        await LinkHarness.Until(() => store.ReadCheckpoint(scope) != null, "base").WaitAsync(ct);
+        Task<AgentHost.NativeWriter.Stop> Start() =>
+            writer.RunAsync(TimeSpan.FromMilliseconds(30), TimeSpan.FromSeconds(10), ct, dialogue: feed);
+        var run = point == "cut" ? null : Start();
+        if (run != null) await LinkHarness.Until(() => store.ReadCheckpoint(scope) != null, "base").WaitAsync(ct);
         await live.Rpc.SendRequestAsync("session/prompt", Prompt("work"), ct);
+        if (run is null)
+        {
+            await LinkHarness.Until(() => ingress.Read(Session).Next.Position == 4, "cut with inputs").WaitAsync(ct);
+            run = Start();
+        }
         if (point == "prompt") await Task.Delay(Timeout.Infinite, ct);
         await LinkHarness.Until(() => Read()?.Checkpoint.Position == 4 || run.IsCompleted, "tool checkpoint").WaitAsync(ct);
         Assert.IsFalse(run.IsCompleted);
-        if (point == "tool") await Hold();
-        if (point == "between")
+        if (point is "tool" or "cut") await Hold();
+        if (point is "between" or "advanced")
         {
             using var db = StorageDatabase.Open(path);
-            StorageDatabase.Execute(db, """
+            if (point == "between") StorageDatabase.Execute(db, """
                 CREATE TRIGGER abort_save AFTER UPDATE ON native_dialogue_v1
                 BEGIN SELECT RAISE(ABORT,'abort_save'); END
                 """);
@@ -163,9 +181,29 @@ public sealed partial class ClientV2FaceTests
             {
                 ["sessionId"] = Session, ["update"] = JsonNode.Parse("""{"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"late"}}"""),
             });
-            await Assert.ThrowsExactlyAsync<IOException>(() => run.WaitAsync(ct));
-            Assert.AreEqual(5L, store.ReadCheckpoint(scope)?.Position);
+            if (point == "between")
+            {
+                await Assert.ThrowsExactlyAsync<IOException>(() => run.WaitAsync(ct));
+                Assert.AreEqual(4L, store.ReadCheckpoint(scope)?.Position);
+                Assert.AreEqual(4L, Read()?.Checkpoint.Position);
+            }
+            else await LinkHarness.Until(() => Read()?.Checkpoint.Position == 5, "advance").WaitAsync(ct);
             await Hold();
+        }
+        if (point == "early")
+        {
+            service.BeforeInsertReceiptForTests = async () =>
+            {
+                var old = Read()!;
+                var batch = ingress.Read(Session, old.Checkpoint);
+                Assert.AreEqual(4L, old.Checkpoint.Position);
+                Assert.AreEqual(5L, batch.Next.Position);
+                // Even with the publication frontier caught up, the native
+                // echo cannot be assigned before the receipt commits.
+                Assert.IsNull(await feed.PrepareDialogueAsync(scope, null, batch.Next, batch.Next,
+                    "test", batch.Updates, () => batch.Next, ct));
+                Assert.AreEqual(old.Checkpoint, Read()!.Checkpoint);
+            };
         }
         if (point is "ack" or "handed")
         {
