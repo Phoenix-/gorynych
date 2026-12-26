@@ -1,8 +1,9 @@
 # Native replay cutover review (#207, 26 December 2026)
 
 Keep the journal as the ordinary reader. Continue the isolated ACP v2
-observer experiment. The tests below cover a single root. The live tool
-and replacement runs used different sessions. No AHP client was exercised.
+observer experiment. The tests below cover a single root. The initial runs used
+separate sessions. The combined runs below test replacement during the
+same conversation. No AHP client was exercised.
 
 ## Evidence
 
@@ -38,12 +39,44 @@ and replacement runs used different sessions. No AHP client was exercised.
   error (-32000). Scripted Claude and Codex both passed the copy checks
   with and without a native echo. Live Claude remains unverified.
 
+## Combined Codex replacement on 1543b89
+
+Both runs inserted Steer during a shell tool. The original source matched
+the stored base and tail after the state collapse described above. Live
+message chunks and tool patches matched saved history. On replacement,
+all four messages retained their roles, mapped IDs and joined text. Both
+observers produced zero frames and neither capture had a continuation.
+
+| Stop point | Source / cut / tail | Original evidence | Replacement replay |
+| --- | --- | --- | --- |
+| Foreground idle | 27 / 23 / 4 | Terminal in background, tool in progress | Same tool failed after final message, exit -1 |
+| Confirmed completion | 25 / 17 / 8 | Explicit exit 0 and completed tool | Same tool completed after final message, exit 0 |
+
+In the second trace, zero-based source index 12 opened the tool before
+Steer at 16. Idle at 20 still listed the terminal. Idle at 22 cleared
+background before exit 0 at 23 and tool completion at 24. Wait for explicit
+completion when testing a clean shutdown. The first run cannot establish
+the cause of failure.
+
+Resume combined seven initial assistant chunks into one and first showed
+the tool after the final answer. Joining chunks cannot restore the missing
+opening before Steer. Keep the original patch order. Evaluate any future
+comparison of final tool state separately from proof of ordered replay.
+
+Run `python tools/Gorynych.JournalProbe/check-native-follow.py DIRECTORY --tool-steer`
+on a quiescent single-root fixture with capture.db, journal/, history,
+resume, suffix, observer, source and live JSONL files. Omit the flag for
+the text-only control (four history frames, one marker, six suffix frames).
+The script reads raw SQLite and JSON without invoking the service reader.
+It exits nonzero for both combined runs. A match checks these artifacts
+only. It cannot certify upstream completeness or authorize a live switch.
+
 ## Decision by path
 
 | Path | Decision and evidence still needed |
 | --- | --- |
 | Continuous root, known creation | Candidate for a test-only reader. Require verified coverage, matching input revision and receipts, current owner and a publication boundary checked under the feed gate. |
-| Replacement, isolated output | Keep per-subscriber evidence. Exercise a tool and Steer across the same replacement and prove service input gaps cannot be silently skipped. A local input flag is scoped to one feed lifetime. |
+| Replacement, isolated output | Keep per-subscriber evidence. Reject reordered tool replay and prove service input gaps cannot be silently skipped. A local input flag is scoped to one feed lifetime. |
 | Replacement, ordinary subscribers | Blocked. Resume import breaks publication tracking. Prove the transition to live fanout for this subscriber, including events during the write. A completed isolated output cannot authorize other clients. |
 | Missing inputs, trimmed ranges, stale route or unsupported projections | Refuse before the first frame and allow the ordinary journal path. After a partial output discard that connection. A second history on the same connection can duplicate events. |
 | Children, background work, pending approvals and delivery | Keep scripted coverage separate from live claims. Verify routing, terminal lifetimes and current actionability on each producer before extending eligibility. Preserve coordination records and receipts independently. |
