@@ -88,3 +88,38 @@ the comparison proves the promised view and recovery behavior. Today's
 journal still carries recovery evidence. Deleting it is unsafe.
 
 See the [offline measurements and identity checks](history-overlay-probe.md).
+
+## Adapter-owned persistence
+
+Keep the core independent of the harness. Assign each fact to the component
+that can interpret it and is responsible for preserving its meaning.
+
+* The adapter interprets native identifiers, fork lineage, compaction,
+  local files and provider-specific retry behavior. Prefer a deterministic
+  read from native state. Persist an adapter-private mapping or receipt
+  only when necessary to provide a guarantee the adapter offers.
+* Runtime accepts evidence in the adapter's public identity space. It
+  does not parse a rollout or reconstruct a missing native link. The
+  adapter can use a stable opaque ID different from its internal IDs.
+* The service owns a binding if it exposes a distinct stable ID itself.
+  Its overlay needs only the exposed ID, the scoped adapter-facing ID
+  and evidence for the binding. If the adapter can preserve the exposed
+  ID itself, no service mapping is needed. A shared ID never grants access
+  across sessions or incarnations.
+* Coordination owns the service's delivery obligations even when the
+  adapter or its private storage is unavailable. An absent mapping cannot
+  authorize resending an uncertain operation.
+
+A shared physical database is an implementation option. Keep a separate
+namespace, migrations, retention and recovery policy per adapter and
+profile. The service can provide storage and budgets. Only the owning
+adapter interprets its records. Avoid cross-owner SQL joins and reliance
+on transactions spanning a remote adapter and the service. In-process
+namespaces help ownership but cannot isolate an untrusted process with
+file access. Do not hand an external adapter the service database path or
+credentials. External adapters can use their own store.
+
+Test the boundary by replacing one adapter with another that preserves
+the same public guarantees. The core's assembly code should remain
+unchanged. A missing historical alias can reduce fidelity. Missing proof
+for a promised retry guarantee must instead leave the outcome unknown.

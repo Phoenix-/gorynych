@@ -155,3 +155,16 @@ journals (310,874,355 bytes) and 11,526,144 for 199 marked journals
 (1,552,894,530 bytes). Page packing differs from the original measurement.
 Even the unmarked group cannot establish that the history was never
 replaced. The observed size ratio is not a two-month growth rate.
+
+### Isolated adapter check
+
+Claude ACP branch fix/fork-boundary-207 at 057a9a6 (base 6f1d1cc)
+tested the candidate inside the shared parent lookup used by replay
+and rewind. A null logical parent can use a unique earlier preserved
+tail when both records carry fork evidence from the same source.
+The adapter did not need any additional storage or service changes.
+
+On the same existing fork, the local build restored 393 user headers
+and 571 agent headers. The read returned 7,649 root updates and the
+two fresh resumes returned 7,650 each. All 7,248 selected events matched
+in both comparisons. This is a local experiment, not a released adapter.
