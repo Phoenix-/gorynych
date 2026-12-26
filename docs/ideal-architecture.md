@@ -359,7 +359,9 @@ survive independently of the cache.
 
 The paired writer experiment compares two encodings of the same input.
 It cannot reveal what disappeared before that input reached either writer.
-The cold rebuild experiment is the missing comparison.
+The [history overlay decision](history-overlay.md) records the first cold
+comparison, the two levels of fidelity and the remaining cross-adapter work.
+Partial overlay coverage is a normal condition for sessions shared with CLIs.
 
 ## Open decisions
 
