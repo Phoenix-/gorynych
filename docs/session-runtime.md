@@ -681,6 +681,29 @@ provider retention, service-only inputs since the saved prefix or a live
 publication frontier. The observation grants no authority to install a
 base, subscribe a client, retry an input or change the recovery checkpoint.
 
+### Isolated publication after resume
+
+An ordinary resume can still report `Untracked` even with a verified
+continuation. History import breaks the ordinary publication chain.
+`NativeWriter.ObserveOn` is an in-process diagnostic with its own ACP v2
+connection, outside the feed's subscribers. Only initialization is allowed.
+No service switch creates it.
+
+The observer rechecks the retained overlap and the saved continuation
+before sending the previous projected history, one replay marker per
+route, then the live suffix. Further calls verify the prefix already
+sent and emit only additional rows. An empty advance can move the end
+without another frame. Calls serialize per output. SQLite reads, host
+requests and output writes happen outside the feed lock.
+
+After sending, the observer checks the overlap and route again. The feed
+checks ownership and rejects any successor service input or changed
+receipt before and after output. A failed or interrupted transmission
+requires a fresh connection. Already written frames cannot be recalled.
+The position only witnesses writes on this connection. It cannot attest
+to client processing, advance the shared feed, authorize recovery or
+register a live subscriber.
+
 ### Automatic checkpoints in the isolated writer
 
 [The experimental loop](../src/Gorynych.Service/AgentHost.NativeDialogue.cs)

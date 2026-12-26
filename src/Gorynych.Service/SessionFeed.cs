@@ -2395,7 +2395,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     }
 
     async Task<bool> SendProjectedV2Async(ClientConnection client, JsonObject update, string target,
-        bool history, bool snapshot, JsonRpcConnection.NotificationBatch? batch, bool native, HashSet<string>? replayed = null)
+        bool history, bool snapshot, JsonRpcConnection.NotificationBatch? batch, bool native, HashSet<string>? replayed = null,
+        bool isolated = false)
     {
         if (UpdateMetadata.Text(update["sessionUpdate"]) == "tool_call_content_chunk" &&
             update["content"] is JsonObject block && UpdateMetadata.Text(block["type"]) == "session" &&
@@ -2461,7 +2462,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             if (added && !history && !snapshot && !native)
                 await SendV2UpdateAsync(client, CurrentV2State(), batch: batch);
         }
-        if (isState && target == SessionId)
+        if (!isolated && isState && target == SessionId)
         {
             v2StateChanged.TrySetResult();
             v2StateChanged = NewSignal();
