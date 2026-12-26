@@ -31,11 +31,22 @@ internal sealed partial class SqliteNativeIngressStore
         if (JsonSerializer.Deserialize(bytes, HybridJson.Default.HybridPayload) is not
             { Sample: { Replay.History.Count: > 0, Tail.Count: > 0 } sample, First: { } first, Second: { } second } data ||
             data.Scope != scope || data.Attachment == Guid.Empty || data.Checkpoint != previous.Checkpoint ||
-            data.Digest != previous.Digest || sample.Next.Connection == Guid.Empty ||
-            sample.Replay.End.Position <= 0 || sample.Next.Position - sample.Replay.End.Position < sample.Tail.Count ||
-            sample.Replay.History.Any(x => x.Update == null) || sample.Tail.Any(x => x.Update == null) ||
-            !NativeHybridPreview.Matches(previous, sample)) return null;
+            data.Digest != previous.Digest || !ValidInitialSample(previous, sample)) return null;
+        var seen = HybridIdentities(previous);
+        return ValidateHybridTurn(first, sample.Next, seen, scope.Root) &&
+            ValidateHybridTurn(second, first.End, seen, scope.Root)
+            ? new(new(previous, sample), first, second) : null;
+    }
 
+    static bool ValidInitialSample(SessionFeed.HistoricalDialogue previous, NativeHostRead.ResumeSample sample) =>
+        sample.Next.Connection != Guid.Empty && sample.Replay.End.Position > 0 &&
+        sample.Next.Position >= sample.Replay.End.Position &&
+        sample.Next.Position - sample.Replay.End.Position >= sample.Tail.Count &&
+        sample.Replay.History.All(x => x.Update != null) && sample.Tail.All(x => x.Update != null) &&
+        NativeHybridPreview.Matches(previous, sample);
+
+    static HashSet<string> HybridIdentities(SessionFeed.HistoricalDialogue previous)
+    {
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var input in previous.Inputs)
         {
@@ -45,22 +56,21 @@ internal sealed partial class SqliteNativeIngressStore
         foreach (var row in previous.History)
             if (UpdateMetadata.Text(row.Patch["messageId"]) is { } id) seen.Add(id);
 
-        bool Valid(HybridTurn turn, Cursor after)
-        {
-            var (connection, service, native) = turn.Binding;
-            if (turn.After != after || turn.End.Root != scope.Root || connection != after.Connection ||
-                turn.End.Connection != connection || turn.End.Position <= after.Position ||
-                turn.Source is not { Length: > 0 } || turn.Source.Length > turn.End.Position - after.Position ||
-                turn.Wire == null || turn.Wire.Any(x => x == null) || turn.Source.Any(x => x.Update == null) ||
-                string.IsNullOrWhiteSpace(service) || string.IsNullOrWhiteSpace(native) ||
-                service.Length > 256 || native.Length > 256 || !seen.Add(service) || !seen.Add(native) ||
-                !NativeHybridPreview.Covers(after, turn.Source, turn.Wire, turn.Binding)) return false;
-            var reply = turn.Source.First(x => UpdateMetadata.Text(x.Update["sessionUpdate"]) == "agent_message_chunk");
-            return seen.Add(UpdateMetadata.Text(reply.Update["messageId"])!);
-        }
+        return seen;
+    }
 
-        return Valid(first, sample.Next) && Valid(second, first.End)
-            ? new(new(previous, sample), first, second) : null;
+    static bool ValidateHybridTurn(HybridTurn turn, Cursor after, HashSet<string> seen, string root)
+    {
+        var (connection, service, native) = turn.Binding;
+        if (turn.After != after || turn.End.Root != root || connection != after.Connection ||
+            turn.End.Connection != connection || turn.End.Position <= after.Position ||
+            turn.Source is not { Length: > 0 } || turn.Source.Length > turn.End.Position - after.Position ||
+            turn.Wire == null || turn.Wire.Any(x => x == null) || turn.Source.Any(x => x.Update == null) ||
+            string.IsNullOrWhiteSpace(service) || string.IsNullOrWhiteSpace(native) ||
+            service.Length > 256 || native.Length > 256 || !seen.Add(service) || !seen.Add(native) ||
+            !NativeHybridPreview.Covers(after, turn.Source, turn.Wire, turn.Binding)) return false;
+        var reply = turn.Source.First(x => UpdateMetadata.Text(x.Update["sessionUpdate"]) == "agent_message_chunk");
+        return seen.Add(UpdateMetadata.Text(reply.Update["messageId"])!);
     }
 
     static byte[]? LoadHybrid(SqliteCommand cmd)
