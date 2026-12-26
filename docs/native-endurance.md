@@ -75,13 +75,84 @@ a single budget. Before widening capture, test guaranteed headroom for
 small writers with a shared overflow pool, and surface capacity stops per
 root. A retry should require new evidence of space and a fresh authorized
 attempt, with the original checkpoint and route checks. Avoid a tight retry
-loop. Neither per-root admission nor automatic restart is enabled here.
+loop. The initial measurement used no per-root reservations or automatic restart.
 
 Runtime branch 98d98dd adds SaveDialogueData. Its hard capacity check alone
 would allow dialogue writes to spend the replacement reserve if these
 branches were combined. Cover that path with the ordinary reserve policy
 and rollback tests before enabling both features. The two endurance runs
 excluded that branch's dialogue table.
+
+## Per-root space experiment
+
+[Admission and charging](../src/Gorynych.Service/SqliteNativeIngressStore.Budget.cs)
+are opt-in. Use a fresh, isolated capture database with one policy across all
+writers. Set a positive replacementReserveBytes and rootReserveBytes on the
+store. Default rootReserveBytes is zero. No service option enables this
+policy. The 128 KiB amount below is a test parameter.
+
+- A new route reserves the configured amount rounded up to whole SQLite
+  pages. A registration that cannot fund its promise rolls back, including
+  any archive deletions. The key is (adapter, root). A new attachment over
+  an existing registration retains its balance. A fenced revocation releases
+  the remaining pages. An unregistered writer has access to shared space only.
+- Each ordinary transaction measures occupied pages, including schema and
+  indexes, as page_count minus freelist_count. Its shared ceiling is the
+  file limit less replacement space and all outstanding promises. Patches,
+  empty advances, diagnostic tails and input snapshots use the same policy.
+- Spend shared capacity first, then reclaim whole retired views oldest first.
+  Only the remaining page growth may debit this writer's reservation.
+  Commit data, balance and evictions together. If a replacement has already
+  used part of the replacement reserve, an ordinary writer can still spend
+  funded pages. It cannot increase the unfunded debt.
+- Installation can spend replacement space while preserving all promised
+  pages. The hard bound remains on page_count. An ordinary batch that
+  crosses that bound before eviction still fails. A reservation buys page
+  growth, so an input of the same size in serialized bytes might not fit.
+
+The balance survives reopen. Once spent, it does not refill during that
+registration. A subsequent registration after revocation can fail if the
+database is full. A crashed owner may leave a reservation behind until a
+fenced takeover or revocation. No TTL reclaims it. Older writers and
+writers with the option disabled do not enforce this policy. Do not mix
+them or enable it mid-capture and assume existing routes are funded.
+
+### Workload
+
+Repeat the procedure below on separate directories with
+`GORYNYCH_ROOT_RESERVE_KIB` set to 0 and 128 respectively. The comparison
+includes Runtime ae18149. An earlier design charged private pages before
+using shared space. That left all three balances at zero by the end of the
+rotation workload and was discarded.
+
+Both final runs completed 3,456 turns with 11 archived generations left.
+The 16 MiB files finished at 16,773,120 and 16,752,640 bytes respectively.
+With reservations enabled, all three routes retained their 32 pages
+each after 24 cycles. Archives absorbed the pressure in this workload.
+
+| Separate 8 MiB pressure probe | Busy turns committed | Medium first write | Quiet first write |
+|---|---:|---|---|
+| Shared only | 24 | refused | committed |
+| 128 KiB per root | 17 | committed | committed |
+
+The busy writer borrowed most of the pool. Its next batch was refused
+earlier to protect both peers. This tests space admission only. It gives
+no scheduling guarantee or steady-state throughput allocation.
+
+[Admission tests](../tests/Gorynych.Tests/NativeRootReserveTests.cs)
+also cover a previously active peer, concurrent admission, rollback on
+capacity, transfer of a route, stale revocation and installation while
+space is promised. [The dialogue test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeDialogueBudget.cs)
+uses a scripted ACP v2 session with a prompt and a Steer. It checks that
+an oversized input save restores the previous inputs and retired patches,
+a successful neighboring write can evict that archive, and a stale digest,
+checkpoint, attachment or connection cannot overwrite the saved input.
+
+A verified empty advance still changes the dialogue chain. Between the
+two commits the historical reader returns unknown until inputs are saved
+against the new checkpoint. The reservation does not make these commits
+atomic. Keep ordinary journal reads enabled until that boundary and
+handoff to a new live connection are addressed.
 
 ## Reproduction
 

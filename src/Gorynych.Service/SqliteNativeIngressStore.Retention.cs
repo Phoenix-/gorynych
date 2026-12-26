@@ -33,12 +33,13 @@ internal sealed partial class SqliteNativeIngressStore
     {
         CheckCapacity(db, tx);
         if (replacementReserveBytes == 0) return;
-        long size = (long)StorageDatabase.Scalar(db, "PRAGMA page_size", tx)!;
-        long target = (maxBytes - replacementReserveBytes) / size;
+        long size = PageSize(db, tx);
+        long reserved = ReservedPages(db, tx);
+        long target = (maxBytes - replacementReserveBytes) / size - reserved;
         while (UsedPages(db, tx) > target)
         {
             if (EvictOldest(db, tx)) continue;
-            if (install) return;
+            if (install && UsedPages(db, tx) <= maxBytes / size - reserved) return;
             throw new CapacityExceededException();
         }
     }
@@ -78,6 +79,9 @@ internal sealed partial class SqliteNativeIngressStore
             {
                 long excess = (long)StorageDatabase.Scalar(db, "PRAGMA page_count", tx)! -
                     maxBytes / (long)StorageDatabase.Scalar(db, "PRAGMA page_size", tx)!;
+                // If only the promised pages are missing, FinishWrite has
+                // already reclaimed every archive, including the predecessor.
+                if (excess <= 0) throw;
                 tx.Rollback("replacement");
                 tx.Release("replacement");
                 if (archive) cmd.Parameters.RemoveAt("$view");

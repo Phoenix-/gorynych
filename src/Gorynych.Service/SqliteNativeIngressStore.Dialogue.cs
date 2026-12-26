@@ -33,6 +33,7 @@ internal sealed partial class SqliteNativeIngressStore
             using var tx = db.BeginTransaction(deferred: false);
             if (!MayWrite(db, tx, scope, token, checkpoint.Connection) || Read(db, tx, scope) != checkpoint)
                 return false;
+            var before = BeforeGrowth(db, tx);
             using var cmd = ScopedCommand(db, tx, scope);
             cmd.CommandText = """
                 CREATE TABLE IF NOT EXISTS native_dialogue_v1(
@@ -51,7 +52,7 @@ internal sealed partial class SqliteNativeIngressStore
                 ON CONFLICT(adapter,root) DO UPDATE SET inputs=$i,digest=$d
                 """;
             cmd.ExecuteNonQuery();
-            CheckCapacity(db, tx);
+            FinishGrowth(db, tx, scope, before);
             tx.Commit();
             return true;
         }

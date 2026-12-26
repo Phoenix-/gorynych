@@ -23,11 +23,16 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
         if (pages > maxBytes / size) throw new CapacityExceededException();
     }
 
-    internal SqliteNativeIngressStore(string path, long maxBytes = 256L * 1024 * 1024, long replacementReserveBytes = 0)
+    internal SqliteNativeIngressStore(string path, long maxBytes = 256L * 1024 * 1024, long replacementReserveBytes = 0,
+        long rootReserveBytes = 0)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBytes);
         ArgumentOutOfRangeException.ThrowIfNegative(replacementReserveBytes);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(replacementReserveBytes, maxBytes);
+        ArgumentOutOfRangeException.ThrowIfNegative(rootReserveBytes);
+        if (rootReserveBytes > 0 && (replacementReserveBytes == 0 || rootReserveBytes > maxBytes - replacementReserveBytes))
+            throw new ArgumentOutOfRangeException(nameof(rootReserveBytes));
+        this.rootReserveBytes = rootReserveBytes;
         this.replacementReserveBytes = replacementReserveBytes;
         this.maxBytes = maxBytes;
         this.path = path;
@@ -74,6 +79,12 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
                 owner TEXT, history INTEGER NOT NULL, interval TEXT, patch TEXT NOT NULL,
                 PRIMARY KEY(adapter,root,connection,next_position,ordinal));
             """, tx);
+        if (rootReserveBytes != 0)
+            StorageDatabase.Execute(db, """
+                CREATE TABLE IF NOT EXISTS native_root_reserves(
+                    adapter TEXT NOT NULL, root TEXT NOT NULL, pages INTEGER NOT NULL CHECK(pages >= 0),
+                    PRIMARY KEY(adapter,root));
+                """, tx);
         tx.Commit();
     }
 
@@ -162,6 +173,7 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
             cmd.Parameters.AddWithValue("$c", next.Connection.ToString("D"));
             cmd.Parameters.AddWithValue("$n", next.Position);
             cmd.Parameters.AddWithValue("$h", hostId);
+            var before = BeforeGrowth(db, tx);
             WriteCheckpoint(cmd);
             cmd.Parameters.AddWithValue("$b", start);
             if (batch.Proof is { } proof)
@@ -196,7 +208,7 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
                 patch.Value = patches[i];
                 cmd.ExecuteNonQuery();
             }
-            FinishWrite(db, tx);
+            FinishGrowth(db, tx, scope, before);
             tx.Commit();
             return NativeCommitResult.Committed;
         }

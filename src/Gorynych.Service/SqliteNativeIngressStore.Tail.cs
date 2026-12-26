@@ -61,8 +61,9 @@ internal sealed partial class SqliteNativeIngressStore
         cmd.Parameters.AddWithValue("$n", batch.Next.Position);
         cmd.Parameters.AddWithValue("$h", hostId);
         cmd.Parameters.AddWithValue("$j", json);
+        var before = BeforeGrowth(db, tx);
         cmd.ExecuteNonQuery();
-        FinishWrite(db, tx);
+        FinishGrowth(db, tx, scope, before);
         tx.Commit();
         return NativeCommitResult.Committed;
     }

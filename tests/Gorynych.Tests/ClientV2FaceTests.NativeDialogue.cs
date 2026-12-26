@@ -34,6 +34,7 @@ public sealed partial class ClientV2FaceTests
         .Select(r => $"{r["messageId"] ?? r["toolCallId"]}/{(r["content"] as JsonObject)?["text"] ?? r["status"]}").ToArray();
 
     [TestMethod]
+    [DataRow("claude-acp", "budget")]
     [DataRow("claude-acp", "none")]
     [DataRow("codex-acp", "none")]
     [DataRow("codex-acp", "collision")]
@@ -50,7 +51,7 @@ public sealed partial class ClientV2FaceTests
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(50));
         var ct = limit.Token;
         var path = Path.Combine(TestDirs.New(), "capture.db");
-        var store = new SqliteNativeIngressStore(path);
+        var store = scenario == "budget" ? BudgetStore(path) : new SqliteNativeIngressStore(path);
         var ingress = new NativeIngress(8, 65536, trackPublication: true);
         var prompts = 0;
         var inserts = 0;
@@ -124,7 +125,7 @@ public sealed partial class ClientV2FaceTests
         var before = observer.Rows.Count();
         var accepted = await writer.TryReplayAsync(feed, target,
             new SessionOpenTiming(new JsonRpcRequest(JsonValue.Create(0)!, "session/resume", null), true, null), ct);
-        Assert.AreEqual(scenario is "none" or "echo" or "blocks", accepted);
+        Assert.AreEqual(scenario is "budget" or "none" or "echo" or "blocks", accepted);
         var scope = new NativeScope(name, Session);
         Assert.IsNull(SessionFeed.ReadDialogue(scope, store));
         Assert.AreEqual(accepted, await writer.SaveDialogueAsync(feed, ct));
@@ -158,7 +159,9 @@ public sealed partial class ClientV2FaceTests
             Assert.IsFalse(store.SaveDialogueData(scope, token, cold.Checkpoint, null, different));
             Assert.IsFalse(store.SaveDialogueData(scope, Guid.NewGuid(), cold.Checkpoint, data.Digest, different));
             Assert.AreEqual(data, store.ReadDialogueData(scope));
-            if (multi)
+            if (scenario == "budget")
+                await CheckDialoguePressure(path, scope, ingress, feed, writer, ct);
+            else if (multi)
             {
                 await writer.DisposeAsync();
                 Assert.IsFalse(await writer.SaveDialogueAsync(feed, ct));

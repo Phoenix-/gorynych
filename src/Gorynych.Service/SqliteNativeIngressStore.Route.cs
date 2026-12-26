@@ -67,7 +67,7 @@ internal sealed partial class SqliteNativeIngressStore
             cmd.Parameters.AddWithValue("$c", (object?)change.Connection?.ToString("D") ?? DBNull.Value);
             cmd.ExecuteNonQuery();
             // Always allow revocation, including after a budget reduction.
-            if (change.Connection is not null) CheckCapacity(db, tx);
+            UpdateReservation(db, tx, change);
             tx.Commit();
             return NativeCommitResult.Committed;
         }

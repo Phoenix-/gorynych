@@ -141,6 +141,8 @@ public sealed class NativeEnduranceTests
             Assert.Inconclusive("Use an isolated directory and a zero-based segment number.");
             return;
         }
+        int reserve = Environment.GetEnvironmentVariable("GORYNYCH_ROOT_RESERVE_KIB") is { } value
+            ? checked(int.Parse(value, System.Globalization.CultureInfo.InvariantCulture) * 1024) : 0;
         var remote = Tools(Path.Combine(dir, "Remote.jsonl"));
         var phoenix = Tools(Path.Combine(dir, "Phoenix.jsonl"));
         var small = remote.Where(x => x.ToJsonString().Length < 1000).ToArray();
@@ -152,9 +154,10 @@ public sealed class NativeEnduranceTests
         var report = Path.Combine(dir, "rotations.txt");
         void Log(string line) => File.AppendAllText(report, line + Environment.NewLine);
         const int limit = 16 * MiB;
-        SqliteNativeIngressStore Open() => new(path, limit, 2 * MiB);
+        SqliteNativeIngressStore Open() => new(path, limit, 2 * MiB, reserve);
         int start = part * Cycles;
         Assert.AreEqual(start > 0, File.Exists(path));
+        Log($"segment={part} reserve={reserve}");
         var store = Open();
         JsonObject Sample(int root, int n) => root switch
         {
@@ -199,15 +202,15 @@ public sealed class NativeEnduranceTests
             Log($"cycle={cycle} {Size(path, limit)} installMs={install} totalMs={watch.ElapsedMilliseconds} " +
                 $"flush={Stats(results.SelectMany(x => x).ToList())} roots={string.Join(' ', results.Select(Stats))}");
         }
-        if (part == 0) Pressure(dir, large[0], phoenix.OrderBy(x => x.ToJsonString().Length).Last(), small[0], Log);
+        if (part == 0) Pressure(dir, reserve, large[0], phoenix.OrderBy(x => x.ToJsonString().Length).Last(), small[0], Log);
     }
 
-    static void Pressure(string dir, JsonObject huge, JsonObject normal, JsonObject small, Action<string> log)
+    static void Pressure(string dir, int reserve, JsonObject huge, JsonObject normal, JsonObject small, Action<string> log)
     {
         const int limit = 8 * MiB;
         var path = Path.Combine(dir, "pressure.db");
         Assert.IsFalse(File.Exists(path));
-        SqliteNativeIngressStore Open() => new(path, limit, MiB);
+        SqliteNativeIngressStore Open() => new(path, limit, MiB, reserve);
         var store = Open();
         var busy = new Producer(store, "busy", 0);
         var quiet = new Producer(store, "quiet", 0);
