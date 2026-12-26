@@ -1,0 +1,179 @@
+"""Audit one quiescent single-root NativeFollowLive directory without the service reader."""
+import argparse
+import json
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def lines(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8-sig").splitlines()]
+
+
+def same(label, expected, actual):
+    for i, (a, b) in enumerate(zip(expected, actual)):
+        if json.dumps(a, sort_keys=True) != json.dumps(b, sort_keys=True):
+            left, right = a.get("sessionUpdate"), b.get("sessionUpdate")
+            if left == right:
+                fields = sorted(k for k in a.keys() | b.keys() if k not in a or k not in b
+                                or json.dumps(a[k], sort_keys=True) != json.dumps(b[k], sort_keys=True))
+                raise ValueError(f"{label} at {i}: {left} differs in {', '.join(fields)}")
+            raise ValueError(f"{label} at {i}: {left} vs {right}")
+    require(len(expected) == len(actual), f"{label} length: {len(expected)} vs {len(actual)}")
+
+
+def one(db, sql):
+    rows = db.execute(sql).fetchall()
+    require(len(rows) == 1, "expected one row in " + sql.split(" FROM ")[1])
+    return rows[0]
+
+
+def updates(batch, root, connection):
+    require(batch["connection"] == connection and batch["root"] == root and batch["gap"] is False,
+            "wrong range or gap")
+    rows = batch["rows"]
+    require(all(r["sessionId"] == root and r["history"] is False for r in rows), "unexpected route or history")
+    return [r["update"] for r in rows]
+
+
+def check_source(db, directory, scope, connection, end, history, resume):
+    source = lines(directory / "source.jsonl")
+    live = lines(directory / "live.jsonl")
+    require(len(source) == end, "source position mismatch")
+    a, r, c, cut, snapshot = one(db, "SELECT adapter,root,connection,position,snapshot FROM native_bases")
+    require((a, r) == scope and c == connection and 0 < cut <= end, "base identity")
+    base = json.loads(snapshot)["_meta"]["gorynych/nativeBase"]
+    require(base["position"] == cut, "base position")
+    states = [p for p in source[:cut] if p["sessionUpdate"] == "state_update"]
+    require(states, "no base state")
+    opening = [p for p in source[:cut] if p["sessionUpdate"] != "state_update"] + states[-1:]
+    same("base", opening, updates(base, r, c))
+    tail = []
+    for adapter, root, conn, session, owner, historical, patch in db.execute(
+            "SELECT adapter,root,connection,session_id,owner,history,patch "
+            "FROM native_patches ORDER BY next_position,ordinal"):
+        require((adapter, root, conn, session, owner, historical) == (a, r, c, r, None, 0), "tail identity")
+        tail.append(json.loads(patch))
+    same("tail", source[cut:], tail)
+    kinds = {"user_message_chunk", "agent_message_chunk", "agent_thought_chunk",
+             "tool_call_update", "tool_call_content_chunk"}
+    same("client patches", [p for p in live if p["sessionUpdate"] in kinds],
+         [p for p in history if p["sessionUpdate"] in kinds])
+    tools = [(i, p) for i, p in enumerate(history) if p["sessionUpdate"] == "tool_call_update"]
+    users = [i for i, p in enumerate(history) if p["sessionUpdate"] == "user_message_chunk"]
+    require(len(users) == 2 and tools and users[0] < tools[0][0] < users[1], "unexpected insertion order")
+    ids = {p["toolCallId"] for _, p in tools}
+    require(len(ids) == 1, "expected one tool")
+    tool = next(iter(ids))
+    terminals = {block["terminalId"] for _, patch in tools for block in patch.get("content") or []
+                 if block.get("type") == "terminal"}
+    require(len(terminals) == 1, "expected one terminal linked from the tool")
+    terminal = next(iter(terminals))
+    statuses = [(i, p["status"]) for i, p in tools if "status" in p]
+    require(statuses and statuses[0][1] == "in_progress", "missing tool start")
+    final = [p for p in source if p["sessionUpdate"] == "state_update"][-1]
+    require(final["state"] == "idle", "root not idle")
+    resumed = [p["status"] for p in resume if p.get("toolCallId") == tool and "status" in p]
+    exits = [p["exitStatus"]["exitCode"] for p in resume if p.get("terminalId") == terminal and p.get("exitStatus")]
+    print(f"source={end} cut={cut} tail={len(tail)} tool={statuses[-1][1]} "
+          f"background={len(final['background'])} resumed={resumed} exit={exits}")
+    print("work order:", order(history), "vs", order(resume))
+    require(len(statuses) >= 2 and statuses[-1][1] == "completed" and users[1] < statuses[-1][0],
+            "tool completion after Steer unproven")
+    require(not final["background"], "background work still present")
+    require(any(p.get("terminalId") == terminal and (p.get("exitStatus") or {}).get("exitCode") == 0
+                for p in source), "missing successful terminal exit")
+
+
+def order(rows):
+    return [p.get("status", p["sessionUpdate"]) for p in rows
+            if p["sessionUpdate"] in ("user_message", "agent_message", "tool_call_update")]
+
+
+def messages(rows):
+    # A diagnostic only. Never let joined text turn a failed trace into a match.
+    result = []
+    for p in rows:
+        kind = p["sessionUpdate"]
+        if kind in ("user_message", "agent_message"):
+            require(p["content"] == [], "expected empty message header")
+            result.append([kind, p["messageId"], ""])
+        elif kind in ("user_message_chunk", "agent_message_chunk"):
+            require(result and result[-1][:2] == [kind[:-6], p["messageId"]], "orphan chunk")
+            require(p["content"]["type"] == "text", "non-text chunk")
+            result[-1][2] += p["content"]["text"]
+    return result
+
+
+def header(row):
+    # Only empty metadata on initial message headers can differ in these fixtures.
+    if row["sessionUpdate"] in ("agent_message", "user_message") and row.get("_meta") is None:
+        return {k: v for k, v in row.items() if k != "_meta"}
+    return row
+
+
+def audit(directory, db, tool_steer):
+    history, resume, suffix, observer = [lines(directory / (name + ".jsonl"))
+                                        for name in ("history", "resume", "suffix", "observer")]
+    require(history and resume and suffix, "missing history, resume or suffix")
+    a, root, conn, pos = one(db, "SELECT adapter,root,connection,position FROM native_checkpoints")
+    adapter, session, raw, digest = one(db, "SELECT adapter,root,inputs,digest FROM native_dialogue_v1")
+    require((a, root) == (adapter, session), "input scope")
+    inputs = json.loads(raw)
+    require([i["Steer"] for i in inputs] == ([False, True] if tool_steer else [False]), "input roles")
+    mapping = {i["Id"]: i["NativeId"] for i in inputs}
+    require(len(mapping) == len(set(mapping.values())) == len(inputs) and all(mapping) and all(mapping.values()),
+            "missing or ambiguous input binding")
+    journal = list((directory / "journal").glob("*.jsonl"))
+    require(len(journal) == 1, "expected one journal")
+    def chunks(rows):
+        return [{k: row[k] for k in ("sessionUpdate", "messageId", "content")}
+                for row in rows if row["sessionUpdate"] in ("user_message_chunk", "agent_message_chunk")]
+    entries = lines(journal[0])
+    same("journal", chunks(history), chunks(entries))
+    user_rows = [p for p in entries if p["sessionUpdate"] == "user_message_chunk"]
+    require([bool((p.get("_meta") or {}).get("gorynych/steered")) for p in user_rows] ==
+            [i["Steer"] for i in inputs], "journal Steer mismatch")
+    same("input blocks", [json.loads(block) for i in inputs for block in i["Blocks"]],
+         [p for p in history if p["sessionUpdate"] == "user_message_chunk"])
+    translated = []
+    for p in history:
+        if p["sessionUpdate"] in ("user_message", "user_message_chunk"):
+            p = dict(p, messageId=mapping[p["messageId"]])
+        translated.append(header(p))
+    if tool_steer:
+        require(messages(translated) == messages(resume), "message roles, IDs or joined text differ")
+        print(f"observer_frames={len(observer)} message_roles_ids_text=matched")
+        check_source(db, directory, (a, root), conn, pos, history, resume)
+        require(order(history) == order(resume), "message and tool transition order differs")
+    same("native resume", translated, [header(p) for p in resume])
+    require(suffix and suffix[-1].get("state") == "idle", "missing final idle")
+    require(not any(p["sessionUpdate"] == "replay_complete" for p in history + suffix), "unexpected marker")
+    same("observer", history + [{"sessionUpdate": "replay_complete"}] + suffix, observer)
+    aa, rr, prev, n, d, new, marker, payload = one(db,
+        "SELECT adapter,root,predecessor,position,digest,connection,marker,suffix FROM native_continuations")
+    require((aa, rr, prev, n, d) == (a, root, conn, pos, digest) and new != conn, "predecessor mismatch")
+    batch = json.loads(payload)["_meta"]["gorynych/nativeReplaySuffix"]
+    require(batch["rangeV1"]["after"] == marker and batch["position"] == marker + len(suffix), "suffix bounds")
+    same("stored suffix", suffix, updates(batch, root, new))
+    print(f"matched {a}: history={len(history)} marker=1 suffix={len(suffix)} observer={len(observer)}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--tool-steer", action="store_true", help="require the combined live fixture")
+    args = parser.parse_args()
+    try:
+        uri = (args.directory / "capture.db").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as connection:
+            connection.execute("BEGIN")
+            audit(args.directory, connection, args.tool_steer)
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+        sys.exit(f"not verified: {error}")

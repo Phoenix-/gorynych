@@ -66,6 +66,27 @@ handoff. The scripted tool-reordered case changes only relative order.
 A future reader needs evidence for the original order or must keep the
 journal fallback. Do not equate terminal completion with message ordering.
 
+### Independent offline check
+
+Run the [Python probe](../tools/Gorynych.JournalProbe/check-native-follow.py)
+against a stopped single-root test directory with its original SQLite files.
+Use the directory printed by NativeFollowLive for the control and the one
+printed by NativeFollowToolSteerLive for the combined run.
+
+```sh
+python tools/Gorynych.JournalProbe/check-native-follow.py "<control-directory>"
+python tools/Gorynych.JournalProbe/check-native-follow.py --tool-steer "<combined-directory>"
+```
+
+The probe reads capture.db in read-only mode and compares the journal,
+bindings, resume, observer and stored continuation independently of the
+C# reader. The combined mode also checks the adapter callback against the
+base and tail, and compares client patches to saved history. It follows
+the terminal reference in tool content. The probe expects exact replay
+and exits nonzero for the reordered fixture even when the C# refusal test
+passes. Joined text is diagnostic only. This check is specific to these
+fixtures and does not certify arbitrary databases or authenticate data.
+
 ## Decision by path
 
 | Path | Decision and evidence still needed |
