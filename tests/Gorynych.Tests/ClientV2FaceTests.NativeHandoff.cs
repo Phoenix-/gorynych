@@ -137,9 +137,34 @@ public sealed partial class ClientV2FaceTests
                             Previous = sample.Previous with { Digest = "other" }
                         }, ct));
                         Assert.IsEmpty((await writer.ObserveReplacementAsync(sample, ct))!.Delta);
+                        Assert.IsNull(store.ReadContinuation(scope));
+                        Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, sample));
+                        // Simulate a lost reply. Reopen SQLite without changing the route.
+                        var reopened = new SqliteNativeIngressStore(path);
+                        Assert.AreEqual(NativeCommitResult.Unchanged, reopened.CommitContinuation(scope, sample));
+                        var first = reopened.ReadContinuation(scope)!;
+                        Assert.AreEqual(sample.Next, first.End);
+                        Assert.AreEqual(sample.Marker, first.Marker);
+                        Assert.AreEqual(before.Digest, first.Previous.Digest);
+                        Assert.AreEqual(serviceId, first.Previous.Inputs.Single().Id);
+                        Assert.IsTrue(JsonNode.DeepEquals(sample.CurrentState, first.LastState));
+
+                        // The connection advances without adding a row to this root.
+                        ingress.Created("other", ingress.BeforeNew());
+                        ingress.Append(new("other", null, JsonNode.Parse(idle)!.AsObject()));
+                        var empty = await writer.ObserveReplacementAsync(sample, ct);
+                        Assert.IsNotNull(empty);
+                        Assert.IsEmpty(empty.Delta);
+                        Assert.AreEqual(sample.Next.Position + 1, empty.Next.Position);
+                        Assert.AreEqual(NativeCommitResult.Committed, reopened.CommitContinuation(scope, empty));
+                        Assert.AreEqual(empty.Next, store.ReadContinuation(scope)!.End);
+                        Assert.AreEqual(NativeCommitResult.Conflict, store.CommitContinuation(scope, sample));
+
                         ingress.Append(new(Session, null, JsonNode.Parse(late)!.AsObject()));
-                        var next = await writer.ObserveReplacementAsync(sample, ct);
+                        var next = await writer.ObserveReplacementAsync(empty, ct);
                         Assert.AreEqual("late", (string?)next!.Delta.Single().Update["messageId"]);
+                        Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, next));
+                        Assert.AreEqual(NativeCommitResult.Unchanged, reopened.CommitContinuation(scope, next));
                         if (scenario == "evict")
                             for (int i = 0; i < 65; i++)
                                 ingress.Append(new(Session, null, JsonNode.Parse(idle)!.AsObject()));
@@ -151,6 +176,14 @@ public sealed partial class ClientV2FaceTests
                         }
                         else ingress.BeginReplay(Session);
                         Assert.IsNull(await writer.ObserveReplacementAsync(next, ct));
+                        if (scenario == "exact" && name == "claude-acp")
+                            Assert.AreEqual(NativeCommitResult.Conflict, reopened.CommitContinuation(scope, next));
+                        var retained = new SqliteNativeIngressStore(path).ReadContinuation(scope)!;
+                        Assert.AreEqual(next.Next, retained.End);
+                        Assert.AreEqual(first.Rows.Count + 1, retained.Rows.Count);
+                        Assert.AreEqual(2, retained.Rows.Count(row => (string?)row.Update["messageId"] == "late"));
+                        Assert.AreEqual(next.Prefix, NativeRangeProof.Create(retained.Marker.Position,
+                            retained.End, retained.Rows));
                     }
                     else Assert.IsNull(sample);
                     Assert.AreEqual(before.Checkpoint, store.ReadCheckpoint(scope));
