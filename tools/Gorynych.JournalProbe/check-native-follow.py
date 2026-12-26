@@ -228,7 +228,15 @@ def hybrid_preview(history, translated, resume, live, suffix):
     return history + [{"sessionUpdate": "replay_complete"}] + suffix
 
 
-def audit(directory, db, tool_steer, preview=False):
+def verify_wire(db, frames, wire):
+    same("isolated hybrid wire", frames, wire)
+    exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_continuations'")
+    if exists.fetchone():
+        require(db.execute("SELECT 1 FROM native_continuations LIMIT 1").fetchone() is None,
+                "unexpected durable continuation")
+
+
+def audit(directory, db, tool_steer, preview=False, wire=False):
     history, resume, suffix, observer = [lines(directory / (name + ".jsonl"))
                                         for name in ("history", "resume", "suffix", "observer")]
     require(history and resume and suffix, "missing history, resume or suffix")
@@ -270,7 +278,10 @@ def audit(directory, db, tool_steer, preview=False):
             same("native message chunks", [p for p in source if p["sessionUpdate"].endswith("_chunk")],
                  [p for p in translated if p["sessionUpdate"].endswith("_chunk")])
             frames = hybrid_preview(history, translated, resume, lines(directory / "live.jsonl"), suffix)
-            print(f"offline preview only: history={len(history)} marker=1 suffix={len(suffix)} "
+            if wire:
+                verify_wire(db, frames, lines(directory / "hybrid.jsonl"))
+            verdict = "matched isolated hybrid wire" if wire else "offline preview only"
+            print(f"{verdict}: history={len(history)} marker=1 suffix={len(suffix)} "
                   f"total={len(frames)}")
             return frames
         require(order(history) == order(resume), "message and tool transition order differs")
@@ -293,11 +304,14 @@ if __name__ == "__main__":
     parser.add_argument("--tool-steer", action="store_true", help="require the combined live fixture")
     parser.add_argument("--hybrid-preview", action="store_true",
                         help="simulate saved history plus an idle suffix after strict refusal (offline only)")
+    parser.add_argument("--hybrid-wire", action="store_true",
+                        help="also require the isolated hybrid.jsonl output and no saved continuation")
     args = parser.parse_args()
     try:
         uri = (args.directory / "capture.db").resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as connection:
             connection.execute("BEGIN")
-            audit(args.directory, connection, args.tool_steer or args.hybrid_preview, args.hybrid_preview)
+            preview = args.hybrid_preview or args.hybrid_wire
+            audit(args.directory, connection, args.tool_steer or preview, preview, args.hybrid_wire)
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
         sys.exit(f"not verified: {error}")

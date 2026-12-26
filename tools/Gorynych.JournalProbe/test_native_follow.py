@@ -1,5 +1,7 @@
 """Run with python tools/Gorynych.JournalProbe/test_native_follow.py."""
 import runpy
+import sqlite3
+from contextlib import closing
 import unittest
 from copy import deepcopy
 from pathlib import Path
@@ -52,6 +54,21 @@ class ExecutionEvidence(unittest.TestCase):
                 self.assertEqual(self.verdict()[0], "different")
                 self.resume[index][field] = original
 
+
+    def test_wire_requires_exact_output_without_a_durable_continuation(self):
+        verify = probe["verify_wire"]
+        marker = dict(sessionUpdate="replay_complete")
+        frames = self.live + [marker, dict(sessionUpdate="state_update", state="idle", background=[])]
+        with closing(sqlite3.connect(":memory:")) as db:
+            verify(db, frames, frames)
+            for faulty in [frames[:-1], frames + [marker], frames[::-1], self.live + frames[-1:]]:
+                with self.assertRaises(ValueError):
+                    verify(db, frames, faulty)
+            db.execute("CREATE TABLE native_continuations (marker INTEGER)")
+            verify(db, frames, frames)
+            db.execute("INSERT INTO native_continuations VALUES (1)")
+            with self.assertRaises(ValueError):
+                verify(db, frames, frames)
 
     def test_isolated_preview(self):
         def message(role, key, *chunks):
