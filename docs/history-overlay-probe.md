@@ -168,3 +168,23 @@ On the same existing fork, the local build restored 393 user headers
 and 571 agent headers. The read returned 7,649 root updates and the
 two fresh resumes returned 7,650 each. All 7,248 selected events matched
 in both comparisons. This is a local experiment, not a released adapter.
+
+## Public identity across a cold reopen
+
+For the isolated Codex 2.17.0-gorynych.1 run 323d94f1… use
+`python tools/Gorynych.JournalProbe/check_input_identity.py DIRECTORY`.
+The original prompt started a tool, a Steer arrived during that tool
+and another prompt repeated the Steer text. The probe checks three
+explicit pairs from pairs.jsonl against live.jsonl and source.jsonl,
+then checks the root replays cold-1/2 and client-1/2. It expects exactly
+one block per input in this fixture. It never uses text to form a pair.
+
+On each cold open the client received all three adapter IDs and zero
+of the three originally published service IDs. Applying the recorded
+bindings offline recovered all three prior IDs. This is a counterexample
+to treating the current cold path as transparent to a second client.
+It does not prove a binding was durably available after cache loss.
+It also explains why matching a rewritten journal to a later native
+read alone cannot establish continuity. The adapter and service can
+agree after replacement while the original client saw different IDs.
+See [identity across clients](ideal-architecture.md#identity-when-another-client-takes-over).

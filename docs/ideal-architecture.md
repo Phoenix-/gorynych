@@ -91,6 +91,55 @@ a working directory to reopen a session, a mapping between native and ACP
 message IDs, or a way to distinguish a live echo from a second insertion.
 Promote a behavior into the runtime only when it has a common contract.
 
+### Keep the core independent of individual adapters
+
+The core may depend on a public capability and its semantics. It must
+not consult the adapter name to decide how to reconstruct a message,
+interpret a native file, repair a fork or recognize an echo. Test this by
+substituting any implementation of the same contract. An adapter may
+keep private data, including aliases needed to present that contract.
+A shared database can host separately owned namespaces. The adapter owns
+their meaning, migrations and retention. No service code joins those
+tables. A remote adapter can keep them elsewhere. See
+[adapter-owned persistence](history-overlay.md#adapter-owned-persistence).
+
+### Identity when another client takes over
+
+Classify an ID by the last consumer that may refer to it. A disconnect
+ends a transport exchange. Another client can still see the same conversation.
+
+| Scope | What survives a change of client |
+| --- | --- |
+| JSON-RPC request and local dispatch attempt | No public replay identity. Keep any unsettled operation evidence for its own lifetime. |
+| Internal prompt or execution correlation | Runtime can discard it once no work, reference or recovery obligation needs it. Steering can join the same execution. |
+| ACP v2 user message | The prompt result and live echo agree. When retained and replayed in the same session, its ID stays the same, including for a new client. Key by session, entity type and ID. |
+| ACP v2 idempotency key | A separate client-supplied retry identity. Recognize it while retaining the message, across reconnects and restarts. For live-only messages the active connection rule applies. |
+| AHP turn and pending input | Keep the IDs used by the shared chat state and its references. A pending ID can be linked to a turn through queuedMessageId. A new snapshot is not a request to resubmit. |
+| Coordination letter, assignment and delivery attempt | Owned by the bus through settlement and any promised deduplication window. A batch can share one harness input. |
+
+See the [ACP v2 prompt lifecycle](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle),
+[AHP chat channel](https://microsoft.github.io/agent-host-protocol/specification/chat-channel.html)
+and [AHP reconnect](https://microsoft.github.io/agent-host-protocol/specification/lifecycle).
+The comparison uses published ACP v2 beta.9 and AHP 1.1 semantics.
+The repository's [ACP pins](acp-types.md) and [AHP negotiation](ahp-face.md)
+are unchanged. A private insert-only extension does not inherit the
+retry contract of session/prompt by implication.
+
+Prefer one public ID. If the adapter owns insertion and can supply the ID
+before publication, pass it through. If the service accepts first, the
+adapter may honor the ID already exposed, or a proven binding must preserve
+it on replay. An internal adapter alias stays private. A service promise
+that the adapter does not cover remains a service obligation. Optional
+overlay coverage cannot weaken an existing public identity guarantee.
+
+Today an unkeyed prompt can be journaled, acknowledged and cancelled
+before dispatch. In that case there is no upstream ID to retrieve and
+the service may be the only source of the accepted input. Do not silently
+move acceptance to the adapter response. First test one ID across live
+echo, response, a second client, cold replay and cancellation before
+dispatch. Include early echoes, lost responses and identical prompt and
+Steer text. Changing who accepts the input is a separate decision.
+
 ### A stable address before a durable catalog
 
 Start with the machine, the harness namespace and the native
