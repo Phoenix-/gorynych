@@ -124,6 +124,23 @@ public sealed partial class ClientV2FaceTests
         var verified = new SqliteNativeIngressStore(path).ReadVerifiedView(new(name, Session));
         Assert.AreEqual(scenario == "blocks" ? 17L : echo ? 16L : 14L, verified?.Checkpoint.Position);
         var before = observer.Rows.Count();
+        if (scenario == "continuation")
+        {
+            // Simulate receipt completion during the final route lookup.
+            // No frame advances. Rejection must unregister the tentative tail
+            // so the real replay immediately below can still run.
+            var route = store.ReadRoute(new(name, Session))!.Value;
+            var checkedRoute = false;
+            Assert.IsFalse(await feed.TryReplayNativeAsync(target, new(name, Session), store, _ =>
+            {
+                checkedRoute = true;
+                feed.NativeReceiptChanged();
+                return verified!.Checkpoint;
+            }, null, new SessionOpenTiming(new JsonRpcRequest(JsonValue.Create(0)!, "session/resume", null), true, null),
+                ct, route.Token));
+            Assert.IsTrue(checkedRoute);
+            Assert.AreEqual(before, observer.Rows.Count());
+        }
         var accepted = await writer.TryReplayAsync(feed, target,
             new SessionOpenTiming(new JsonRpcRequest(JsonValue.Create(0)!, "session/resume", null), true, null), ct);
         Assert.AreEqual(scenario is "continuation" or "budget" or "none" or "echo" or "blocks", accepted);
@@ -161,7 +178,7 @@ public sealed partial class ClientV2FaceTests
             Assert.IsFalse(store.SaveDialogueData(scope, Guid.NewGuid(), cold.Checkpoint, data.Digest, different));
             Assert.AreEqual(data, store.ReadDialogueData(scope));
             if (scenario == "continuation")
-                CheckContinuation(path, scope, token, cold);
+                await CheckContinuationAsync(path, scope, token, cold, ct);
             else if (scenario == "budget")
                 await CheckDialoguePressure(path, scope, ingress, feed, writer, ct);
             else if (multi)

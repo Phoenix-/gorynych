@@ -138,8 +138,8 @@ internal sealed partial class SessionFeed
         await gate.WaitAsync(ct);
         try
         {
-            if (Retired || !ReferenceEquals(inputs, nativeInputs) || revision != Interlocked.Read(ref nativeReceiptVersion) ||
-                published() is not { } cursor || cursor != checkpoint && cursor != boundary) return null;
+            if (Retired || published() is not { } cursor || cursor != checkpoint && cursor != boundary ||
+                !SameNativeInputs(inputs, revision)) return null;
             return new(checkpoint, boundary, chain, inputs, revision, frozen, seen, data);
         }
         finally { gate.Release(); }

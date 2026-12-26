@@ -23,6 +23,7 @@ internal sealed partial class SessionFeed
         ct.ThrowIfCancellationRequested();
         var expected = store.ReadDialogueData(scope)?.Digest;
         var inputs = nativeInputs;
+        var receipts = Interlocked.Read(ref nativeReceiptVersion);
         if (inputs.Length == 0 || inputs.Any(x => !x.Steer && x.NativeId is null)) return false;
         var view = store.ReadVerifiedView(scope, token);
         if (view?.Base is not { } cut || NativeIngress.RestoreProjection(cut, view.Tail) is not { } rows)
@@ -33,7 +34,7 @@ internal sealed partial class SessionFeed
             return false;
         var json = JsonSerializer.Serialize(frozen, DialogueJson.Default.PublishedInputArray);
         var digest = DialogueDigest(scope, view.Checkpoint, rows, json);
-        return await CommitInputsAsync(scope, store, token, published, ct, inputs, view.Checkpoint,
+        return await CommitInputsAsync(scope, store, token, published, ct, inputs, receipts, view.Checkpoint,
             view.BeforeEmptySuffix, expected, new(json, digest));
     }
 
@@ -53,15 +54,15 @@ internal sealed partial class SessionFeed
     }
 
     async Task<bool> CommitInputsAsync(NativeScope scope, SqliteNativeIngressStore store,
-        Guid token, Func<NativeIngress.Cursor?> published, CancellationToken ct, PublishedInput[] inputs,
+        Guid token, Func<NativeIngress.Cursor?> published, CancellationToken ct, PublishedInput[] inputs, long receipts,
         NativeIngress.Cursor checkpoint, NativeIngress.Cursor? boundary, string? expected,
         SqliteNativeIngressStore.DialogueData data)
     {
         await gate.WaitAsync(ct);
         try
         {
-            if (Retired || !ReferenceEquals(inputs, nativeInputs) || published() is not { } cursor ||
-                cursor != checkpoint && cursor != boundary)
+            if (Retired || published() is not { } cursor || cursor != checkpoint && cursor != boundary ||
+                !SameNativeInputs(inputs, receipts))
                 return false;
         }
         finally { gate.Release(); }

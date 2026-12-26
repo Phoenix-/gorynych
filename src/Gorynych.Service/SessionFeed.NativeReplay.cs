@@ -20,6 +20,7 @@ internal sealed partial class SessionFeed
             if (!Clients().Contains(client)) return false;
             // The unbound overload is for synthetic replay fixtures only.
             var inputs = attachment.HasValue ? nativeInputs : [];
+            var receipts = Interlocked.Read(ref nativeReceiptVersion);
             var view = attachment is { } token ? store.ReadVerifiedView(scope, token) : store.ReadVerifiedView(scope);
             if (view?.Base is not { } cut || NativeIngress.RestoreProjection(cut, view.Tail) is not { } rows ||
                 attachment.HasValue && inputs.Length == 0 && rows.Any(row => row.SessionId == scope.Root &&
@@ -40,8 +41,8 @@ internal sealed partial class SessionFeed
                 var accepted = false;
                 try
                 {
-                    accepted = (!attachment.HasValue || ReferenceEquals(inputs, nativeInputs)) &&
-                        view.CoversPublication(published(scope));
+                    accepted = view.CoversPublication(published(scope)) &&
+                        (!attachment.HasValue || SameNativeInputs(inputs, receipts));
                     if (!accepted) return false;
                 }
                 finally

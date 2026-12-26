@@ -237,6 +237,9 @@ public sealed partial class ClientV2FaceTests
                         Assert.IsNull(sample.PreviousPrefix);
                         Assert.IsNull(store.ReadContinuation(scope));
                         Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, sample));
+                        // A verified overlap does not establish a publication chain on resume.
+                        Assert.AreEqual(SessionFeed.ContinuationBoundary.Untracked,
+                            await writer.ProbeContinuationAsync(service.Feed(Session), sample, ct));
                         // Simulate a lost reply. Reopen SQLite without changing the route.
                         var reopened = new SqliteNativeIngressStore(path);
                         Assert.AreEqual(NativeCommitResult.Unchanged, reopened.CommitContinuation(scope, sample));

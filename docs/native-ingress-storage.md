@@ -164,6 +164,34 @@ budget. Cost scales with the full observed window. The
 supplies synthetic observations over a scripted predecessor and checks
 rollback, stale samples, lost replies, repeated chunks and cold reads.
 
+### Checking publication after replacement
+
+The diagnostic `NativeWriter.ProbeContinuationAsync` reads the bound
+continuation before entering the feed gate. Under the gate it checks the
+current writer, route, RPC and exact published cursor. It registers no
+client. The outcomes describe only that instant.
+
+- Unavailable covers a missing or stale observation, wrong writer or retired feed.
+- Untracked means there is no continuous publication chain on that route.
+- CursorMismatch includes sparse advances. This probe requires equality.
+- ServiceInput means the successor has service inputs or receipt revisions
+  outside the saved predecessor. Even an unchanged native cursor cannot
+  account for them.
+- Aligned requires a matching frontier and no such successor input. This
+  is a diagnostic result only. It grants no right to attach a live tail.
+
+An ordinary resume currently returns Untracked in the scripted replacement
+tests. Ingress drops publication tracking at replay boundaries and history.
+A tree may still interleave history with live events after its first marker.
+Neither that marker nor the stored end proves publication to the feed.
+
+For continuous native replay, sample the copy-on-write input array and the
+feed's receipt revision before reading evidence. Recheck both under the gate
+after looking up the published cursor. If a revision changes during preflight,
+remove the tentative tail before any history goes out. Dialogue preparation
+uses the same check. This detects notified local changes, without making
+receipt persistence and publication a single transaction.
+
 ## Reading one consistent view
 
 ReadView(scope) reads checkpoint, active base and ordered patches from a

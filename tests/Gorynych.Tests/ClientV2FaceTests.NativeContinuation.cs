@@ -9,7 +9,8 @@ public sealed partial class ClientV2FaceTests
 {
     // Use a real committed predecessor. Supply observations directly to isolate
     // storage failure modes from Runtime's independent overlap checks.
-    static void CheckContinuation(string path, NativeScope scope, Guid token, SessionFeed.HistoricalDialogue previous)
+    static async Task CheckContinuationAsync(string path, NativeScope scope, Guid token,
+        SessionFeed.HistoricalDialogue previous, CancellationToken ct)
     {
         var store = BudgetStore(path);
         var connection = Guid.NewGuid();
@@ -146,6 +147,7 @@ public sealed partial class ClientV2FaceTests
         Assert.AreEqual(NativeCommitResult.Committed, other.CommitContinuation(scope, growth));
         Assert.AreEqual(NativeCommitResult.Unchanged, store.CommitContinuation(scope, growth));
         Check(11, 4);
+        await CheckPublicationBoundaryAsync(scope, other, growth, ct);
         Miss(full);
 
         // Only live child rows routed through this root can follow the cut.
