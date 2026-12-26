@@ -59,6 +59,69 @@ public sealed class NativeAtomicStorageTests
     }
 
     [TestMethod]
+    public void ReplacementAdmissionFencesTheWriterUntilTheDecision()
+    {
+        var cut = Cut();
+        var store = Open();
+        Assert.AreEqual(NativeCommitResult.Committed, store.InstallDialogue(Scope, route.Token,
+            null, cut, "host", null, Initial));
+        var connection = Guid.NewGuid();
+        var change = new NativeRouteChange(Scope, route.Token, connection);
+        Assert.AreEqual(NativeCommitResult.Committed, store.ChangeRoute(change));
+        bool Admit(Func<bool> callback) =>
+            store.AdmitSubscriber(Scope, change.Token, connection,
+                new(cut.End, [], [], new JsonObject(), Initial.Digest), callback);
+
+        using var other = StorageDatabase.Open(path, timeoutSeconds: 1);
+        Assert.IsTrue(Admit(() =>
+        {
+            // A second connection cannot get BEGIN IMMEDIATE in the join window.
+            var busy = Assert.ThrowsExactly<Microsoft.Data.Sqlite.SqliteException>(() =>
+            {
+                using var competing = other.BeginTransaction(deferred: false);
+            });
+            Assert.AreEqual(5, busy.SqliteErrorCode);
+            return true;
+        }));
+        Assert.IsFalse(Admit(() => false));
+        Assert.ThrowsExactly<OperationCanceledException>(() => Admit(() => throw new OperationCanceledException()));
+        var renewed = new NativeRouteChange(Scope, change.Token, connection);
+        Assert.AreEqual(NativeCommitResult.Committed, Open().ChangeRoute(renewed));
+        Assert.IsFalse(Admit(() => throw new AssertFailedException("Stale attachment admitted")));
+        Assert.AreEqual(cut.End, store.ReadCheckpoint(Scope));
+        Assert.AreEqual(Initial, store.ReadDialogueData(Scope));
+    }
+
+    [TestMethod]
+    public void ReplacementAdmissionRejectsOldInputsEvenWithoutCursorMovement()
+    {
+        var cut = Cut();
+        var store = Open();
+        Assert.AreEqual(NativeCommitResult.Committed, store.InstallDialogue(Scope, route.Token,
+            null, cut, "host", null, Initial));
+        var changed = new Data("[{}]", "later");
+        Assert.AreEqual(NativeCommitResult.Committed, store.CommitDialogue(Scope, route.Token,
+            cut.End, Pull(cut.End), "host", Initial.Digest, changed));
+        var connection = Guid.NewGuid();
+        var change = new NativeRouteChange(Scope, route.Token, connection);
+        Assert.AreEqual(NativeCommitResult.Committed, store.ChangeRoute(change));
+        int calls = 0;
+        bool Admit(Guid id, NativeIngress.Cursor cursor, string digest) =>
+            store.AdmitSubscriber(Scope, change.Token, id,
+                new(cursor, [], [], new JsonObject(), digest), () => ++calls == 1);
+        Assert.IsFalse(Admit(connection, cut.End, Initial.Digest));
+        Assert.IsFalse(Admit(Guid.NewGuid(), cut.End, changed.Digest));
+        Assert.IsFalse(Admit(connection, cut.End with { Position = cut.End.Position + 1 }, changed.Digest));
+        Assert.IsFalse(Admit(connection, cut.End with { Connection = Guid.NewGuid() }, changed.Digest));
+        Assert.IsFalse(Admit(connection, cut.End with { Root = "other" }, changed.Digest));
+        Assert.IsTrue(Admit(connection, cut.End, changed.Digest));
+        var revoke = new NativeRouteChange(Scope, change.Token, null);
+        Assert.AreEqual(NativeCommitResult.Committed, Open().ChangeRoute(revoke));
+        Assert.IsFalse(Admit(connection, cut.End, changed.Digest));
+        Assert.AreEqual(1, calls);
+    }
+
+    [TestMethod]
     public void InitialInputsCannotBorrowTheBaseReplacementAllowance()
     {
         Append(540);
