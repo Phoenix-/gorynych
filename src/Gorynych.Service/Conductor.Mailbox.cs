@@ -968,7 +968,7 @@ public sealed partial class Conductor
             if (batch.Count == 1 && sender != "service" && !sender.StartsWith("outside:", StringComparison.Ordinal))
                 meta[GorynychProtocol.MetaFromSessionId] = (string?)item["machineOrigin"]?["sessionId"] ?? sender;
             async Task PublishMessageAsync() => await feed.PublishAsync(AcpJson.ToNode<SessionUpdate>(new SessionUpdateUserMessageChunk
-            { Content = block, MessageId = messageId, Meta = meta.DeepClone().AsObject() })!.AsObject(), except: null, () => store.Touch(recipient));
+            { Content = block, MessageId = messageId, Meta = meta.DeepClone().AsObject() })!.AsObject(), except: null, () => store.Touch(recipient), serviceInput: true);
             if (use.Record.ParentSessionId is not null) feed.BeginTurnText(ReportLimit + 1);
             Task<JsonNode?> response;
             var startAttempted = false;

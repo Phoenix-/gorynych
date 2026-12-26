@@ -573,7 +573,7 @@ public sealed partial class Conductor
                     // do not append another visible copy if the retained journal already has it.
                     if (feed.Journal.InputPosition(feed.SessionId, claim.MessageId, steered: false) is null)
                         await feed.PublishAsync(AcpJson.ToNode<SessionUpdate>(new SessionUpdateUserMessageChunk
-                            { Content = block, MessageId = claim.MessageId, Meta = meta.DeepClone().AsObject() })!.AsObject(), except: null, () => store.Touch(parentId));
+                            { Content = block, MessageId = claim.MessageId, Meta = meta.DeepClone().AsObject() })!.AsObject(), except: null, () => store.Touch(parentId), serviceInput: true);
                     Task<JsonNode?> response;
                     await feed.ForwardGate.WaitAsync(ct);
                     try

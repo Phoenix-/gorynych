@@ -440,6 +440,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                     RememberToolTitle(block);
                 }
                 var model = Journal.AppendModel(blocks, insertion);
+                serviceInputAppended = true;
                 lock (clientsGate) ids.Add(messageId);
                 var position = (string?)blocks[0]["_meta"]?[GorynychProtocol.MetaPosition];
                 var prompts = HandedPromptIds();
@@ -1518,6 +1519,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                     throw new JsonRpcException(JsonRpcException.RequestCancelled, "The prompt did not reach insertion.");
                 insertion.BeforeAppend();
                 model = Journal.AppendModel(blocks);
+                serviceInputAppended = true;
                 insertion.AfterAppend();
             }
             for (var index = 0; index < blocks.Count; index++)
@@ -1538,7 +1540,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// <param name="tolerateJournalFailure">For live agent updates: log a journal failure and still deliver the update.</param>
     public async Task PublishAsync(JsonObject update, ClientConnection? except, Action remember, bool journal = true,
         JsonRpcConnection? stateSource = null, bool historical = false, bool tolerateJournalFailure = false, JsonObject? nativeEntity = null,
-        bool legacyOnly = false, NativePublication? publication = null)
+        bool legacyOnly = false, NativePublication? publication = null, bool serviceInput = false)
     {
         await gate.WaitAsync();
         try
@@ -1594,6 +1596,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 if (endingPrompt is not null && conductorForegroundPrompt == endingPrompt)
                     conductorForegroundPrompt = null;
             }
+            if (serviceInput) serviceInputAppended = true;
             if (alreadyPublished) publishedForegroundEnd = null;
             if (!historical && root && !alreadyPublished) RememberConductorStart(update, model);
             remember();

@@ -4667,7 +4667,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 Content = block, MessageId = messageId,
                 Meta = meta.Count > 0 ? meta : null,
             })!.AsObject();
-            if (blocks is null) await feed.PublishAsync(update, except: client, () => store.Touch(record.SessionId));
+            if (blocks is null) await feed.PublishAsync(update, except: client, () => store.Touch(record.SessionId), serviceInput: true);
             else blocks.Add(update);
         }
         if (blocks is not null)
@@ -6438,7 +6438,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     if (!store.ClaimSpawnAssignment(record.SessionId, record.SpawnAssignmentId!, id, report?.Id)) return;
                 }
                 promptId = id;
-                await feed.PublishAsync(asked, except: null, () => store.Touch(record.SessionId));
+                await feed.PublishAsync(asked, except: null, () => store.Touch(record.SessionId), serviceInput: true);
                 await ProvisionalTitleAsync(feed, use.Record, rpc, [new TextContent { Text = prompt }]);
                 var forwarded = WithReport(WithMessageId(AcpJson.ToNode(new PromptRequest
                     {

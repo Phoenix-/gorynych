@@ -19,6 +19,11 @@ internal sealed partial class SessionFeed
     bool SameNativeInputs(PublishedInput[] inputs, long receipts) =>
         ReferenceEquals(inputs, nativeInputs) && receipts == Interlocked.Read(ref nativeReceiptVersion);
 
+    // Under gate. The latch survives loss of the native publication chain.
+    // A replacement observer has no proof covering local inputs on this feed.
+    bool serviceInputAppended;
+    internal bool HasSuccessorInput => serviceInputAppended || Interlocked.Read(ref nativeReceiptVersion) != 0;
+
     internal enum ContinuationBoundary { Unavailable, Untracked, CursorMismatch, ServiceInput, Aligned }
 
     // Diagnostic only. No registration, delivery or fallback decision escapes
@@ -41,7 +46,7 @@ internal sealed partial class SessionFeed
             if (cursor != saved.End) return ContinuationBoundary.CursorMismatch;
             // Only the predecessor has saved service inputs. Even a stable
             // input on the successor is outside the verified native suffix.
-            return nativeInputs.Length != 0 || Interlocked.Read(ref nativeReceiptVersion) != 0
+            return HasSuccessorInput
                 ? ContinuationBoundary.ServiceInput : ContinuationBoundary.Aligned;
         }
         finally { gate.Release(); }

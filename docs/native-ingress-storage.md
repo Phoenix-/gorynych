@@ -185,6 +185,22 @@ tests. Ingress drops publication tracking at replay boundaries and history.
 A tree may still interleave history with live events after its first marker.
 Neither that marker nor the stored end proves publication to the feed.
 
+A replacement observer must also check `SessionFeed.HasSuccessorInput`
+under the feed gate before and after sending. It stays true for the
+lifetime of the feed after a local prompt or Steer append, or a notified
+receipt change. The generic publication path marks service prompts
+explicitly, including mailbox batches, reports and child tasks. Imported
+history and upstream echoes do not establish local authorship. Rejecting
+a prompt before append leaves the flag unchanged. A failure after append
+keeps it set, including when native publication tracking is absent or
+later discarded. Replacing history cannot clear it.
+
+This is a local veto. A new feed starts with no knowledge of previous
+in-memory publications. An empty flag cannot establish continuity across
+restart. An observer acknowledgement must be tied to the exact subscriber,
+route and verified range it actually sent. It cannot seed the ordinary
+publication cursor or establish client receipt.
+
 For continuous native replay, sample the copy-on-write input array and the
 feed's receipt revision before reading evidence. Recheck both under the gate
 after looking up the published cursor. If a revision changes during preflight,
