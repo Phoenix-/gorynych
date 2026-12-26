@@ -396,3 +396,33 @@ journal. Before changing the real path, carry the insertion response
 through the host independently of turn completion and verify ordering
 against early output and route changes. Keyed requests, local commands,
 queued work and Coordination keep their own acceptance rules.
+
+## Three cold clients on a native thread
+
+`NativeColdClientHandoffLive` is an opt-in control for the proposed-ID Codex
+experiment. Use the isolated entry built with `build-prompt-id-probe.mjs`,
+set `GORYNYCH_CODEX_DIALOGUE_ENTRY` to it and enable both `GORYNYCH_LIVE=1`
+and `GORYNYCH_TEST_PROMPT_ID=1`. The test creates a native session and spends
+two real prompts. It uses in-process host links and a real adapter process.
+
+Each ACP v2 client gets a fresh Conductor, host, adapter and data directory.
+Only the service database is copied. The test clears the host route and both
+host cursors and checks that the journal starts empty. Native history remains
+available. The first client supplies a random word. The second resumes and
+requests the word without repeating it. The third resumes for reading only.
+The adapter input guard permits each planned prompt once and blocks Steer.
+The evidence directory contains the method logs, client updates and native
+replay rows. It contains prompt text.
+
+On the Codex probe both cold opens preserved the IDs, roles, message order
+and text of all preceding turns. The two identical answers retained distinct
+IDs. The adapter saw one prompt, one prompt and zero prompts respectively.
+The replay assertions use this adapter's empty headers and single text blocks.
+Live answer chunks may split arbitrarily.
+
+This checks continuity after completed turns. The service still acknowledges
+before dispatch and the probe adapter adopts the proposed ID. To establish
+upstream acceptance, repeat with the ordinary adapter and the upstream reply
+as the source of the ID. Loss before that reply must remain uncertain without
+automatic resend. Loss on the client side after that reply must preserve the
+accepted ID on a subsequent native open.
