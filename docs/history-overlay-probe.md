@@ -212,3 +212,30 @@ Before delegating retries, test both a failed lookup and a successful but
 incomplete read. Count actual dispatches independently of response IDs.
 Require an explicit guarantee for the selected operation, recipient and
 retention window. A key forgotten by the agent may start a new submission.
+
+### Failures during a Claude retry
+
+In the Claude adapter experiment at 3e0693f on top of 057a9a6, an explicit
+read failure, a missing logical parent reported by the compaction reader,
+or a rebuilt chain that cannot reach the active leaf rejects the keyed
+prompt before dispatch. The failed lookup is discarded. On retry after
+recovery the ACP test client gets the original ID without sending input
+to the SDK. These tests use a simulated SDK. The standalone probe above
+now reports zero additional sends for both retained and unavailable
+history. A successful empty result still permits one send. Silent data
+loss that appears as an ordinary empty history remains indistinguishable
+without further evidence.
+
+### Reusing IDs and preserving the acceptance boundary
+
+On a second Codex fixture (f70647cd…) a test adapter honored the existing
+service ID for unkeyed prompts. The same check_input_identity.py probe
+found two unchanged public IDs out of three on both cold opens. Applying
+the recorded bindings recovered the third, an insert-only Steer. No
+production contract changed.
+
+Before dispatch the current service can already have acknowledged and
+published an input. An immediate cancellation can leave no recipient
+record at all. The feature accepting the input owns that visible fact
+and its cancellation outcome. A transport-only core cannot replace it
+with a native alias or redeliver it during reconstruction.
