@@ -135,10 +135,13 @@ The hint is published after commit and bounded to 4096 turns with IDs of
 at most 256 characters. These limits only govern caching.
 
 Run MeasureHybridPrefix in Release with GORYNYCH_PREFIX_BENCH=1 and
-GORYNYCH_HYBRID_RESTART_COPY pointing to a stopped two-turn fixture.
+GORYNYCH_HYBRID_RESTART_COPY pointing to a stopped pair or incremental fixture.
 Use --report-trx to collect stdout. The benchmark copies the SQLite file,
-replays two captured Codex turns and repeats the second with fresh IDs.
-One variant adds 16384 ASCII bytes to every answer from turn three.
+then replays the pair and repeats the second turn with fresh IDs.
+For an incremental fixture it preserves the prefix and uses the final
+recorded replay to open a new segment with a synthetic connection and
+positions. It repeats the last saved turn with fresh IDs. One variant
+adds 16384 ASCII bytes to each synthetic answer.
 Both source and wire retain the extra text. One writer appends and then
 reads the entire prefix after each turn. The median covers the last 15
 operations ending at each reported length. Allocations are current-thread
@@ -156,6 +159,15 @@ targets. No provider, network or simultaneous writers were involved.
 
 Append still scales with stored bytes. Repeated host changes also store
 additional full samples. This does not establish a bound for production.
+
+A separate check used three real Codex turns across two connections,
+followed by 253 synthetic turns on a third connection. At 256 turns
+with 16 KiB extra per synthetic answer the database used 10,731,520
+bytes. One comparison measured median append at 73.83 ms before and
+32.60 ms after, with 32.02 and 10.05 MB allocated respectively.
+ReadHybridPrefix still took 45.84 ms after the optimization. A repeat
+on the integrated branch measured 28.72 ms for append and 45.55 ms
+for readback. These measurements exclude the host RPC.
 
 ## Runtime cost on a long scripted dialogue
 
