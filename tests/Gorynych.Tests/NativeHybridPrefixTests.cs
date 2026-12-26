@@ -67,6 +67,8 @@ public sealed class NativeHybridPrefixTests
         Assert.AreEqual(2, two.Turns.Length);
         Assert.AreNotEqual(one.Digest, two.Digest);
 
+        CheckSegments(directory, path, scope, two, route.Token);
+
         // Equal user and assistant text is valid on successive turns. Identity
         // is supplied by the binding and the actual reply ID, never by text.
         var last = pair.Second;
@@ -109,6 +111,72 @@ public sealed class NativeHybridPrefixTests
             }
             Assert.IsNull(new SqliteNativeIngressStore(damaged).ReadHybridPrefix(scope), sql);
         }
+    }
+
+    static void CheckSegments(string directory, string original, NativeScope scope, HybridPrefix two, Guid token)
+    {
+        var path = Path.Combine(TestDirs.New(), "copy.db");
+        using (var source = StorageDatabase.OpenReadOnly(original))
+        using (var target = StorageDatabase.Open(path)) source.BackupDatabase(target);
+        SqliteNativeIngressStore Open() => new(path);
+        NativeSessionUpdate[] Rows(string name, bool history) =>
+            File.ReadLines(Path.Combine(directory, name + ".jsonl"))
+                .Select(line => new NativeSessionUpdate(scope.Root, null, JsonNode.Parse(line)!.AsObject())
+                    { History = history }).ToArray();
+        var rows = Rows("restart-history", true).ToList();
+        var tail = Rows("restart-suffix", false);
+        var current = two;
+        for (int i = 3; i <= 7; i += 2)
+        {
+            var owner = new NativeRouteChange(scope, token, Guid.NewGuid());
+            Assert.AreEqual(NativeCommitResult.Committed, Open().ChangeRoute(owner));
+            token = owner.Token;
+            var marker = new NativeIngress.Cursor(owner.Connection!.Value, scope.Root, rows.Count + 1);
+            var next = marker with { Position = marker.Position + tail.Length };
+            var preview = new AgentHost.NativeWriter.Preview(two.Preview.Previous,
+                new(new(marker, rows.ToArray()), next, tail));
+            var last = current.Turns[^1];
+            var turn = Repeat(last, i);
+            turn = turn with { After = next, End = next with { Position = next.Position + turn.Source.Length },
+                Binding = (next.Connection, turn.Binding.Service, turn.Binding.Native) };
+            NativeCommitResult Start() => Open().AppendHybridSegment(scope, token, preview, current.Digest, last.End, turn);
+            Assert.AreEqual(NativeCommitResult.Conflict, Open().AppendHybrid(scope, token, preview, current.Digest, turn));
+            Assert.AreEqual(NativeCommitResult.Conflict, Open().AppendHybridSegment(scope, token, preview,
+                current.Digest, last.After, turn));
+            var broken = preview with { Sample = preview.Sample with
+                { Replay = new(marker, rows.SkipLast(1).ToArray()) } };
+            Assert.AreEqual(NativeCommitResult.Conflict, Open().AppendHybridSegment(scope, token, broken,
+                current.Digest, last.End, turn));
+            Assert.AreEqual(current.Digest, Open().ReadHybridPrefix(scope)!.Digest);
+            Assert.AreEqual(NativeCommitResult.Committed, Start());
+            Assert.AreEqual(NativeCommitResult.Unchanged, Start());
+            var first = Open().ReadHybridPrefix(scope)!;
+            Assert.IsTrue(first.Preview.SameAs(two.Preview));
+            Assert.IsTrue(first.LatestPreview.SameAs(preview));
+            var following = Repeat(turn, i + 1);
+            Assert.AreEqual(NativeCommitResult.Committed,
+                Open().AppendHybrid(scope, token, preview, first.Digest, following));
+            Assert.AreEqual(NativeCommitResult.Conflict, Start());
+            current = Open().ReadHybridPrefix(scope)!;
+            Assert.AreEqual(i + 1, current.Turns.Length);
+            foreach (var extra in new[] { turn, following })
+                foreach (var role in new[] { "user_message", "agent_message" })
+                {
+                    var chunks = extra.Source.Where(x => (string?)x.Update["sessionUpdate"] == role + "_chunk").ToArray();
+                    rows.Add(new(scope.Root, null, new JsonObject
+                    {
+                        ["sessionUpdate"] = role, ["messageId"] = (string?)chunks[0].Update["messageId"],
+                        ["content"] = new JsonArray()
+                    }) { History = true });
+                    rows.AddRange(chunks.Select(x => x with { History = true }));
+                }
+        }
+        // Reissuing an old connection does not make it a new replay segment.
+        var reuse = new NativeRouteChange(scope, token, two.Turns[0].End.Connection);
+        Assert.AreEqual(NativeCommitResult.Committed, Open().ChangeRoute(reuse));
+        Assert.AreEqual(NativeCommitResult.Conflict, Open().AppendHybridSegment(scope, reuse.Token,
+            two.Preview, current.Digest, current.Turns[^1].End, two.Turns[0]));
+        Assert.AreEqual(current.Digest, Open().ReadHybridPrefix(scope)!.Digest);
     }
 
     static HybridTurn Repeat(HybridTurn prior, int index)

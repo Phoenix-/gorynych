@@ -13,14 +13,17 @@ internal partial class HybridJson;
 
 internal sealed partial class SqliteNativeIngressStore
 {
-    internal sealed record HybridPrefix(Preview Preview, HybridTurn[] Turns, string Digest);
+    internal sealed record HybridPrefix(Preview Preview, HybridTurn[] Turns, string Digest)
+    {
+        internal Preview LatestPreview { get; init; } = Preview;
+    }
 
     // Hash the stored bytes, including the previous hash. Only the first
-    // entry needs to carry the complete overlap with the original dialogue.
+    // entry of each segment needs to carry the complete overlap with the original dialogue.
     internal sealed record HybridEntry(NativeScope Scope, Guid Attachment, Cursor Checkpoint,
-        string Digest, NativeHostRead.ResumeSample? Sample, string? Previous, HybridTurn Turn);
+        string Digest, NativeHostRead.ResumeSample? Sample, string? Previous, HybridTurn Turn, Cursor? PreviousEnd = null);
 
-    sealed record CheckedPrefix(HybridPrefix Prefix, Guid Attachment, string? Previous, HashSet<string> Ids);
+    sealed record CheckedPrefix(HybridPrefix Prefix, Guid Attachment, string? Previous, HashSet<string> Ids, HashSet<Guid> Owners);
 
     static CheckedPrefix? LoadPrefix(SqliteCommand cmd, NativeScope scope, SessionFeed.HistoricalDialogue old)
     {
@@ -52,7 +55,9 @@ internal sealed partial class SqliteNativeIngressStore
         var turns = new List<HybridTurn>();
         var seen = HybridIdentities(old);
         Preview? preview = null;
+        Preview? latest = null;
         Guid token = default;
+        var owners = new HashSet<Guid>();
         string? previous = null, current = null;
         while (rows.Read())
         {
@@ -63,15 +68,23 @@ internal sealed partial class SqliteNativeIngressStore
                 throw new InvalidDataException("Invalid hybrid predecessor");
             if (preview == null)
             {
-                if (entry.Sample is not { Replay.History.Count: > 0, Tail.Count: > 0 } sample ||
+                if (entry.PreviousEnd != null || entry.Sample is not { Replay.History.Count: > 0, Tail.Count: > 0 } sample ||
                     !ValidInitialSample(old, sample)) throw new InvalidDataException("Invalid hybrid overlap");
-                preview = new(old, sample);
+                preview = latest = new(old, sample);
+                owners.Add(token = entry.Attachment);
+            }
+            else if (entry.Sample is { } restart)
+            {
+                if (entry.PreviousEnd != turns[^1].End || !owners.Add(entry.Attachment) ||
+                    !VerifiedRestart(new(preview, turns.ToArray(), current!) { LatestPreview = latest! }, restart))
+                    throw new InvalidDataException("Invalid hybrid segment");
+                latest = new(old, restart);
                 token = entry.Attachment;
             }
-            else if (entry.Sample != null || entry.Attachment != token)
+            else if (entry.PreviousEnd != null || entry.Attachment != token)
                 throw new InvalidDataException("Unexpected hybrid attachment");
 
-            var after = turns.Count == 0 ? preview.Sample.Next : turns[^1].End;
+            var after = entry.Sample?.Next ?? turns[^1].End;
             if (!ValidateHybridTurn(turn, after, seen, scope.Root))
                 throw new InvalidDataException("Invalid hybrid turn");
             turns.Add(turn);
@@ -79,7 +92,7 @@ internal sealed partial class SqliteNativeIngressStore
             current = Convert.ToHexString(SHA256.HashData(bytes));
         }
         if (count != turns.Count || current != digest) throw new InvalidDataException("Incomplete hybrid prefix");
-        return preview == null ? null : new(new(preview, turns.ToArray(), current!), token, previous, seen);
+        return preview == null ? null : new(new(preview, turns.ToArray(), current!) { LatestPreview = latest! }, token, previous, seen, owners);
     }
 
     internal HybridPrefix? ReadHybridPrefix(NativeScope scope)
@@ -97,12 +110,30 @@ internal sealed partial class SqliteNativeIngressStore
     }
 
     internal NativeCommitResult AppendHybrid(NativeScope scope, Guid attachment, Preview preview,
-        string? expectedDigest, HybridTurn turn)
+        string? expectedDigest, HybridTurn turn) =>
+        AppendHybridCore(scope, attachment, preview, expectedDigest, null, turn);
+
+    internal NativeCommitResult AppendHybridSegment(NativeScope scope, Guid attachment, Preview preview,
+        string expectedDigest, Cursor previousEnd, HybridTurn turn) =>
+        AppendHybridCore(scope, attachment, preview, expectedDigest, previousEnd, turn);
+
+    static bool VerifiedRestart(HybridPrefix saved, NativeHostRead.ResumeSample sample) =>
+        sample is { Replay.History.Count: > 0, Tail.Count: > 0 } &&
+        sample.Next.Connection != Guid.Empty && sample.Replay.End.Position > 0 &&
+        sample.Next.Position >= sample.Replay.End.Position &&
+        sample.Next.Position - sample.Replay.End.Position >= sample.Tail.Count &&
+        sample.Replay.History.All(x => x.Update != null) && sample.Tail.All(x => x.Update != null) &&
+        saved.Preview.Previous.Checkpoint.Connection != sample.Next.Connection &&
+        saved.Turns.All(x => x.End.Connection != sample.Next.Connection) &&
+        NativeHybridPreview.MatchesRestart(saved, sample);
+
+    NativeCommitResult AppendHybridCore(NativeScope scope, Guid attachment, Preview preview,
+        string? expectedDigest, Cursor? previousEnd, HybridTurn turn)
     {
         if (scope.Adapter != "codex-acp" || attachment == Guid.Empty) return NativeCommitResult.Conflict;
         var prior = preview.Previous;
         var entry = new HybridEntry(scope, attachment, prior.Checkpoint, prior.Digest,
-            expectedDigest == null ? preview.Sample : null, expectedDigest, turn);
+            expectedDigest == null || previousEnd != null ? preview.Sample : null, expectedDigest, turn, previousEnd);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(entry, HybridJson.Default.HybridEntry);
         var digest = Convert.ToHexString(SHA256.HashData(bytes));
         try
@@ -114,20 +145,28 @@ internal sealed partial class SqliteNativeIngressStore
                 old.Digest != prior.Digest) return NativeCommitResult.Conflict;
             using var cmd = ScopedCommand(db, tx, scope);
             var saved = LoadPrefix(cmd, scope, old);
-            if (saved != null)
-            {
-                if (saved.Attachment != attachment || !saved.Prefix.Preview.SameAs(preview))
-                    return NativeCommitResult.Conflict;
-                if (saved.Previous == expectedDigest && saved.Prefix.Digest == digest)
-                    return NativeCommitResult.Unchanged;
-            }
+            // The identical first append on a new segment is a valid retry.
+            // Check it before rejecting reuse of a connection or attachment.
+            if (saved != null && saved.Attachment == attachment && saved.Previous == expectedDigest &&
+                saved.Prefix.Digest == digest && saved.Prefix.LatestPreview.SameAs(preview))
+                return NativeCommitResult.Unchanged;
             if (saved?.Prefix.Digest != expectedDigest) return NativeCommitResult.Conflict;
 
             // Validate the same frozen representation that will be read back.
             var frozen = JsonSerializer.Deserialize(bytes, HybridJson.Default.HybridEntry)!;
-            if (saved == null && (frozen.Sample is not { Replay.History.Count: > 0, Tail.Count: > 0 } sample ||
-                !ValidInitialSample(old, sample))) return NativeCommitResult.Conflict;
-            var after = saved?.Prefix.Turns[^1].End ?? frozen.Sample!.Next;
+            if (previousEnd != null)
+            {
+                if (saved == null || saved.Owners.Contains(attachment) || saved.Prefix.Turns[^1].End != previousEnd ||
+                    !VerifiedRestart(saved.Prefix, frozen.Sample!)) return NativeCommitResult.Conflict;
+            }
+            else if (saved != null)
+            {
+                if (saved.Attachment != attachment || !saved.Prefix.LatestPreview.SameAs(preview))
+                    return NativeCommitResult.Conflict;
+            }
+            else if (frozen.Sample is not { Replay.History.Count: > 0, Tail.Count: > 0 } sample ||
+                !ValidInitialSample(old, sample)) return NativeCommitResult.Conflict;
+            var after = frozen.Sample?.Next ?? saved!.Prefix.Turns[^1].End;
             if (!ValidateHybridTurn(frozen.Turn, after, saved?.Ids ?? HybridIdentities(old), scope.Root))
                 return NativeCommitResult.Conflict;
 
