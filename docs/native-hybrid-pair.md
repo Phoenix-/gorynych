@@ -1,0 +1,46 @@
+# Two-turn Codex handoff experiment (#207)
+
+This isolated test starts from a verified dialogue with one shell invocation
+and an insert-only Steer. It checks a concurrent text turn during join and
+one subsequent text turn on the same connection. Runtime supplies both
+host bindings, ordered source events, actual client frames and range ends.
+
+## Storage boundary
+
+CommitHybrid writes one immutable native_hybrid_v1 row per scope in the
+experimental capture database. Its payload holds the replacement replay,
+idle suffix and both turns. The final position belongs to this snapshot
+only. A single immediate transaction checks the active attachment,
+connection, predecessor checkpoint and digest, revalidates the original
+dialogue and both turns, charges the ordinary growth budget and commits.
+An identical retry under the current attachment returns Unchanged.
+A stale owner or a different result returns Conflict. If the process
+dies before commit, neither turn is stored here. The interval between
+the two turns has no new durable hybrid prefix.
+
+ReadHybrid verifies the checksum and predecessor in one read snapshot
+and returns historical evidence even after another route takes over.
+It grants no authority to attach, send input or advance a recovery cursor.
+The service journal, native checkpoint and strict continuation stay
+independent. A missing pair is never evidence that a prompt needs retrying.
+
+## Verification
+
+Run the following on a stopped two-replacement fixture.
+
+    python tools/Gorynych.JournalProbe/check-native-pair.py DIRECTORY
+
+The probe checks the joined-race artifacts, SQLite payload against source
+and client frames, and restart-history, restart-client, restart-suffix and
+journal-before-restart JSONL files. It checks ordered message identities
+and text in their respective ID spaces. The native prefix must match
+exactly. For this client fixture it expects two extra terminal references
+to the same tool. It compares execution identity, outcome and work order,
+treating missing and null exit signals alike. It does not certify identical
+terminal frame order or independent evidence of the original host cursor.
+
+NativeHybridSnapshotTests uses GORYNYCH_HYBRID_PAIR_COPIES, a path-separated
+list of stopped joined-race directories from before snapshot storage.
+It supplies synthetic positions and bindings on disposable copies. This
+tests transaction rollback, lost responses, stale owners and corruption.
+Only the integrated live experiment exercises the actual host bindings.
