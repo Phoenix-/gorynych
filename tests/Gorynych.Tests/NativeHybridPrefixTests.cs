@@ -179,7 +179,7 @@ public sealed class NativeHybridPrefixTests
         Assert.AreEqual(current.Digest, Open().ReadHybridPrefix(scope)!.Digest);
     }
 
-    static HybridTurn Repeat(HybridTurn prior, int index)
+    internal static HybridTurn Repeat(HybridTurn prior, int index)
     {
         var binding = (prior.Binding.Connection, Service: $"service-{index}", Native: $"native-{index}");
         JsonObject Copy(JsonObject row, string input)
