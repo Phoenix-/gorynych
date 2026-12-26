@@ -2396,8 +2396,15 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     async Task<bool> SendProjectedV2Async(ClientConnection client, JsonObject update, string target,
         bool history, bool snapshot, JsonRpcConnection.NotificationBatch? batch, bool native, HashSet<string>? replayed = null,
-        bool isolated = false)
+        Func<bool>? observerOwns = null)
     {
+        // One projection can emit an introduction, terminal headers and a state.
+        // Recheck the isolated writer at each frame, without holding locks over I/O.
+        Task<bool> SendFrameAsync(JsonObject patch, string session) =>
+            observerOwns != null && !observerOwns()
+                ? Task.FromResult(false)
+                : SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(patch, session), batch);
+
         if (UpdateMetadata.Text(update["sessionUpdate"]) == "tool_call_content_chunk" &&
             update["content"] is JsonObject block && UpdateMetadata.Text(block["type"]) == "session" &&
             client.Subagents.RootOf(UpdateMetadata.Text(block["sessionId"]) ?? "") != SessionId)
@@ -2433,11 +2440,11 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                     // Establish the route before sending the child's first terminal.
                     // Refresh the parent's state only after the child snapshot below.
                     var announcement = new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = childId };
-                    if (!await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(announcement, target), batch)) return false;
+                    if (!await SendFrameAsync(announcement, target)) return false;
                     announcedChild = client.Subagents.Announce(target, childId, SessionId);
                 }
                 if (client.Subagents.RootOf(childId) != SessionId || !await FinishChildReplayAsync(childId) ||
-                    !await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(header, childId), batch)) return false;
+                    !await SendFrameAsync(header, childId)) return false;
             }
         }
         var isState = UpdateMetadata.Text(update["sessionUpdate"]) == "state_update";
@@ -2449,12 +2456,12 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             // the replay boundary even when the foreground and work list match.
             if (!client.RememberV2State(target, update) && !native && update["stopReason"] is null && !snapshot) return true;
             foreach (var header in BackgroundTerminalHeaders(update))
-                if (!await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(header, target), batch)) return false;
+                if (!await SendFrameAsync(header, target)) return false;
         }
         var sent = true;
         var parts = native ? [update] : SessionMessageProjection.Project(update, target, client.TakesSubagents && target == SessionId);
         foreach (var part in parts)
-            if (!await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(part, target), batch)) { sent = false; break; }
+            if (!await SendFrameAsync(part, target)) { sent = false; break; }
         if (sent && SubagentRouting.Announcement(update) is { } child)
         {
             var added = announcedChild || client.Subagents.RootOf(child) is null && client.Subagents.Announce(target, child, SessionId);
@@ -2462,7 +2469,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
             if (added && !history && !snapshot && !native)
                 await SendV2UpdateAsync(client, CurrentV2State(), batch: batch);
         }
-        if (!isolated && isState && target == SessionId)
+        if (observerOwns == null && isState && target == SessionId)
         {
             v2StateChanged.TrySetResult();
             v2StateChanged = NewSignal();

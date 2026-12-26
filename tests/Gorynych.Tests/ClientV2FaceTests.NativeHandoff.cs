@@ -26,6 +26,9 @@ public sealed partial class ClientV2FaceTests
     [DataRow("claude-acp", "cleared")]
     [DataRow("codex-acp", "bytes")]
     [DataRow("claude-acp", "tool-id")]
+    [DataRow("codex-acp", "header-swap")]
+    [DataRow("claude-acp", "writer-swap")]
+    [DataRow("codex-acp", "sqlite-swap")]
     [DataRow("claude-acp", "receipt")]
     [DataRow("codex-acp", "cancel")]
     [DataRow("claude-acp", "exact")]
@@ -48,7 +51,7 @@ public sealed partial class ClientV2FaceTests
         var scope = new NativeScope(name, Session);
         const string idle = """{"sessionUpdate":"state_update","state":"idle","background":[]}""";
         const string late = """{"sessionUpdate":"agent_message_chunk","messageId":"late","content":{"type":"text","text":"late"}}""";
-        bool work = scenario is "monitor" or "cleared" or "bytes" or "tool-id";
+        bool work = scenario is "header-swap" or "monitor" or "cleared" or "bytes" or "tool-id";
         const string terminal = """{"sessionUpdate":"terminal_update","terminalId":"term","output":{"data":"AAE="}}""";
         const string tool = """{"sessionUpdate":"tool_call_update","toolCallId":"watch","title":"Monitor","status":"in_progress","content":[]}""";
         const string watching = """{"sessionUpdate":"state_update","state":"idle","background":[{"type":"tool_call","toolCallId":"watch"},{"type":"terminal","terminalId":"term"}]}""";
@@ -103,7 +106,7 @@ public sealed partial class ClientV2FaceTests
                         }
                         await Emit(rpc, """{"sessionUpdate":"replay_complete"}""");
                         await Emit(rpc, scenario == "reuse" ? late.Replace("\"messageId\":\"late\"", "\"messageId\":\"a\"") : late);
-                        await Emit(rpc, scenario == "monitor" ? watching : idle);
+                        await Emit(rpc, scenario is "monitor" or "header-swap" ? watching : idle);
                         return new JsonObject();
                     default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
                 }
@@ -200,6 +203,13 @@ public sealed partial class ClientV2FaceTests
                         Assert.AreEqual("running", (string?)child.Update["state"]);
                         Assert.IsFalse(retained.Rows.Any(r => r.History || (string?)r.Update["sessionUpdate"] == "replay_complete"));
                         Assert.AreEqual(1, retained.Rows.Count(r => (string?)r.Update["messageId"] == "fresh"));
+                    }
+                    else if (scenario is "writer-swap" or "sqlite-swap" or "header-swap")
+                    {
+                        Assert.IsNotNull(sample);
+                        Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, sample));
+                        await CheckObserverFenceAsync(service.Agent(name), store, scope, writer, sample,
+                            scenario, ct);
                     }
                     else if (scenario is "receipt" or "cancel")
                     {

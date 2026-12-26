@@ -696,6 +696,14 @@ sent and emit only additional rows. An empty advance can move the end
 without another frame. Calls serialize per output. SQLite reads, host
 requests and output writes happen outside the feed lock.
 
+Each outgoing observer frame checks local writer ownership before
+starting its write, including a child introduction, a terminal header
+and the state following that header. Revocation stops subsequent frames.
+A write already admitted can finish. No route lock spans output I/O.
+Changes made only to the SQLite binding are checked at the boundaries
+of the transmission. They can invalidate the result after frames have
+already reached the isolated connection.
+
 After sending, the observer checks the overlap and route again. The feed
 checks ownership and rejects any successor service input or changed
 receipt before and after output. A failed or interrupted transmission

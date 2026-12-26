@@ -89,12 +89,13 @@ internal sealed partial class SessionFeed
                 if (!await CheckAsync(sample, null, ct)) return null;
                 if (sent == next) return sent;
                 started = true;
-                if (sent == null && !await ReplayAsync(view, ct)) return null;
+                Func<bool> owns = () => writer.Owns(sample);
+                if (sent == null && !await ReplayAsync(owns, view, ct)) return null;
                 foreach (var row in view.Rows.Skip(skip))
                 {
                     ct.ThrowIfCancellationRequested();
                     if (V2ClientProjection.Update(row, false) is not { } patch ||
-                        !await SendAsync(row.SessionId, patch, false)) return null;
+                        !await SendAsync(owns, row.SessionId, patch, false)) return null;
                 }
                 // The source may have resumed again or lost the overlap during a slow write.
                 if (await writer.ObserveReplacementAsync(sample, ct) == null ||
@@ -123,28 +124,30 @@ internal sealed partial class SessionFeed
             finally { feed.gate.Release(); }
         }
 
-        async Task<bool> ReplayAsync(Continuation view, CancellationToken ct)
+        async Task<bool> ReplayAsync(Func<bool> owns, Continuation view, CancellationToken ct)
         {
             List<string> routes = [feed.SessionId];
             foreach (var (session, patch) in view.Previous.History)
             {
                 ct.ThrowIfCancellationRequested();
-                if (!await SendAsync(session, patch.DeepClone().AsObject(), true)) return false;
+                if (!await SendAsync(owns, session, patch.DeepClone().AsObject(), true)) return false;
                 if (SubagentRouting.Announcement(patch) is { } child && !routes.Contains(child)) routes.Add(child);
             }
             foreach (var session in routes)
             {
                 ct.ThrowIfCancellationRequested();
-                if (!await SendAsync(session, new() { ["sessionUpdate"] = "replay_complete" }, false)) return false;
+                if (!await SendAsync(owns, session, new() { ["sessionUpdate"] = "replay_complete" }, false)) return false;
             }
             return true;
         }
 
-        Task<bool> SendAsync(string session, JsonObject patch, bool history) =>
+        // Stop at the next frame after local ownership is lost. No lock spans
+        // the write. External SQLite changes are checked at acknowledgement.
+        Task<bool> SendAsync(Func<bool> owns, string session, JsonObject patch, bool history) =>
             session != feed.SessionId && target.Subagents.RootOf(session) != feed.SessionId
                 ? Task.FromResult(false)
                 : feed.SendProjectedV2Async(target, patch, session, history, snapshot: false, batch: null,
-                    native: true, isolated: true);
+                    native: true, observerOwns: owns);
 
         public ValueTask DisposeAsync() => target.Rpc.DisposeAsync();
     }
