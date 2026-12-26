@@ -15,6 +15,11 @@ internal static class NativeHybridPreview
     static bool Idle(JsonObject state) => Kind(state) == "state_update" && Text(state["state"]) == "idle" &&
         state["background"] is JsonArray { Count: 0 } && state["error"] == null;
 
+    static bool Running(JsonObject state) => Kind(state) == "state_update" && Text(state["state"]) == "running" &&
+        state["background"] is JsonArray { Count: 0 } && state["error"] == null && state["stopReason"] == null;
+
+    static bool EndTurn(JsonObject state) => Idle(state) && Text(state["stopReason"]) == "end_turn";
+
     // Once the feed owns ordering, verify any concurrent native work against
     // the actual subscriber frames. Only one bound text turn is supported.
     internal static bool Covers(NativeIngress.Cursor start, IReadOnlyList<NativeSessionUpdate> newer,
@@ -24,15 +29,17 @@ internal static class NativeHybridPreview
         if (binding is not { } ids || ids.Connection != start.Connection ||
             newer.Any(x => x.History || x.SessionId != start.Root || x.OwnerSessionId != null) ||
             sent.Count != newer.Count + 1 || sent.Count < 5 ||
-            Kind(sent[0]) != "state_update" || Text(sent[0]["state"]) != "running" ||
+            !Running(sent[0]) || !Running(sent[2]) || !Running(newer[0].Update) ||
             Kind(sent[1]) != "user_message_chunk" || Text(sent[1]["messageId"]) != ids.Service ||
-            !Idle(sent[^1]) || Text(sent[^1]["stopReason"]) != "end_turn") return false;
+            !EndTurn(sent[^1]) || !EndTurn(newer[^1].Update)) return false;
 
-        int next = 2;
+        // Both running frames and both terminal states are already accounted for.
+        int next = 3;
         bool echoed = false, answered = false;
         string? replyId = null;
-        foreach (var row in newer)
+        for (int i = 1; i < newer.Count - 1; i++)
         {
+            var row = newer[i];
             var patch = row.Update;
             switch (Kind(patch))
             {
@@ -48,22 +55,14 @@ internal static class NativeHybridPreview
                         patch["content"] is not JsonObject answer || Text(answer["type"]) != "text") return false;
                     answered = true;
                     break;
-                case "state_update":
-                    if (next >= sent.Count || Kind(sent[next]) != "state_update" ||
-                        (next == 2 ? Text(patch["state"]) != "running" : next != sent.Count - 1) ||
-                        patch["background"] is not JsonArray { Count: 0 } || patch["error"] != null ||
-                        Text(patch["state"]) != Text(sent[next]["state"]) ||
-                        Text(patch["stopReason"]) != Text(sent[next]["stopReason"])) return false;
-                    next++;
-                    continue;
                 case "usage_update":
                 case "session_info_update":
                     break;
                 default: return false;
             }
-            if (next >= sent.Count || !JsonNode.DeepEquals(V2ClientProjection.Update(row, false), sent[next++])) return false;
+            if (next >= sent.Count - 1 || !JsonNode.DeepEquals(V2ClientProjection.Update(row, false), sent[next++])) return false;
         }
-        return answered && next == sent.Count;
+        return answered && next == sent.Count - 1;
     }
 
     internal static bool Matches(SessionFeed.HistoricalDialogue old, NativeHostRead.ResumeSample sample)

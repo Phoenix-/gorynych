@@ -248,7 +248,11 @@ again. A service-only row can arrive without a native advance. For a
 concurrent native turn the diagnostic requires a single source-bound
 service/native ID pair and compares the delivered text, agent chunks,
 session metadata, usage events and state transitions with the host.
-Only state, empty background and completion are checked for state frames.
+The native stream must start with running. The subscriber must see the
+service running frame, the service input and then the native running frame.
+All three running frames require empty background and no error or stop
+reason. Both streams must end in idle with end_turn and empty background.
+No other state frame is accepted within the sampled text turn.
 Native quota and usage fields can differ from client state metadata.
 Completion can precede the original final answer only when both histories
 agree. The original tool start still comes from saved history.

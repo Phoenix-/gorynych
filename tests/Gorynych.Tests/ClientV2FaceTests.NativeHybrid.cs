@@ -59,9 +59,18 @@ public sealed partial class ClientV2FaceTests
             [input[1], input[2], input[2], input[3]], [running, sent[1], reply, reply, idle], binding));
         Assert.IsFalse(NativeHybridPreview.Covers(cursor,
             [input[1], input[0], input[2], input[3]], sent, binding));
-        running["stopReason"] = "end_turn";
-        Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, sent, binding));
-        running.Remove("stopReason");
+        // Corrupt one boundary at a time, keeping the other two valid.
+        foreach (var field in new[] { "stopReason", "background", "error", "state" })
+        {
+            var bad = running.DeepClone().AsObject();
+            bad[field] = field == "background" ? new JsonArray("active") : JsonValue.Create("unexpected");
+            Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, [bad, sent[1], running, reply, idle], binding));
+            Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, [running, sent[1], bad, reply, idle], binding));
+            Assert.IsFalse(NativeHybridPreview.Covers(cursor,
+                [input[0] with { Update = bad }, input[1], input[2], input[3]], sent, binding));
+        }
+        Assert.IsFalse(NativeHybridPreview.Covers(cursor,
+            [input[0], input[1], input[0], input[2], input[3]], [running, sent[1], running, running, reply, idle], binding));
         Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, sent, null));
         Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, sent, (Guid.NewGuid(), "service", "native")));
         Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, sent, (connection, "other", "native")));
