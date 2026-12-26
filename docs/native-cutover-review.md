@@ -89,6 +89,29 @@ Keep the saved chronology and display fields intact. Neither result
 authorizes handoff. Run `python tools/Gorynych.JournalProbe/test_native_follow.py`
 for isolated checks without a capture or provider.
 
+### Offline hybrid preview
+
+Run `python tools/Gorynych.JournalProbe/check-native-follow.py DIRECTORY --hybrid-preview`
+on the combined Codex copies. This opt-in simulation accepts the observed
+single completed shell case only. Strict audit remains the default.
+
+Keep the saved client chronology. In the clean trace the adapter reported
+a terminal command change before the native Steer echo. The client saw
+the accepted Steer before that change. Compare saved work patches with
+the actual client stream, skipping ID-only headers for the known terminal.
+Compare native text chunks separately using the recorded input bindings.
+Allow regrouping plain text within a message on resume. Require matching
+execution evidence and use no resume frames in the output.
+
+The clean copy yielded 20 saved frames, one replay marker and six successor
+frames in memory. The earlier stop yielded no preview. The final suffix
+is limited to session information and usage followed by idle with empty
+background. Reject new work, unsupported entities or ambiguous execution.
+The original observer emitted zero frames in both runs. These files do
+not independently prove root ownership, successor range coverage, the
+absence of service-only inputs or a publication frontier. A live test
+must check those separately before sending anything. No cursor is saved.
+
 ## Decision by path
 
 | Path | Decision and evidence still needed |

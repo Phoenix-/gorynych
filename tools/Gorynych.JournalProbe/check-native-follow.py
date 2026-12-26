@@ -114,12 +114,16 @@ def check_source(db, directory, scope, connection, end, history, resume):
     ids = {p["toolCallId"] for _, p in tools}
     require(len(ids) == 1, "expected one tool")
     tool = next(iter(ids))
+    terminals = {block["terminalId"] for _, patch in tools for block in patch.get("content") or []
+                 if block.get("type") == "terminal"}
+    require(len(terminals) == 1, "expected one terminal linked from the tool")
+    terminal = next(iter(terminals))
     statuses = [(i, p["status"]) for i, p in tools if "status" in p]
     require(statuses and statuses[0][1] == "in_progress", "missing tool start")
     final = [p for p in source if p["sessionUpdate"] == "state_update"][-1]
     require(final["state"] == "idle", "root not idle")
     resumed = [p["status"] for p in resume if p.get("toolCallId") == tool and "status" in p]
-    exits = [p["exitStatus"]["exitCode"] for p in resume if p.get("terminalId") == tool and p.get("exitStatus")]
+    exits = [p["exitStatus"]["exitCode"] for p in resume if p.get("terminalId") == terminal and p.get("exitStatus")]
     print(f"source={end} cut={cut} tail={len(tail)} tool={statuses[-1][1]} "
           f"background={len(final['background'])} resumed={resumed} exit={exits}")
     print("work order:", order(history), "vs", order(resume))
@@ -129,7 +133,7 @@ def check_source(db, directory, scope, connection, end, history, resume):
     require(len(statuses) >= 2 and statuses[-1][1] == "completed" and users[1] < statuses[-1][0],
             "tool completion after Steer unproven")
     require(not final["background"], "background work still present")
-    require(any(p.get("terminalId") == tool and (p.get("exitStatus") or {}).get("exitCode") == 0
+    require(any(p.get("terminalId") == terminal and (p.get("exitStatus") or {}).get("exitCode") == 0
                 for p in source), "missing successful terminal exit")
 
 
@@ -160,7 +164,61 @@ def header(row):
     return row
 
 
-def audit(directory, db, tool_steer):
+def hybrid_preview(history, translated, resume, live, suffix):
+    """Build a disposable transcript only. No route, cursor or publication authority."""
+    def transcript(rows):
+        seen = set()
+        current = None
+        for row in rows:
+            kind = row["sessionUpdate"]
+            if kind in ("agent_message", "user_message"):
+                require(set(header(row)) == {"sessionUpdate", "messageId", "content"}
+                        and row["content"] == [] and row["messageId"] and row["messageId"] not in seen,
+                        "unexpected message header")
+                current = row["messageId"]
+                seen.add(current)
+            elif kind in ("agent_message_chunk", "user_message_chunk"):
+                require(current and current == row["messageId"] and
+                        set(row) == {"sessionUpdate", "messageId", "content"} and
+                        set(row["content"]) == {"type", "text"}, "unsupported text block")
+            else:
+                current = None
+                if kind == "terminal_update":
+                    allowed = {"sessionUpdate", "terminalId", "command", "cwd", "exitStatus"}
+                elif kind == "tool_call_update":
+                    allowed = {"sessionUpdate", "toolCallId", "name", "kind", "status",
+                               "title", "content", "rawInput"}
+                else:
+                    raise ValueError("unsupported history entity")
+                require(all(k in allowed or (k in {"_meta", "locations", "rawOutput", "capabilities"}
+                            and v is None) for k, v in row.items()), "unsupported work fields")
+        result = messages(rows)
+        require(len(result) == 4 and all(text for _, _, text in result), "incomplete conversation")
+        return result
+
+    require(transcript(translated) == transcript(resume), "different conversation")
+    require([role for role, _, _ in messages(translated)] ==
+            ["user_message", "agent_message"] * 2, "unexpected message roles")
+    require([p["sessionUpdate"] for p in resume[-3:]] ==
+            ["terminal_update", "tool_call_update", "terminal_update"] and
+            all(p["sessionUpdate"].startswith(("user_message", "agent_message")) for p in resume[:-3]),
+            "unexpected replay work sequence")
+    require(compare_execution(translated, translated, resume)[0] == "matched", "unverified execution")
+    terminal = execution(history)[0][1]
+    # The client also receives ID-only background headers for the same terminal.
+    patches = {"user_message_chunk", "agent_message_chunk", "tool_call_update", "terminal_update"}
+    require(all(p["sessionUpdate"] in patches | {"state_update", "usage_update", "session_info_update"}
+                for p in live), "unsupported client event")
+    same("published work", [p for p in history if p["sessionUpdate"] in patches],
+         [p for p in live if p["sessionUpdate"] in patches and
+          p != {"sessionUpdate": "terminal_update", "terminalId": terminal}])
+    require(suffix and suffix[-1] == {"sessionUpdate": "state_update", "state": "idle", "background": []}
+            and all(p["sessionUpdate"] in ("session_info_update", "usage_update") for p in suffix[:-1]),
+            "unverified successor work or state")
+    return history + [{"sessionUpdate": "replay_complete"}] + suffix
+
+
+def audit(directory, db, tool_steer, preview=False):
     history, resume, suffix, observer = [lines(directory / (name + ".jsonl"))
                                         for name in ("history", "resume", "suffix", "observer")]
     require(history and resume and suffix, "missing history, resume or suffix")
@@ -193,6 +251,19 @@ def audit(directory, db, tool_steer):
         require(messages(translated) == messages(resume), "message roles, IDs or joined text differ")
         print(f"observer_frames={len(observer)} message_roles_ids_text=matched")
         check_source(db, directory, (a, root), conn, pos, history, resume)
+        if preview:
+            require(a == "codex-acp" and not observer, "expected isolated Codex refusal")
+            source = lines(directory / "source.jsonl")
+            require(all(p["sessionUpdate"] in {"state_update", "usage_update", "session_info_update",
+                        "terminal_update", "tool_call_update", "agent_message_chunk", "user_message_chunk"}
+                        for p in source), "unsupported source event")
+            same("native message chunks", [p for p in source if p["sessionUpdate"].endswith("_chunk")],
+                 [p for p in translated if p["sessionUpdate"].endswith("_chunk")])
+            frames = hybrid_preview(history, translated, resume, lines(directory / "live.jsonl"), suffix)
+            print(f"offline preview only: history={len(history)} marker=1 suffix={len(suffix)} "
+                  f"total={len(frames)}")
+            return frames
+        require(order(history) == order(resume), "message and tool transition order differs")
     same("native resume", translated, [header(p) for p in resume])
     require(suffix and suffix[-1].get("state") == "idle", "missing final idle")
     require(not any(p["sessionUpdate"] == "replay_complete" for p in history + suffix), "unexpected marker")
@@ -210,11 +281,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--tool-steer", action="store_true", help="require the combined live fixture")
+    parser.add_argument("--hybrid-preview", action="store_true",
+                        help="simulate saved history plus an idle suffix after strict refusal (offline only)")
     args = parser.parse_args()
     try:
         uri = (args.directory / "capture.db").resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as connection:
             connection.execute("BEGIN")
-            audit(args.directory, connection, args.tool_steer)
+            audit(args.directory, connection, args.tool_steer or args.hybrid_preview, args.hybrid_preview)
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
         sys.exit(f"not verified: {error}")

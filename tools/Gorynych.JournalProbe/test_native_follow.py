@@ -53,5 +53,43 @@ class ExecutionEvidence(unittest.TestCase):
                 self.resume[index][field] = original
 
 
+    def test_isolated_preview(self):
+        def message(role, key, *chunks):
+            kind = role + "_message"
+            return [dict(sessionUpdate=kind, messageId=key, content=[])] + [
+                dict(sessionUpdate=kind + "_chunk", messageId=key, content=dict(type="text", text=text))
+                for text in chunks]
+
+        start = message("user", "u", "start")
+        steer = message("user", "s", "steer")
+        end = message("agent", "b", "end")
+        history = start + message("agent", "a", "wo", "rk") + self.live[:2] + steer + self.live[2:] + end
+        replay = start + message("agent", "a", "work") + steer + end + self.resume
+        idle = dict(sessionUpdate="state_update", state="idle", background=[])
+
+        def preview(rows=replay, live=history, tail=None):
+            wire = [p for p in live if p["sessionUpdate"] not in ("user_message", "agent_message")]
+            return probe["hybrid_preview"](history, history, rows, wire, [idle] if tail is None else tail)
+
+        self.assertEqual(preview(), history + [dict(sessionUpdate="replay_complete"), idle])
+        for extra in [steer[0], self.resume[1], dict(sessionUpdate="unknown")]:
+            with self.assertRaises(ValueError):
+                preview(tail=[extra, idle])
+        with self.assertRaises(ValueError):
+            preview(live=history + [dict(sessionUpdate="unknown")])
+        with self.assertRaises(ValueError):
+            preview(live=history[:7] + history[9:10] + history[7:9] + history[10:])
+        with self.assertRaises(ValueError):
+            preview(rows=replay + [dict(sessionUpdate="terminal_output_chunk")])
+        with self.assertRaises(ValueError):
+            preview(rows=replay[:-1])
+        changed = deepcopy(replay)
+        changed[1]["content"]["text"] = "different"
+        with self.assertRaises(ValueError):
+            preview(rows=changed)
+        with self.assertRaises(ValueError):
+            preview(tail=[dict(idle, background=[{"terminalId": "tty"}])])
+
+
 if __name__ == "__main__":
     unittest.main()
