@@ -148,11 +148,10 @@ an oversized input save restores the previous inputs and retired patches,
 a successful neighboring write can evict that archive, and a stale digest,
 checkpoint, attachment or connection cannot overwrite the saved input.
 
-A verified empty advance still changes the dialogue chain. Between the
-two commits the historical reader returns unknown until inputs are saved
-against the new checkpoint. The reservation does not make these commits
-atomic. Keep ordinary journal reads enabled until that boundary and
-handoff to a new live connection are addressed.
+The separate-write control still returns unknown between an empty advance
+and saving the corresponding inputs. The [combined writer](session-runtime.md)
+now commits both in one transaction on a fresh scope. Historical snapshots
+still do not authorize a live handoff to a new connection.
 
 ## Reproduction
 

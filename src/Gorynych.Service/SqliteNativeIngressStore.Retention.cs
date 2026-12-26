@@ -67,7 +67,7 @@ internal sealed partial class SqliteNativeIngressStore
                 VALUES($a,$r,$c,$n,$h,$snapshot)
                 ON CONFLICT(adapter,root) DO UPDATE SET connection=$c,position=$n,host=$h,snapshot=$snapshot
                 """;
-            cmd.ExecuteNonQuery();
+            WriteSingleRow(cmd);
             WriteCheckpoint(cmd);
             try
             {

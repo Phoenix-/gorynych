@@ -102,6 +102,11 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
         return new(connection, scope.Root, row.GetInt64(1));
     }
 
+    static void WriteSingleRow(SqliteCommand cmd)
+    {
+        if (cmd.ExecuteNonQuery() != 1) throw new InvalidDataException("Expected one native row to be written");
+    }
+
     // The command already carries the scope, connection, position and host.
     static void WriteCheckpoint(SqliteCommand cmd)
     {
@@ -109,7 +114,7 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
             INSERT INTO native_checkpoints(adapter,root,connection,position,host) VALUES($a,$r,$c,$n,$h)
             ON CONFLICT(adapter,root) DO UPDATE SET connection=$c,position=$n,host=$h
             """;
-        cmd.ExecuteNonQuery();
+        WriteSingleRow(cmd);
     }
 
     public NativeIngress.Cursor? ReadCheckpoint(NativeScope scope)
@@ -169,13 +174,11 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
             if (dialogue != null)
             {
                 using var input = ScopedCommand(db, tx, scope);
-                // An unchanged poll must still check both fences, but need
-                // not materialize up to a MiB of serialized input blocks.
-                var actual = ReadInputDigest(input);
-                if (actual != dialogue.Expected || actual != null && dialogue.Data == null ||
-                    actual != null && next != expected && actual == dialogue.Data?.Digest)
+                if (dialogue.Expected != null && (dialogue.Data == null ||
+                    next != expected && dialogue.Expected == dialogue.Data.Digest) ||
+                    !MatchesInputs(input, dialogue))
                     return NativeCommitResult.Conflict;
-                if (actual != dialogue.Data?.Digest) changed = dialogue.Data;
+                if (dialogue.Expected != dialogue.Data?.Digest) changed = dialogue.Data;
             }
             if (next == expected)
             {
@@ -204,7 +207,7 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
                     """;
                 cmd.Parameters.AddWithValue("$count", proof.Count);
                 cmd.Parameters.AddWithValue("$digest", proof.Digest);
-                cmd.ExecuteNonQuery();
+                WriteSingleRow(cmd);
             }
             cmd.CommandText = """
                 INSERT INTO native_patches(adapter,root,connection,after_position,next_position,ordinal,
@@ -226,7 +229,7 @@ internal sealed partial class SqliteNativeIngressStore : INativeIngressStore
                 history.Value = row.History ? 1 : 0;
                 interval.Value = (object?)row.ForegroundInterval?.ToString("D") ?? DBNull.Value;
                 patch.Value = patches[i];
-                cmd.ExecuteNonQuery();
+                WriteSingleRow(cmd);
             }
             if (changed != null)
             {

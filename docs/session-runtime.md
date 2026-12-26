@@ -650,6 +650,20 @@ adopt the new chain and input revision. Cold read checks the graph and
 inputs in one SQLite snapshot. This does not make the provider request
 or the coordination receipt part of the capture transaction.
 
+[Storage fault tests](../tests/Gorynych.Tests/NativeAtomicStorageTests.cs)
+exercise the fresh-scope installer and the combined writer. A lost
+response followed by a retry with a stale predecessor returns Conflict.
+Reread the durable state before retrying. Reusing the current digest
+at the same cursor requires identical serialized JSON. SQLite compares
+the supplied text on that poll, so the comparison scales with input size.
+Runtime remains responsible for producing the digest for new inputs.
+
+Each required base, checkpoint, range, patch and input upsert must affect
+one row. The tests inject both an aborted write and a silently skipped
+row. Failure after archive eviction and reservation debit restores the
+prior verified prefix, archived generation and both roots' balances.
+The installer cannot use replacement headroom to fund the first inputs.
+
 Usage, session information and command inventories occupy stream positions
 but do not count as conversation entities. The last root state is returned
 separately as historical evidence, including background references. It
