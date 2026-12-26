@@ -610,6 +610,39 @@ block order and tool states against the original client trace. This reader
 has no live subscription, dispatch or retry authority. Ordinary resume,
 journal retention, coordination receipts and the capture loop are unchanged.
 
+### Comparing a replacement host with a saved dialogue
+
+[ObserveReplacementAsync](../src/Gorynych.Service/AgentHost.NativeHandoff.cs)
+is a read-only experiment. A replacement writer can compare a saved idle
+root with no background references against a successful resume from start.
+The private host-state request uses `sampleResume` inside the existing
+`_meta` envelope. Its two response keys identify the retained replay and
+the suffix starting exactly at the root marker. Separate range checks bind
+both parts to the same connection, root and marker. Ordinary pulls and
+base installation cannot decode the pair. An older host can decline it.
+
+The comparison requires a native binding for every service input and
+compares message roles, IDs, order and individual text blocks. Adjacent
+chunks extend the preceding message without concatenating blocks.
+The saved history keeps its service IDs. The first delta starts just
+after the marker, including frames received before the resume response.
+A continuation supplies the preceding observation. The probe checks the
+attachment, saved digest, marker and previously observed suffix before
+returning just the additional rows. Each call rereads the bounded window.
+Callers must stop on refusal. Repeating an initial sample returns the full
+suffix again.
+
+[The scripted host test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeHandoff.cs)
+replaces the service and host on both adapter paths. It exercises ID and
+content changes, missing or reordered messages, block splits, eviction,
+a second resume and same-connection route replacement. The probe accepts
+only new agent text chunks and state with empty background after the
+marker. Tools, children, later user inputs and other unsupported events
+require separate evidence. Matching visible history cannot establish
+provider retention, service-only inputs since the saved prefix or a live
+publication frontier. The observation grants no authority to install a
+base, subscribe a client, retry an input or change the recovery checkpoint.
+
 ### Automatic checkpoints in the isolated writer
 
 [The experimental loop](../src/Gorynych.Service/AgentHost.NativeDialogue.cs)

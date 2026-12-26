@@ -54,6 +54,28 @@ internal static class NativeHostRead
     }
 
     // Never interpret a normal pull from an older host as a base.
+    // A diagnostic pair only. Neither half can be decoded as a normal pull or a base.
+    const string ReplayKey = "gorynych/nativeReplayProbe";
+    const string SuffixKey = "gorynych/nativeReplaySuffix";
+    const long ReplayDomain = -2;
+
+    internal sealed record ResumeSample(NativeIngress.ReplaySlice Replay, NativeIngress.Cursor Next,
+        IReadOnlyList<NativeSessionUpdate> Tail);
+
+    internal static async Task<ResumeSample?> SampleAsync(AgentHost host, HostLink link, string root,
+        CancellationToken ct)
+    {
+        if (link.NativeConnectionId is not Guid source || host.RouteOf(root) != link) return null;
+        var result = await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostState,
+            Envelope(new() { ["root"] = root, ["sampleResume"] = true }), ct);
+        if (host.RouteOf(root) != link ||
+            Decode(result, root, null, ReplayKey) is not { Proof: not null, Updates.Count: > 0 } replay ||
+            replay.Next.Connection != source || replay.Updates.Any(r => !r.History || r.SessionId != root) ||
+            Decode(result, root, replay.Next, SuffixKey) is not { Proof: not null } suffix ||
+            suffix.Updates.Any(r => r.History || r.SessionId != root)) return null;
+        return new(new(replay.Next, replay.Updates), suffix.Next, suffix.Updates);
+    }
+
     const string BaseKey = "gorynych/nativeBase";
 
     internal static async Task<NativeIngress.HostCut?> CaptureAsync(AgentHost host, HostLink link,
@@ -80,6 +102,20 @@ internal static class NativeHostRead
 
     internal static JsonObject Reply(NativeIngress ingress, string root, JsonObject request, Action<string>? log = null)
     {
+        if (request.TryGetPropertyValue("sampleResume", out var sample))
+        {
+            if (request.Count != 2 || sample is not JsonValue option ||
+                !option.TryGetValue<bool>(out var enabledSample) || !enabledSample ||
+                ingress.ReadReplay(root) is not { } replay ||
+                ingress.InspectResume(root) != NativeIngress.ResumeCoverage.RootProjection) return new();
+            var tail = ingress.Read(root, replay.End);
+            if (tail.Gap || tail.DiagnosticAfter != replay.End.Position) return new();
+            var pair = Encode(new(replay.End, false, replay.History)
+                { Proof = NativeRangeProof.Create(ReplayDomain, replay.End, replay.History) }, ReplayKey);
+            pair["_meta"]![SuffixKey] = Payload(tail with { DiagnosticAfter = null,
+                Proof = NativeRangeProof.Create(replay.End.Position, tail.Next, tail.Updates) }, clone: false);
+            return pair;
+        }
         if (request.TryGetPropertyValue("capture", out var capture))
         {
             if (capture is not JsonValue flag || !flag.TryGetValue<bool>(out var enabled) || !enabled ||
@@ -110,12 +146,15 @@ internal static class NativeHostRead
         return Encode(new(cut.End, false, cut.Rows) { Proof = cut.Proof }, BaseKey);
     }
 
-    static JsonObject Encode(NativeIngress.Batch batch, string key)
+    static JsonObject Encode(NativeIngress.Batch batch, string key) =>
+        Envelope(Payload(batch, clone: key == BaseKey), key);
+
+    static JsonObject Payload(NativeIngress.Batch batch, bool clone)
     {
         var payload = new JsonObject
         {
             ["root"] = batch.Next.Root, ["connection"] = batch.Next.Connection.ToString("D"),
-            ["position"] = batch.Next.Position, ["gap"] = batch.Gap, ["rows"] = EncodeRows(batch, clone: key == BaseKey),
+            ["position"] = batch.Next.Position, ["gap"] = batch.Gap, ["rows"] = EncodeRows(batch, clone),
         };
         if (batch.Proof is { } proof)
             payload["rangeV1"] = new JsonObject
@@ -124,7 +163,7 @@ internal static class NativeHostRead
             };
         if (batch.DiagnosticAfter is long start) payload["diagnosticAfter"] = start;
         if (batch.ResumePending && batch.Gap) payload["resumePending"] = true;
-        return Envelope(payload, key);
+        return payload;
     }
 
     internal static JsonArray EncodeRows(NativeIngress.Batch batch, bool clone = false)
@@ -151,7 +190,7 @@ internal static class NativeHostRead
             !number.TryGetValue<long>(out var position) || position < 0 ||
             payload["gap"] is not JsonValue flag || !flag.TryGetValue<bool>(out var gap) ||
             payload["rows"] is not JsonArray rows) return null;
-        if (key == BaseKey && (payload.ContainsKey("diagnosticAfter") || payload.ContainsKey("resumePending")))
+        if (key != Key && (payload.ContainsKey("diagnosticAfter") || payload.ContainsKey("resumePending")))
             return null;
         var next = new NativeIngress.Cursor(connection, root, position);
         long? start = null;
@@ -189,7 +228,7 @@ internal static class NativeHostRead
         {
             if (start != null || evidence is not JsonObject fields ||
                 fields["after"] is not JsonValue lower || !lower.TryGetValue<long>(out var from) ||
-                from != (key == BaseKey ? NativeRangeProof.Base : after?.Position ?? 0) ||
+                from != (key == ReplayKey ? ReplayDomain : key == BaseKey ? NativeRangeProof.Base : after?.Position ?? 0) ||
                 fields["count"] is not JsonValue size || !size.TryGetValue<int>(out var count) ||
                 count != updates.Count) return null;
             proof = NativeRangeProof.Create(from, next, updates);
