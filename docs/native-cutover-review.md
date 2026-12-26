@@ -66,6 +66,59 @@ handoff. The scripted tool-reordered case changes only relative order.
 A future reader needs evidence for the original order or must keep the
 journal fallback. Do not equate terminal completion with message ordering.
 
+### Where Codex loses the live order
+
+The following read-only checks used codex-cli 0.180.0 and the installed
+codex-acp 2.17.0-gorynych.1 bundle. All three stopped fixtures were
+single-turn, single-root paginated threads. Two hosts were stopped after
+settlement and one while the command was still listed. No new turn was
+requested. These are measurements of those fixtures, not a general
+ordering guarantee.
+
+| First host at shutdown | Command start before Steer | Command end after final message | Stored outcome |
+| --- | ---: | ---: | --- |
+| Settled | 776 ms | 1,532 ms | completed, exit 0 |
+| Settled | 767 ms | 2,048 ms | completed, exit 0 |
+| Still listed | 739 ms | 416 ms | failed, exit -1 |
+
+1. The original host saw the command in progress before the Steer. In
+   each Codex rollout, the first record with that exact execution ID
+   was the completed CommandExecution item at zero-based ordinal 27,
+   after Steer (21), the final agent message (22) and task completion
+   (26). The earlier custom tool wrapper used a different ID. Its text
+   is not a join key for the execution.
+2. In a read-only query of thread_history_1.sqlite, thread_items ordered
+   by rollout_ordinal gave 13, 14, 21, 22, 27. The command occupied one
+   row at 27. Its started_at_ms preceded Steer. Its completed_at_ms
+   followed the final message. The table is an implementation detail,
+   unsuitable as a Runtime dependency.
+3. On a separate app-server connection, read thread/read, then
+   thread/items/list ascending with limit 100. Verify the last entry
+   against a descending one-item read and require no next page for this
+   fixture. Compare with thread/turns/list ascending with itemsView=full.
+   Both returned the same five items in SQLite order. This checked
+   stopped threads without repeating thread/resume. Compare the user
+   clientId with the stored NativeId, and agent and command IDs with the
+   corresponding ACP IDs. All five matched the recorded ACP resume in
+   order, including command status and terminal exit via the tool's
+   terminal reference. In the interrupted run the original host only
+   witnessed in_progress. The later failed result was already in Codex.
+4. The pinned [history reader](https://github.com/Phoenix-/codex-acp/blob/8128d321da63420705901fe37df0643ffb626252/src/CodexAppServerClient.ts#L792-L827)
+   walks ascending pages up to a captured last item. Both item and entry
+   carried matching start and completion times here. The
+   [entry timestamps](https://github.com/Phoenix-/codex-acp/blob/8128d321da63420705901fe37df0643ffb626252/src/app-server/v2/ThreadItemEntry.ts)
+   are nullable. The [replay loop](https://github.com/Phoenix-/codex-acp/blob/8128d321da63420705901fe37df0643ffb626252/src/CodexAcpServer.ts#L5192-L5240)
+   emits updates for one item together. [CommandReporter.history](https://github.com/Phoenix-/codex-acp/blob/8128d321da63420705901fe37df0643ffb626252/src/tool-calls/reporters/CommandReporter.ts#L156-L186)
+   takes the start report's status from that stored item. A completed
+   item therefore does not replay the earlier in-progress transition.
+
+The ordering difference is present before ACP conversion. Sorting whole
+items by start time would move the result ahead of Steer as well.
+Timestamps can corroborate an interval but cannot prove intermediate
+terminal patches, output order or cursor boundaries. Keep the saved live
+sequence for display and the strict refusal for native handoff. A future
+comparison of final outcomes must be separate from replay authorization.
+
 ### Independent offline check
 
 Run the [Python probe](../tools/Gorynych.JournalProbe/check-native-follow.py)
