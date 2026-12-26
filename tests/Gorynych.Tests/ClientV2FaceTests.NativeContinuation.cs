@@ -55,6 +55,12 @@ public sealed partial class ClientV2FaceTests
         }
 
         Assert.IsNull(store.ReadContinuation(scope));
+        var child = new NativeSessionUpdate("child", scope.Root, new JsonObject
+        {
+            ["sessionUpdate"] = "state_update", ["state"] = "running"
+        }) { ForegroundInterval = Guid.NewGuid() };
+        var childOnly = Sample(4, null, child) with { CurrentState = child.Update };
+        Assert.AreEqual(NativeCommitResult.Conflict, store.CommitContinuation(scope, childOnly));
         var first = Sample(5, null, idle, Chunk("a"));
         var more = Sample(6, first, idle, Chunk("a"), Chunk("a"));
         Assert.AreEqual(NativeCommitResult.Gap, store.CommitContinuation(scope, more));
@@ -99,10 +105,21 @@ public sealed partial class ClientV2FaceTests
         Reject(fresh with { PreviousPrefix = empty.Prefix with { Count = 2 } });
         Reject(empty with { PreviousPrefix = more.Prefix with { Digest = "wrong" } });
         Check(10, 3);
+        Assert.IsNotNull(other.ReadContinuation(scope, empty));
+        Assert.IsNull(other.ReadContinuation(scope, more));
+        void Miss(Observation sample) => Assert.IsNull(other.ReadContinuation(scope, sample));
+        Miss(empty with { Previous = previous with { Digest = "stale" } });
+        Miss(empty with { Previous = previous with { Checkpoint = marker } });
+        Miss(empty with { Marker = marker with { Position = 2 } });
+        Miss(empty with { Next = more.Next });
+        Miss(empty with { Next = empty.Next with { Connection = Guid.NewGuid() } });
+        Miss(empty with { Prefix = more.Prefix });
+        Miss(empty with { CurrentState = new JsonObject() });
         Sql("UPDATE native_dialogue_v1 SET digest='changed'");
         Assert.AreEqual(previous.Checkpoint, store.ReadCheckpoint(scope));
         Assert.AreEqual(NativeCommitResult.Conflict, store.CommitContinuation(scope, empty));
         Assert.IsNull(store.ReadContinuation(scope));
+        Miss(empty);
         using (var db = StorageDatabase.Open(path))
         using (var restore = db.CreateCommand())
         {
@@ -120,13 +137,44 @@ public sealed partial class ClientV2FaceTests
         {
             Previous = previous with { Digest = "obsolete" }
         }));
+        Miss(empty);
+        Miss(full); // The new route has not revalidated the stored suffix yet.
         Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, full));
+        Assert.IsNotNull(other.ReadContinuation(scope, full));
+        Miss(empty);
         var growth = fresh with { Attachment = renewed.Token };
         Assert.AreEqual(NativeCommitResult.Committed, other.CommitContinuation(scope, growth));
         Assert.AreEqual(NativeCommitResult.Unchanged, store.CommitContinuation(scope, growth));
-        Assert.AreEqual(NativeCommitResult.Committed, store.ChangeRoute(new(scope, renewed.Token, null)));
-        Assert.AreEqual(NativeCommitResult.Conflict, store.CommitContinuation(scope, growth));
         Check(11, 4);
+        Miss(full);
+
+        // Only live child rows routed through this root can follow the cut.
+        Observation WithChild(NativeSessionUpdate row) =>
+            Sample(12, growth, idle, Chunk("a"), Chunk("a"), Chunk("a"), row) with { Attachment = renewed.Token };
+        Reject(WithChild(child with { OwnerSessionId = null }));
+        Reject(WithChild(child with { OwnerSessionId = "other" }));
+        Reject(WithChild(child with { SessionId = scope.Root }));
+        Reject(WithChild(child with { History = true }));
+        Reject(WithChild(child with { Update = new JsonObject { ["sessionUpdate"] = "replay_complete" } }));
+        Reject(WithChild(child) with { CurrentState = child.Update });
+        var nested = WithChild(child);
+        Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, nested));
+        Miss(growth);
+        var cold = BudgetStore(path).ReadContinuation(scope, nested)!;
+        Assert.AreEqual("child", cold.Rows[^1].SessionId);
+        Assert.AreEqual(scope.Root, cold.Rows[^1].OwnerSessionId);
+        Assert.AreEqual(child.ForegroundInterval, cold.Rows[^1].ForegroundInterval);
+        Assert.IsTrue(JsonNode.DeepEquals(child.Update, cold.Rows[^1].Update));
+        Assert.IsTrue(JsonNode.DeepEquals(idle.Update, cold.LastState));
+        // A valid attachment alone cannot bless damaged stored child rows.
+        Sql("UPDATE native_continuations SET suffix=replace(suffix,'running','invalid')");
+        Miss(nested);
+        Sql("UPDATE native_continuations SET suffix=replace(suffix,'invalid','running')");
+        Assert.IsNotNull(other.ReadContinuation(scope, nested));
+        Assert.AreEqual(NativeCommitResult.Committed, store.ChangeRoute(new(scope, renewed.Token, null)));
+        Assert.AreEqual(NativeCommitResult.Conflict, store.CommitContinuation(scope, nested));
+        Miss(nested);
+        Assert.AreEqual(nested.Next, other.ReadContinuation(scope)!.End);
         Sql("UPDATE native_continuations SET suffix=replace(suffix,'late','fake')");
         Assert.IsNull(BudgetStore(path).ReadContinuation(scope));
         Assert.AreEqual(previous.Digest, SessionFeed.ReadDialogue(scope, BudgetStore(path))!.Digest);

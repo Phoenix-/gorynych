@@ -14,7 +14,7 @@ internal sealed partial class SqliteNativeIngressStore
     internal sealed record HistoricalContinuation(SessionFeed.HistoricalDialogue Previous,
         Cursor Marker, Cursor End, IReadOnlyList<NativeSessionUpdate> Rows, JsonObject LastState);
 
-    sealed record SavedSuffix(Guid Attachment, Cursor Marker, NativeIngress.Batch Batch);
+    sealed record SavedSuffix(Guid Attachment, Cursor Marker, NativeIngress.Batch Batch, JsonObject RootState);
 
     static SavedSuffix? LoadSuffix(SqliteCommand cmd, Cursor previous, string digest)
     {
@@ -34,9 +34,9 @@ internal sealed partial class SqliteNativeIngressStore
             throw new InvalidDataException("Invalid continuation binding");
         var marker = new Cursor(connection, previous.Root, row.GetInt64(5));
         var batch = NativeHostRead.DecodeSuffix(JsonNode.Parse(row.GetString(6)), marker);
-        if (batch?.Proof == null || LastState(batch.Updates, previous.Root) == null)
+        if (batch?.Proof == null || LastState(batch.Updates, previous.Root) is not { } state)
             throw new InvalidDataException("Invalid continuation suffix");
-        return new(attachment, marker, batch);
+        return new(attachment, marker, batch, state);
     }
 
     static JsonObject? LastState(IReadOnlyList<NativeSessionUpdate> rows, string root)
@@ -44,25 +44,38 @@ internal sealed partial class SqliteNativeIngressStore
         JsonObject? last = null;
         foreach (var row in rows)
         {
-            if (row.OwnerSessionId != null || row.SessionId != root || row.History) return null;
-            if (UpdateMetadata.Text(row.Update["sessionUpdate"]) is not { Length: > 0 } kind) return null;
-            if (kind == "state_update") last = row.Update;
+            bool isRoot = row.SessionId == root;
+            if (row.History || string.IsNullOrWhiteSpace(row.SessionId) ||
+                row.OwnerSessionId != (isRoot ? null : root)) return null;
+            var kind = UpdateMetadata.Text(row.Update["sessionUpdate"]);
+            if (string.IsNullOrWhiteSpace(kind) || kind == "replay_complete") return null;
+            if (isRoot && kind == "state_update") last = row.Update;
         }
         return last;
     }
 
-    internal HistoricalContinuation? ReadContinuation(NativeScope scope)
+    internal HistoricalContinuation? ReadContinuation(NativeScope scope) => ReadSaved(scope, null);
+
+    // Check an observation at the SQLite snapshot only. Runtime must still
+    // fence the live route and publication frontier at registration.
+    internal HistoricalContinuation? ReadContinuation(NativeScope scope, Observation expected) =>
+        ReadSaved(scope, expected ?? throw new ArgumentNullException(nameof(expected)));
+
+    HistoricalContinuation? ReadSaved(NativeScope scope, Observation? expected)
     {
         try
         {
             using var db = StorageDatabase.OpenReadOnly(path);
             using var tx = db.BeginTransaction(deferred: true);
-            var view = ReadSnapshot(db, tx, scope, true, null, true, null);
+            var view = ReadSnapshot(db, tx, scope, true, expected?.Attachment, true, expected?.Next.Connection);
             if (SessionFeed.DecodeDialogue(scope, view) is not { } previous) return null;
             using var cmd = ScopedCommand(db, tx, scope);
             if (LoadSuffix(cmd, previous.Checkpoint, previous.Digest) is not { } old) return null;
-            return new(previous, old.Marker, old.Batch.Next, old.Batch.Updates,
-                LastState(old.Batch.Updates, scope.Root)!);
+            if (expected != null && (old.Attachment != expected.Attachment ||
+                previous.Checkpoint != expected.Previous.Checkpoint || previous.Digest != expected.Previous.Digest ||
+                old.Marker != expected.Marker || old.Batch.Next != expected.Next || old.Batch.Proof != expected.Prefix ||
+                !JsonNode.DeepEquals(old.RootState, expected.CurrentState))) return null;
+            return new(previous, old.Marker, old.Batch.Next, old.Batch.Updates, old.RootState);
         }
         catch (Exception e) when (e is InvalidDataException or JsonException) { return null; }
         catch (SqliteException e) { throw new IOException("Cannot read native continuation", e); }

@@ -136,7 +136,25 @@ require separate reconciliation. No implicit reset is available.
 
 `ReadContinuation` verifies the predecessor and the saved suffix together
 in one read transaction, including after revocation. A failed verification
-yields no continuation. The observation grants no recovery, dispatch or
+yields no continuation.
+
+The overload taking a Runtime observation also checks the active route
+token and connection, the token saved with the suffix, the predecessor
+checkpoint and input digest, the marker, end, full range proof and root
+state. It returns rows from SQLite. A new attachment over the same
+connection must first commit a verified full sample. A stale observation
+fails even when only the end changed in an empty advance.
+
+The suffix accepts live root rows without an owner and live child rows
+owned by the root. Preserve their order and foreground intervals. Only
+root state updates determine the last root state. Reject replay markers,
+history and inconsistent owner IDs. Runtime verifies child announcements,
+tool links and the historical overlap separately.
+
+A matching snapshot establishes agreement at read time only. Before
+registering a live tail, Runtime still needs to check the route and the
+publication boundary, including service inputs that may leave the native
+cursor unchanged. The observation grants no recovery, dispatch or
 publication authority. It cannot certify missing service inputs or let a
 reader skip a lost replay window. Runtime activation remains separate.
 
