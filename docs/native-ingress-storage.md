@@ -166,6 +166,9 @@ rollback, stale samples, lost replies, repeated chunks and cold reads.
 
 ### Checking publication after replacement
 
+See the [cutover review](native-cutover-review.md) for live coverage,
+independent cold-copy checks and remaining restrictions.
+
 The diagnostic `NativeWriter.ProbeContinuationAsync` reads the bound
 continuation before entering the feed gate. Under the gate it checks the
 current writer, route, RPC and exact published cursor. It registers no

@@ -9,7 +9,8 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
-    sealed class DialogueProcess(string entry, string cwd, string name = "claude-acp", NativeIngress? ingress = null) : IAgentAdapter
+    sealed class DialogueProcess(string entry, string cwd, string name = "claude-acp", NativeIngress? ingress = null,
+        Action<NativeSessionUpdate>? observe = null) : IAgentAdapter
     {
         public string Name => name;
         public string DisplayName => Name;
@@ -33,7 +34,7 @@ public sealed partial class ClientV2FaceTests
                     await exited;
                     process.Dispose();
                 });
-            return Task.FromResult(UpstreamV2Adapter.Project(native, Name, relaySteering: true, ingress: ingress));
+            return Task.FromResult(UpstreamV2Adapter.Project(native, Name, relaySteering: true, ingress: ingress, observeNative: observe));
         }
     }
 

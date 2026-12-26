@@ -87,7 +87,8 @@ public sealed partial class ClientV2FaceTests
                 default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
             }
         });
-        var adapter = new V2Upstream(agent, ingress: ingress);
+        var observed = new System.Collections.Concurrent.ConcurrentQueue<NativeSessionUpdate>();
+        var adapter = new V2Upstream(agent, observed.Enqueue, ingress: ingress);
         var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
         await using var service = new Conductor(new ConductorOptions
         {
@@ -171,6 +172,9 @@ public sealed partial class ClientV2FaceTests
             Assert.AreEqual(echo ? "native-steer" : null, cold.Inputs[1].NativeId);
             CollectionAssert.AreEqual(expected, DialogueSequence(cold.History.Select(x => x.Patch)));
 
+            if (scenario is "none" or "echo")
+                CheckColdDialogue(path, scope, cold.Checkpoint, observed.ToArray(), feed.Journal,
+                    observer.Rows.Take(before).ToArray());
             var data = store.ReadDialogueData(scope)!;
             var token = store.ReadRoute(scope)!.Value.Token;
             var different = data with { Digest = "different" };

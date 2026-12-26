@@ -6,6 +6,75 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
+    // The test owns a single fresh root and records the adapter callback independently of ingress.
+    // Compare the ordered patches before the replay projector can mask a loss.
+    static void CheckColdDialogue(string path, NativeScope scope, NativeIngress.Cursor end,
+        NativeSessionUpdate[] source,
+        SessionJournal journal, JsonObject[] live)
+    {
+        Assert.AreEqual(end.Position, (long)source.Length);
+        var copy = Path.Combine(TestDirs.New(), "cold.db");
+        using (var original = StorageDatabase.OpenReadOnly(path))
+        using (var target = StorageDatabase.Open(copy))
+            original.BackupDatabase(target);
+        var cold = new SqliteNativeIngressStore(copy);
+        var raw = cold.ReadVerifiedView(scope)!;
+        Assert.AreEqual(end, raw.Checkpoint);
+        static bool State(NativeSessionUpdate row) => (string?)row.Update["sessionUpdate"] == "state_update";
+        // A base collapses state only within the cut. Every tail state must survive.
+        var cut = checked((int)raw.Base!.End.Position);
+        var opening = source[..cut];
+        var expected = opening.Where(x => !State(x)).Append(opening.Last(State)).Concat(source[cut..]).ToArray();
+        var actual = raw.Base.Rows.Concat(raw.Tail).ToArray();
+        Assert.AreEqual(expected.Length, actual.Length);
+        for (int i = 0; i < expected.Length; i++)
+        {
+            Assert.AreEqual(expected[i].SessionId, actual[i].SessionId);
+            Assert.AreEqual(expected[i].OwnerSessionId, actual[i].OwnerSessionId);
+            Assert.AreEqual(expected[i].History, actual[i].History);
+            Assert.AreEqual(expected[i].ForegroundInterval, actual[i].ForegroundInterval);
+            Assert.IsTrue(JsonNode.DeepEquals(expected[i].Update, actual[i].Update), $"Native patch {i}");
+        }
+
+        var history = SessionFeed.ReadDialogue(scope, cold)!;
+        var replay = journal.CaptureReplay();
+        var entries = replay.Events(scope.Root).Where(x => x.IsInput).ToArray();
+        // The compatibility journal may combine adjacent chunks. Compare
+        // text by role in this single-root fixture, and check identity on
+        // the service inputs independently of chunk boundaries.
+        static string Text(IEnumerable<JsonObject> rows, string role) =>
+            string.Concat(rows.Where(x => (string?)x["sessionUpdate"] == role)
+                .Select(x => (string?)x["content"]?["text"]));
+        var legacy = replay.V1().OfType<JsonObject>().ToArray();
+        foreach (var role in new[] { "user_message_chunk", "agent_message_chunk", "agent_thought_chunk" })
+            Assert.IsTrue(Text(legacy, role) == Text(live, role), $"Journal text differs for {role}");
+        static string[] Tools(IEnumerable<JsonObject> rows) =>
+            rows.Where(x => (string?)x["sessionUpdate"] is "tool_call" or "tool_call_update")
+                .Select(x => (string)x["toolCallId"]!).Distinct(StringComparer.Ordinal).ToArray();
+        CollectionAssert.AreEqual(Tools(live), Tools(legacy));
+        Assert.IsTrue(history.History.All(x => x.Target == scope.Root));
+        Assert.HasCount(2, entries);
+        Assert.IsFalse(entries[0].IsSteeredInput);
+        Assert.IsTrue(entries[1].IsSteeredInput);
+        CollectionAssert.AreEqual(entries.Select(x => x.MessageId).ToArray(), history.Inputs.Select(x => x.Id).ToArray());
+        CollectionAssert.AreEqual(DialogueSequence(live), DialogueSequence(history.History.Select(x => x.Patch)));
+        Console.WriteLine($"{scope.Adapter}: native={source.Length}, base={raw.Base.Rows.Count}, " +
+            $"tail={raw.Tail.Count}, inputs={entries.Length}, history={history.History.Count}");
+
+        // Remove the independent service inputs without moving the native
+        // checkpoint. A verified graph alone must not authorize dialogue.
+        var damaged = Path.Combine(Path.GetDirectoryName(copy)!, "damaged.db");
+        using (var original = StorageDatabase.OpenReadOnly(copy))
+        using (var target = StorageDatabase.Open(damaged))
+        {
+            original.BackupDatabase(target);
+            StorageDatabase.Execute(target, "DELETE FROM native_dialogue_v1");
+        }
+        var missing = new SqliteNativeIngressStore(damaged);
+        Assert.AreEqual(end, missing.ReadVerifiedView(scope)!.Checkpoint);
+        Assert.IsNull(SessionFeed.ReadDialogue(scope, missing));
+    }
+
     [TestMethod, TestCategory("Live"), DoNotParallelize]
     [DataRow("claude-acp", "GORYNYCH_CLAUDE_PROCESSING_ENTRY")]
     [DataRow("codex-acp", "GORYNYCH_CODEX_DIALOGUE_ENTRY")]
@@ -18,7 +87,8 @@ public sealed partial class ClientV2FaceTests
         var ct = limit.Token;
         var cwd = TestDirs.New();
         var ingress = new NativeIngress(4096, 8 << 20, trackPublication: true);
-        var adapter = new DialogueProcess(Path.GetFullPath(entry), cwd, name, ingress);
+        var observed = new System.Collections.Concurrent.ConcurrentQueue<NativeSessionUpdate>();
+        var adapter = new DialogueProcess(Path.GetFullPath(entry), cwd, name, ingress, observed.Enqueue);
         var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
         await using var service = new Conductor(new ConductorOptions
         {
@@ -105,6 +175,8 @@ public sealed partial class ClientV2FaceTests
                     Assert.AreEqual("idle", (string?)view.RootState["state"]);
                     var background = wire.Rows.Last(r => r["background"] is JsonArray)["background"];
                     Assert.IsTrue(JsonNode.DeepEquals(background, view.RootState["background"]));
+                    CheckColdDialogue(path, scope, view.Checkpoint, observed.ToArray(),
+                        service.Feed(root).Journal, live.ToArray());
                     return;
                 }
                 await Task.Delay(100, ct);
