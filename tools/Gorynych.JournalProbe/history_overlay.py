@@ -151,6 +151,66 @@ def assemble(scope, replay, bindings):
             for row in replay]
 
 
+def identity(directory, transcript):
+    """Check the isolated Codex prompt/Steer/prompt fixture before any journal replacement."""
+    pairs = list(rows(directory / "pairs.jsonl"))
+    if [p["kind"] for p in pairs] != ["prompt", "steer", "prompt"]:
+        raise ValueError("unexpected input kinds")
+    scope, = {(p["adapter"], p["root"]) for p in pairs}
+    service = [p["service"] for p in pairs]
+    native = [p["native"] for p in pairs]
+    if scope[0] != "codex-acp" or any(not v for v in service + native) or any(
+            len(set(ids)) != 3 for ids in (service, native)):
+        raise ValueError("expected three distinct Codex IDs per side")
+
+    def chunks(stream):
+        return [(r["messageId"], r["content"]["text"]) for r in stream
+                if r["sessionUpdate"] == "user_message_chunk"]
+
+    live = chunks(rows(directory / "live.jsonl"))
+    texts = [text for _, text in live]
+    if [key for key, _ in live] != service or not texts[1] or texts[1] != texts[2]:
+        raise ValueError("expected identical Steer and prompt with distinct service IDs")
+    expected = list(zip(native, texts))
+    if chunks(rows(directory / "source.jsonl")) != expected:
+        raise ValueError("live native inputs disagree")
+    completed = []
+    roots = set()
+    for row in rows(transcript):
+        data = row.get("payload") or {}
+        if row["type"] == "session_meta":
+            roots.add(data["id"])
+        if row["type"] == "event_msg" and data.get("type") == "item_completed":
+            item = data["item"]
+            if item["type"] == "UserMessage":
+                completed.append(item.get("client_id"))
+    if roots != {scope[1]} or completed != native:
+        raise ValueError("unexpected Codex session or completed client IDs")
+
+    receipt_file, = (directory / "journal").glob("*.prompt-receipts.json")
+    receipt, = json.loads(receipt_file.read_text(encoding="utf-8-sig")).values()
+    target = receipt["native"]
+    partial = [((target["adapter"], target["sessionId"]), receipt["messageId"], target["messageId"])]
+    full = [(scope, s, n) for s, n in zip(service, native)]
+    if receipt["state"] != "Handed" or partial != full[1:2]:
+        raise ValueError("unexpected Steer receipt")
+    counts = {}
+    for i in (1, 2):
+        history = list(rows(directory / f"cold-{i}.jsonl"))
+        if chunks(history) != expected or chunks(rows(directory / f"client-{i}.jsonl")) != expected:
+            raise ValueError("cold inputs disagree")
+        for label, evidence, want in [
+                ("full", full, service), ("receipt", partial, [None, service[1], None]),
+                ("empty", [], [None] * 3),
+                ("ambiguous", full + [(scope, service[1], native[2])], [service[0], None, None])]:
+            view = assemble(scope, history, evidence)
+            actual = [link for row, link in view if row["sessionUpdate"] == "user_message"]
+            if actual != want or [row for row, _ in view] != history:
+                raise ValueError(f"invalid {label} overlay on pass {i}")
+            counts[label] = sum(map(bool, actual))
+    return counts
+
+
 def experiment(directory):
     # Offline, quiescent copy of the Codex three-turn experiment.
     from contextlib import closing
@@ -187,7 +247,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
     for method, paths in [(inventory, ["directory"]), (compare, ["native", "replay", "journal"]),
-                          (experiment, ["directory"])]:
+                          (experiment, ["directory"]), (identity, ["directory", "transcript"])]:
         cmd = commands.add_parser(method.__name__)
         cmd.set_defaults(run=method)
         for path in paths:

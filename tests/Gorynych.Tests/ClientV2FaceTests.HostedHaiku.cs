@@ -10,7 +10,8 @@ namespace Gorynych.Tests;
 public sealed partial class ClientV2FaceTests
 {
     sealed class DialogueProcess(string entry, string cwd, string name = "claude-acp", NativeIngress? ingress = null,
-        Action<NativeSessionUpdate>? observe = null) : IAgentAdapter
+        Action<NativeSessionUpdate>? observe = null, Action<NativePromptBinding>? binding = null,
+        System.Collections.Concurrent.ConcurrentQueue<string>? replayCalls = null) : IAgentAdapter
     {
         public string Name => name;
         public string DisplayName => Name;
@@ -26,7 +27,9 @@ public sealed partial class ClientV2FaceTests
             var process = Process.Start(start)!;
             var exited = process.WaitForExitAsync();
             int stopping = 0;
-            var native = new AgentInstance(process.StandardOutput.BaseStream, process.StandardInput.BaseStream,
+            var output = process.StandardInput.BaseStream;
+            var native = new AgentInstance(process.StandardOutput.BaseStream,
+                replayCalls == null ? output : new ReplayOutput(output, replayCalls),
                 exited, async () =>
                 {
                     if (Interlocked.Exchange(ref stopping, 1) != 0) return;
@@ -34,7 +37,7 @@ public sealed partial class ClientV2FaceTests
                     await exited;
                     process.Dispose();
                 });
-            return Task.FromResult(UpstreamV2Adapter.Project(native, Name, relaySteering: true, ingress: ingress, observeNative: observe));
+            return Task.FromResult(UpstreamV2Adapter.Project(native, Name, relaySteering: true, ingress: ingress, observeNative: observe, observeBinding: binding));
         }
     }
 

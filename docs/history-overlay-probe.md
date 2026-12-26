@@ -94,3 +94,44 @@ not restoration of tool chronology, pending work or turn ends.
 Next compare isolated real resumes for both long transcripts against
 these historical reads. Check repeated opens, changed IDs and service
 inputs independently before choosing which aliases need durable storage.
+
+## Identity before journal replacement
+
+NativeInputIdentityLive is an opt-in ACP v2 test on a new root. Set
+GORYNYCH_LIVE=1 and GORYNYCH_CODEX_DIALOGUE_ENTRY or
+GORYNYCH_CLAUDE_PROCESSING_ENTRY to the corresponding adapter entry.
+Use the same native executable as the service (CLAUDE_CODE_EXECUTABLE
+for an SDK install without a bundled CLI). Capture test stdout with
+--report-trx to find the directory. Keep traces local.
+
+The first prompt requests one five-second sleep. While the tool runs,
+the test submits a Steer. After settlement it sends the identical text
+as an ordinary prompt. The harness records the acknowledged prompt IDs
+and the insertion result, then checks the service IDs against the warm
+journal before reopening. Each of two independent copies keeps the
+session database and receipt, clears host ownership and positions,
+and starts without transcript files, capture or client cursor. A test
+stream logs RPC method names and blocks prompt and steering writes.
+
+On Codex 2.17.0-gorynych.1 the three service IDs differed from all three
+adapter IDs. The latter matched the completed UserMessage client_id
+fields in the original rollout in order. Both cold clients received
+those same three adapter IDs. The two identical texts retained distinct
+IDs. Each restart issued initialize, _session/read and session/resume
+only. A prior trimmed journal matching 64 of 64 user IDs cannot establish
+that service IDs survived from initial submission.
+
+Run the offline check on the stopped test directory and its own native
+rollout. It assumes this small single-incarnation fixture with one text
+chunk per user input. The evidence file is test instrumentation.
+
+    python tools/Gorynych.JournalProbe/history_overlay.py identity DIRECTORY ROLLOUT_JSONL
+
+On each pass the complete observations recovered three service aliases,
+the independent receipt alone recovered the Steer, and the empty set
+recovered none. Giving the Steer a second contradictory target left
+only the first prompt mapped. All four views preserved native events.
+The offline check does not change client output or establish consumption.
+
+The installed Claude adapter 0.119.2-gorynych.2 reported -32000
+(expired login) before tool use. The Claude live case remains unverified.
