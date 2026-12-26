@@ -187,3 +187,43 @@ A second client sees the same ID from the retained journal. This is a
 journal-backed reopen. Without an adapter event, an alias cannot recover
 the body after eviction. Keep the original acceptance boundary and
 preserve such entries separately before considering cache removal.
+
+## Alternative acceptance point for a transit prompt
+
+TransitPromptAcceptance exercises a different policy for one unkeyed
+ACP v2 text prompt on a dedicated connection. It keeps the installed
+adapter contract. Only a successful response to this request with a
+nonblank messageId proves insertion. The transport forwards the session
+and text without supplying a public message ID. The adapter ID is used
+for the journal, the attached viewer, the response and journal replay.
+
+The test connects an isolated request handler to a scripted ACP v2
+adapter over two JSON-RPC links. It uses the service's ForwardGate,
+SessionFeed.PublishV2PromptAsync, journal and two real ACP v2 viewers.
+The request handler runs only in the test assembly. It bypasses the
+ordinary Conductor.PromptV2Async and adapter host compatibility path.
+Run the ten cases with the filter FullyQualifiedName~TransitPromptAcceptance.
+
+| Event | Observed outcome |
+| --- | --- |
+| Cancel while waiting for dispatch | Request cancelled, zero adapter prompts, no public input |
+| Cancel in flight, then successful insertion response | Cancel forwarded, confirmed ID retained |
+| Cancel after insertion response but before publication | Same confirmed ID published once |
+| User echo before or after response | No early publication or duplicate input |
+| Adapter response lost after echo | Uncertain outcome, no public ID or automatic retry |
+| Only injected or blank ID in response | No insertion acknowledgement |
+| Caller disconnect after acceptance, before or after journal write | Viewer and journal replay retain one confirmed input |
+
+The barriers separate adapter acceptance, journal publication and the
+caller reply. The dispatch decision and cancellation share a lock. Once
+dispatch is admitted, the write precedes a forwarded session/cancel.
+A caller disconnect cannot cancel completion of the accepted operation.
+
+The single-use handler observes only user echoes. It does not sequence
+early agent output, terminal updates or concurrent producers, handle
+a service crash between acceptance and persistence, or reconcile an
+unknown result on cold resume. Journal replay here uses the retained
+journal. Before changing the real path, carry the insertion response
+through the host independently of turn completion and verify ordering
+against early output and route changes. Keyed requests, local commands,
+queued work and Coordination keep their own acceptance rules.
