@@ -67,6 +67,7 @@ public sealed class NativeHybridPrefixTests
         Assert.AreEqual(2, two.Turns.Length);
         Assert.AreNotEqual(one.Digest, two.Digest);
 
+        CheckWarmWriter(path, scope, two, route.Token);
         CheckSegments(directory, path, scope, two, route.Token);
 
         // Equal user and assistant text is valid on successive turns. Identity
@@ -110,6 +111,46 @@ public sealed class NativeHybridPrefixTests
                 StorageDatabase.Execute(db, sql);
             }
             Assert.IsNull(new SqliteNativeIngressStore(damaged).ReadHybridPrefix(scope), sql);
+        }
+    }
+
+    static void CheckWarmWriter(string original, NativeScope scope, HybridPrefix two, Guid token)
+    {
+        foreach (var sql in new[]
+        {
+            "UPDATE native_hybrid_turns SET payload=zeroblob(length(payload)) WHERE ordinal=1",
+            "DELETE FROM native_hybrid_turns WHERE ordinal=4",
+            "UPDATE native_hybrid_heads SET digest='other'"
+        })
+        {
+            var path = Path.Combine(TestDirs.New(), "copy.db");
+            using (var source = StorageDatabase.OpenReadOnly(original))
+            using (var target = StorageDatabase.Open(path)) source.BackupDatabase(target);
+            var store = new SqliteNativeIngressStore(path);
+            var third = Repeat(two.Turns[^1], 3);
+            Assert.AreEqual(NativeCommitResult.Committed, store.AppendHybrid(scope, token, two.Preview, two.Digest, third));
+            var digest = store.ReadHybridPrefix(scope)!.Digest;
+            var fourth = Repeat(third, 4);
+            NativeCommitResult Append() => store.AppendHybrid(scope, token, two.Preview, digest, fourth);
+            void Execute(string command)
+            {
+                using var db = StorageDatabase.Open(path);
+                StorageDatabase.Execute(db, command);
+            }
+
+            // Roll back after validating the next IDs. A failed append must
+            // neither poison the cached identities nor advance the writer.
+            Execute("CREATE TRIGGER reject BEFORE UPDATE ON native_hybrid_heads BEGIN SELECT RAISE(ABORT,'fault'); END;");
+            Assert.ThrowsExactly<IOException>(() => Append());
+            Execute("DROP TRIGGER reject");
+            Assert.AreEqual(digest, store.ReadHybridPrefix(scope)!.Digest);
+            Assert.AreEqual(NativeCommitResult.Committed, Append());
+            var current = store.ReadHybridPrefix(scope)!;
+            var fifth = Repeat(fourth, 5);
+            Execute(sql);
+            Assert.ThrowsExactly<InvalidDataException>(() =>
+                store.AppendHybrid(scope, token, two.Preview, current.Digest, fifth));
+            Assert.IsNull(store.ReadHybridPrefix(scope));
         }
     }
 
@@ -179,7 +220,7 @@ public sealed class NativeHybridPrefixTests
         Assert.AreEqual(current.Digest, Open().ReadHybridPrefix(scope)!.Digest);
     }
 
-    static HybridTurn Repeat(HybridTurn prior, int index)
+    internal static HybridTurn Repeat(HybridTurn prior, int index)
     {
         var binding = (prior.Binding.Connection, Service: $"service-{index}", Native: $"native-{index}");
         JsonObject Copy(JsonObject row, string input)

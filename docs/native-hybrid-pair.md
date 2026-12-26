@@ -123,3 +123,68 @@ checked all three without sending another prompt. The offline check
 matched ten messages across two recording segments. Native resume still
 placed the tool later and displayed the command differently. The saved
 publication order remains necessary.
+
+## Append cost on a warm writer
+
+An ordinary append can reuse verified identities for one scope per store
+instance. The hint keeps only IDs, cursors and hashes. The transaction still
+checks the route, predecessor, preview, head, ordered positions and hash of
+every stored row. A miss, a retry, a new segment or a new store instance
+takes the full decode path. Historical reads always decode all rows.
+The hint is published after commit and bounded to 4096 turns with IDs of
+at most 256 characters. These limits only govern caching.
+
+Run MeasureHybridPrefix in Release with GORYNYCH_PREFIX_BENCH=1 and
+GORYNYCH_HYBRID_RESTART_COPY pointing to a stopped two-turn fixture.
+Use --report-trx to collect stdout. The benchmark copies the SQLite file,
+replays two captured Codex turns and repeats the second with fresh IDs.
+One variant adds 16384 ASCII bytes to every answer from turn three.
+Both source and wire retain the extra text. One writer appends and then
+reads the entire prefix after each turn. The median covers the last 15
+operations ending at each reported length. Allocations are current-thread
+managed allocations during append, not resident memory. Database size is
+page count times page size, including pre-existing tables and excluding WAL.
+
+One local Windows run before and after the change, at 256 turns, gave
+the following observations. Treat these as workload examples, not latency
+targets. No provider, network or simultaneous writers were involved.
+
+| Additional bytes per answer | SQLite bytes | Append ms before / after | Allocated MB before / after | Full read ms after |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 1,765,376 | 28.57 / 9.41 | 13.49 / 1.74 | 25.32 |
+| 16,384 | 10,088,448 | 57.47 / 22.42 | 29.68 / 9.86 | 36.72 |
+
+Append still scales with stored bytes. Repeated host changes also store
+additional full samples. This does not establish a bound for production.
+
+## Runtime cost on a long scripted dialogue
+
+Run NativeHybridRuntimeBenchmark alone in Release with
+GORYNYCH_RUNTIME_BENCH=1 and --report-trx. No provider is needed.
+The scripted host resumes after a tool call and Steer. The first new
+turn arrives during the join. The remaining 255 turns use the joined
+client. Each answer has 16 KiB of ASCII text. The ingress window is
+4096 events and 8 MiB. The test reopens SQLite and checks the ordered
+service IDs against all 256 prompt responses.
+
+The timer covers AppendTurnAsync, including host RPC, validation,
+SQLite append and full readback. It excludes prompt generation. Managed
+bytes are process-wide allocations across the asynchronous operation.
+Each run reports the upper median over the last 32 turns at each
+checkpoint. The table gives the median of three runs per version on
+one Windows machine, comparing the storage implementation from 2508293
+with 763d02e under the same test. Run order was old/new/new/old/old/new.
+
+| Turns | Runtime ms before / after | Allocated MB before / after |
+| ---: | ---: | ---: |
+| 64 | 46.45 / 39.81 | 27.83 / 26.00 |
+| 128 | 44.66 / 45.51 | 61.24 / 55.65 |
+| 192 | 66.08 / 58.17 | 104.04 / 95.28 |
+| 256 | 85.59 / 79.91 | 129.72 / 117.41 |
+
+At 256 turns the three times ranged from 84.47 to 96.66 ms before
+and 75.89 to 172.81 ms after. The allocation reduction was consistent.
+The timing ranges overlap, so the data cannot establish a reliable
+latency improvement. Runtime still requests the whole resume sample
+and rereads the full saved prefix after each commit. The SQLite results
+above cover only a portion of that work.

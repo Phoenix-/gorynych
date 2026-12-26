@@ -84,6 +84,14 @@ public sealed partial class ClientV2FaceTests
         Assert.IsFalse(NativeHybridPreview.Covers(cursor, input, sent, binding));
     }
 
+    [TestMethod, DoNotParallelize]
+    public async Task NativeHybridRuntimeBenchmark()
+    {
+        if (Environment.GetEnvironmentVariable("GORYNYCH_RUNTIME_BENCH") != "1")
+            Assert.Inconclusive("Set GORYNYCH_RUNTIME_BENCH=1 for the isolated scripted long dialogue");
+        await RunHybridScenarioAsync("benchmark");
+    }
+
     [TestMethod]
     [DataRow("pair")]
     [DataRow("prefix")]
@@ -101,9 +109,13 @@ public sealed partial class ClientV2FaceTests
     [DataRow("receipt")]
     [DataRow("route")]
     [DataRow("new-work")]
-    public async Task NativeHybridPreviewRequiresSettledWorkAndFreshRoute(string change)
+    public Task NativeHybridPreviewRequiresSettledWorkAndFreshRoute(string change) => RunHybridScenarioAsync(change);
+
+    async Task RunHybridScenarioAsync(string change)
     {
-        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        bool benchmark = change == "benchmark";
+        var reply = benchmark ? new string('x', 16 * 1024) : "received";
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(benchmark ? 360 : 40));
         var ct = limit.Token;
         var dir = TestDirs.New();
         var scope = new NativeScope("codex-acp", Session);
@@ -116,7 +128,8 @@ public sealed partial class ClientV2FaceTests
         foreach (bool resume in new[] { false, true })
         {
             var store = new SqliteNativeIngressStore(path);
-            var ingress = new NativeIngress(64, 65536, trackPublication: true);
+            var ingress = benchmark ? new NativeIngress(4096, 8 << 20, trackPublication: true) :
+                new NativeIngress(64, 65536, trackPublication: true);
             var agent = new ScriptedAdapter(scope.Adapter, async (transport, req, _) =>
             {
                 var rpc = transport.Rpc;
@@ -131,7 +144,7 @@ public sealed partial class ClientV2FaceTests
                         {
                             await Emit(rpc, """{"sessionUpdate":"state_update","state":"running","background":[]}""");
                             await Emit(rpc, Chunk("user", $"next-user-{ordinal}", "next"));
-                            await Emit(rpc, Chunk("agent", $"next-agent-{ordinal}", "received"));
+                            await Emit(rpc, Chunk("agent", $"next-agent-{ordinal}", reply));
                             await Emit(rpc, """{"sessionUpdate":"state_update","state":"idle","background":[],"stopReason":"end_turn"}""");
                             return new JsonObject { ["messageId"] = $"next-user-{ordinal}" };
                         }
@@ -219,7 +232,7 @@ public sealed partial class ClientV2FaceTests
                 Assert.IsNotNull(preview);
                 CheckHybridRejections(old, preview.Sample);
                 await CheckHybridWireAsync(writer, old, preview.Sample.Tail, ct);
-                if (change is "pair" or "prefix")
+                if (change is "pair" or "prefix" or "benchmark")
                 {
                     writer.CaptureHybrid = true;
                     await using var other = await ConnectAsync(service, 2, ct, agent: scope.Adapter);
@@ -251,6 +264,33 @@ public sealed partial class ClientV2FaceTests
                     var feed = service.Feed(Session);
                     Assert.AreEqual(NativeCommitResult.Conflict, await writer.CommitHybridAsync(feed, ct));
                     Assert.IsNull(store.ReadHybrid(scope));
+                    if (benchmark)
+                    {
+                        var times = new List<double>();
+                        var bytes = new List<long>();
+                        var ids = new List<string> { firstId };
+                        for (int i = 1; i <= 256; i++)
+                        {
+                            if (i > 1) ids.Add(await Ask(joined));
+                            long before = GC.GetTotalAllocatedBytes(true);
+                            var watch = System.Diagnostics.Stopwatch.StartNew();
+                            var result = await writer.AppendTurnAsync(feed, ct);
+                            watch.Stop();
+                            bytes.Add(GC.GetTotalAllocatedBytes(true) - before);
+                            times.Add(watch.Elapsed.TotalMilliseconds);
+                            Assert.AreEqual(NativeCommitResult.Committed, result, $"turn {i}");
+                            if (i % 64 != 0) continue;
+                            Console.WriteLine($"turn={i} median32_ms={times.TakeLast(32).Order().ElementAt(16):F2} " +
+                                $"median32_bytes={bytes.TakeLast(32).Order().ElementAt(16)}");
+                        }
+                        var read = System.Diagnostics.Stopwatch.StartNew();
+                        var prefix = new SqliteNativeIngressStore(path).ReadHybridPrefix(scope)!;
+                        Console.WriteLine($"reopen_ms={read.Elapsed.TotalMilliseconds:F2}");
+                        CollectionAssert.AreEqual(ids.ToArray(), prefix.Turns.Select(t => t.Binding.Service).ToArray());
+                        Assert.AreEqual(257, prompts);
+                        Assert.AreEqual(1, steers);
+                        continue;
+                    }
                     if (change == "prefix")
                     {
                         Assert.AreEqual(NativeCommitResult.Committed, await writer.AppendTurnAsync(feed, ct));
