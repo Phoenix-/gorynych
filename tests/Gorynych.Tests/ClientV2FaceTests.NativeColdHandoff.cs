@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
 using Gorynych.Service;
 
 namespace Gorynych.Tests;
@@ -17,7 +18,12 @@ public sealed partial class ClientV2FaceTests
     [DataRow(true)]
     public Task TransitStockHostLive(bool interrupt) => ColdClientHandoffAsync(true, interrupt);
 
-    async Task ColdClientHandoffAsync(bool transit, bool interrupt)
+    [TestMethod, TestCategory("Live"), DoNotParallelize]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task TransitPromptFaultLive(bool loseReply) => ColdClientHandoffAsync(true, true, loseReply);
+
+    async Task ColdClientHandoffAsync(bool transit, bool interrupt, bool? loseReply = null)
     {
         if (Environment.GetEnvironmentVariable("GORYNYCH_LIVE") != "1" ||
             (Environment.GetEnvironmentVariable("GORYNYCH_TEST_PROMPT_ID") == "1") == transit ||
@@ -68,19 +74,22 @@ public sealed partial class ClientV2FaceTests
             previous = db;
             var calls = new ConcurrentQueue<string>();
             var bindings = new ConcurrentQueue<NativePromptBinding>();
+            var fault = pass == 0 && loseReply.HasValue ? new PromptFault(loseReply.Value) : null;
             int ended = 0;
             var ingress = new NativeIngress(4096, 8 << 20, trackPublication: true)
             {
                 TransitProbe = transit, TransitObserved = row =>
                 {
                     if (row["stopReason"] != null) Interlocked.Exchange(ref ended, 1);
+                    if ((string?)row["sessionUpdate"] is "user_message" or "user_message_chunk")
+                        fault?.ObservedEcho.TrySetResult((string)row["messageId"]!);
                 }
             };
             var raw = new ConcurrentQueue<NativeSessionUpdate>();
             Assert.IsTrue(connections.Add(ingress.ConnectionId));
             var permit = new ConcurrentQueue<string>();
             var adapter = new DialogueProcess(Path.GetFullPath(entry), cwd, name, ingress, raw.Enqueue,
-                binding: bindings.Enqueue, replayCalls: calls, permittedInputs: permit);
+                binding: bindings.Enqueue, replayCalls: calls, permittedInputs: permit, fault: fault);
             var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
             try
             {
@@ -131,7 +140,30 @@ public sealed partial class ClientV2FaceTests
                 {
                     var offset = client.Rows.Count;
                     permit.Enqueue(prompts[pass]);
-                    var reply = await client.Rpc.SendRequestAsync("session/prompt", Prompt(prompts[pass], root), ct);
+                    var pending = client.Rpc.SendRequestAsync("session/prompt", Prompt(prompts[pass], root), ct);
+                    if (fault is { LoseReply: true })
+                    {
+                        // Only the independent test oracle sees the dropped response.
+                        var original = await fault.Result.Task.WaitAsync(ct);
+                        Assert.AreEqual(original, await fault.ObservedEcho.Task.WaitAsync(ct));
+                        Assert.IsFalse(pending.IsCompleted);
+                        adapter.OwnedProcess!.Kill(entireProcessTree: true);
+                        hosts.BreakAll();
+                        var error = await Assert.ThrowsAsync<JsonRpcException>(() => pending.WaitAsync(ct));
+                        Assert.AreEqual(JsonRpcException.InternalError, error.Code);
+                        Assert.AreEqual("Adapter insertion is uncertain.", error.Message);
+                        Assert.IsFalse(service.Feed(root).Journal.CaptureReplay().Events(root).Any(e => e.IsInput));
+                        Assert.IsFalse(client.Rows.Skip(offset).Any(r =>
+                            (string?)r["sessionUpdate"] is "user_message" or "user_message_chunk"));
+                        Assert.AreEqual(0, Volatile.Read(ref ended));
+                        Assert.IsEmpty(bindings);
+                        ids.Add(original);
+                        File.WriteAllText(Path.Combine(evidence, "uncertain.txt"), error.Message);
+                        Assert.AreEqual(1, calls.Count(m => m == "session/prompt"));
+                        Assert.IsFalse(calls.Contains(GorynychProtocol.MethodSteering));
+                        continue;
+                    }
+                    var reply = await pending;
                     if (interrupt)
                     {
                         var start = System.Diagnostics.Stopwatch.StartNew();
@@ -139,6 +171,13 @@ public sealed partial class ClientV2FaceTests
                         hosts.BreakAll();
                         Console.WriteLine($"Killed test adapter tree and dropped host link after {start.Elapsed.TotalMilliseconds:F2}ms");
                         File.WriteAllText(Path.Combine(evidence, "accepted.json"), reply!.ToJsonString());
+                        if (fault != null)
+                        {
+                            Assert.AreEqual(await fault.Result.Task.WaitAsync(ct), (string?)reply["messageId"]);
+                            Assert.IsFalse(fault.ObservedEcho.Task.IsCompleted);
+                            Assert.AreEqual((string?)reply["messageId"],
+                                service.Feed(root).Journal.CaptureReplay().Events(root).Single(e => e.IsInput).MessageId);
+                        }
                         Assert.IsFalse(raw.Any(x => x.Update["stopReason"] != null), "Adapter already ended the turn");
                         Assert.AreEqual(0, Volatile.Read(ref ended), "Terminal state arrived before projection");
                         Assert.IsEmpty(bindings);
@@ -176,6 +215,7 @@ public sealed partial class ClientV2FaceTests
             finally
             {
                 if (hosts.Of(name).Length != 0) await hosts.KillAsync(name);
+                if (fault != null) File.WriteAllLines(Path.Combine(evidence, "adapter-order.txt"), fault.Trace);
                 File.WriteAllLines(Path.Combine(evidence, $"calls-{pass}.txt"), calls);
                 File.WriteAllLines(Path.Combine(evidence, $"raw-{pass}.jsonl"), raw.Select(x => x.Update.ToJsonString()));
             }

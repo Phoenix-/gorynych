@@ -10,6 +10,7 @@ public sealed partial class ClientV2FaceTests
 {
     [TestMethod]
     [DataRow("early")]
+    [DataRow("late-echo")]
     [DataRow("idle-first")]
     [DataRow("missing-id")]
     [DataRow("overflow")]
@@ -43,7 +44,7 @@ public sealed partial class ClientV2FaceTests
             Interlocked.Increment(ref requests);
             Assert.IsNull(request.Params?["_meta"]?[GorynychProtocol.MetaMessageId]);
             await Send(transport.Rpc, """{"sessionUpdate":"state_update","state":"running","background":[]}""");
-            await Send(transport.Rpc, """{"sessionUpdate":"user_message_chunk","messageId":"issued","content":{"type":"text","text":"hello"}}""");
+            if (scenario != "late-echo") await Send(transport.Rpc, """{"sessionUpdate":"user_message_chunk","messageId":"issued","content":{"type":"text","text":"hello"}}""");
             if (scenario == "overflow")
                 await Send(transport.Rpc, """{"sessionUpdate":"agent_thought_chunk","messageId":"large","content":{"type":"text","text":"BODY"}}"""
                     .Replace("BODY", new string('x', 1 << 20)));
@@ -105,7 +106,12 @@ public sealed partial class ClientV2FaceTests
             else
             {
                 Assert.AreEqual("issued", (string?)(await reply.WaitAsync(ct))!["messageId"]);
-                if (scenario == "early") await Idle(agent.Current!.Rpc);
+                if (scenario == "late-echo")
+                {
+                    Assert.AreEqual("issued", feed.Journal.CaptureReplay().Events(Session).Single(x => x.IsInput).MessageId);
+                    await Send(agent.Current!.Rpc, """{"sessionUpdate":"user_message_chunk","messageId":"issued","content":{"type":"text","text":"hello"}}""");
+                }
+                if (scenario is "early" or "late-echo") await Idle(agent.Current!.Rpc);
                 await LinkHarness.Until(() => client.Rows.Skip(offset).Any(r => r["stopReason"] != null), "idle").WaitAsync(ct);
                 CollectionAssert.AreEqual(new[] { "issued", "answer" }, Messages());
                 Assert.AreEqual("issued", feed.Journal.CaptureReplay().Events(Session).Single(x => x.IsInput).MessageId);

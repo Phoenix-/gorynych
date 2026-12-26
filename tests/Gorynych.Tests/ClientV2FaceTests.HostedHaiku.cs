@@ -12,7 +12,7 @@ public sealed partial class ClientV2FaceTests
     sealed class DialogueProcess(string entry, string cwd, string name = "claude-acp", NativeIngress? ingress = null,
         Action<NativeSessionUpdate>? observe = null, Action<NativePromptBinding>? binding = null,
         System.Collections.Concurrent.ConcurrentQueue<string>? replayCalls = null,
-        System.Collections.Concurrent.ConcurrentQueue<string>? permittedInputs = null) : IAgentAdapter
+        System.Collections.Concurrent.ConcurrentQueue<string>? permittedInputs = null, PromptFault? fault = null) : IAgentAdapter
     {
         internal Process? OwnedProcess { get; private set; }
         public string Name => name;
@@ -34,8 +34,9 @@ public sealed partial class ClientV2FaceTests
             var exited = process.WaitForExitAsync();
             int stopping = 0;
             var output = process.StandardInput.BaseStream;
-            var native = new AgentInstance(process.StandardOutput.BaseStream,
-                replayCalls == null ? output : new ReplayOutput(output, replayCalls, permittedInputs),
+            var input = process.StandardOutput.BaseStream;
+            var native = new AgentInstance(fault == null ? input : new PromptFaultStream(input, fault),
+                replayCalls == null ? output : new ReplayOutput(output, replayCalls, permittedInputs, fault),
                 exited, async () =>
                 {
                     if (Interlocked.Exchange(ref stopping, 1) != 0) return;

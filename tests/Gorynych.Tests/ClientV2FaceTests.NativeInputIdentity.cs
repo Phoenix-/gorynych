@@ -10,7 +10,7 @@ public sealed partial class ClientV2FaceTests
 {
     // JsonRpcConnection writes one JSON frame followed by an optional newline.
     // Log method names only. Refuse work before it reaches the cold adapter.
-    sealed class ReplayOutput(Stream inner, ConcurrentQueue<string> calls, ConcurrentQueue<string>? permit = null) : Stream
+    sealed class ReplayOutput(Stream inner, ConcurrentQueue<string> calls, ConcurrentQueue<string>? permit = null, PromptFault? fault = null) : Stream
     {
         public override async ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default)
         {
@@ -23,6 +23,7 @@ public sealed partial class ClientV2FaceTests
                      frame["params"]?["prompt"] is not JsonArray { Count: 1 } prompt ||
                      (string?)prompt[0]?["type"] != "text" || (string?)prompt[0]?["text"] != text))
                     throw new IOException("Unexpected work on cold resume");
+                if (name == "session/prompt") fault?.Arm(frame);
             }
             await inner.WriteAsync(data, ct);
         }

@@ -502,3 +502,43 @@ chunk with the accepted ID. The new adapter received initialize,
 _session/read and session/resume, with zero prompt or Steer requests.
 These observations do not establish an fsync boundary, survival of power
 loss, provider consumption or completion of the interrupted turn.
+
+## Losing the echo or the adapter response
+
+TransitPromptFaultLive uses the TransitStockHostLive setup with a
+test-only NDJSON filter between the stock adapter's stdout and
+UpstreamV2Adapter. Each run creates two new roots and submits one
+ordinary text prompt per root. The filter records the order of updates
+for that root and matches the response by the actual JSON-RPC request
+ID. Only the test can see the dropped frame. The replacement adapter
+has no filter and the fresh service receives only the catalog copy
+described above. The test compares the withheld ID to replay after the
+fact. It never supplies that ID to the recovering service.
+
+Two runs of each variant on Codex ACP 2.17.0-gorynych.1 gave the same
+source order in all four cases. A user_message_chunk preceded the
+successful prompt result, both carrying the same ID.
+
+* With the echo suppressed, the response reached the service. The
+  journal and client received the adapter ID without seeing the echo
+  at ingress. The test stopped the adapter tree and broke the host link
+  on client acknowledgement. This models a missing echo at the service.
+  It does not show the adapter persisting a prompt before emitting echo.
+  A separate scripted TransitAdapterHost case sent the echo only after
+  the client acknowledgement and verified a single input before the answer.
+* With the result suppressed, the test observed the echo at ingress,
+  verified the client was still waiting, then stopped the adapter tree
+  and broke the host link. The client received an explicit uncertain
+  insertion error. There was no journal input or live user publication.
+  The echo did not authorize success or a second dispatch.
+
+All four fresh resumes showed the original user header and text chunk
+once with the original ID. The replacement process saw initialize,
+_session/read and session/resume only. No turn end was observed before
+shutdown. The test establishes what these transcripts retained. It does
+not prove durability at acknowledgement, completion, safe automatic retry,
+or correlation of an unknown attempt by matching text.
+
+Use --report-trx to locate the local evidence directory. Compare
+adapter-order.txt, accepted.json or uncertain.txt, calls-0.txt and
+calls-1.txt with source-1.jsonl and client-1.jsonl.
