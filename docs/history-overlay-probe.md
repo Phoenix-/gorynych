@@ -91,6 +91,67 @@ evidence of an alias in this fixture, not permission to retry. Unknown
 or contradictory identities remain unbound. This checks identity only,
 not restoration of tool chronology, pending work or turn ends.
 
-Next compare isolated real resumes for both long transcripts against
-these historical reads. Check repeated opens, changed IDs and service
-inputs independently before choosing which aliases need durable storage.
+## Repeat opens on native forks
+
+On 2026-12-26 the same two long sessions supplied whole-session forks
+through ACP v2. Each test used a new adapter process for each operation,
+one _session/read and two session/resume calls from start on the fork,
+without prompts or steering. Use the same native executable paths as the
+service. The initial Claude fork request failed during launch without
+CLAUDE_CODE_EXECUTABLE. The SDK had already written the copy. Its 4,784
+forkedFrom links confirmed the source before opening that copy.
+
+For each fork save the three root update streams in read.jsonl,
+resume.jsonl and repeat.jsonl. Run
+`python tools/Gorynych.JournalProbe/check-resume-ids.py DIRECTORY`.
+It compares parsed headers and chunks for user and agent messages, tool
+updates and terminal updates before replay_complete. It excludes child
+streams, session messages, cursors, compactions, notices and runtime state.
+
+| Fork | User headers | Agent headers | Selected events per open | Changed events |
+|---|---:|---:|---:|---:|
+| Codex | 562 | 1,189 | 16,401 | 0 |
+| Claude | 42 | 57 | 747 | 0 |
+
+All 562 Codex user IDs appeared in both original and fork, but session
+messages fell from 27 to 11. None of the 42 Claude user header IDs appeared
+in the source read. Identity must stay scoped even when a fork reuses IDs.
+Both Claude opens faithfully repeated an incomplete historical read.
+
+### Claude compaction counterexample
+
+The original Claude read has 393 user and 571 agent headers. Both native
+files have six compaction boundaries. At the fifth the original has a
+string logicalParentUuid absent from the file. The adapter can follow
+compactMetadata.preservedSegment.tailUuid to an earlier record.
+The SDK copy has a null logicalParentUuid and a remapped tail pointing
+to the preceding record. The string guard in linkCompactBoundary skips
+that case. The four earlier boundaries disappear from replay.
+
+With SDK 0.3.355 and the installed Claude adapter run
+`node tools/Gorynych.JournalProbe/check-claude-fork.mjs NODE_MODULES CWD SOURCE_UUID FORK_UUID`.
+The probe loads both existing histories without opening an agent. It
+supplies that single candidate edge in memory to the installed adapter
+helper. SDK history grows from 474 to 4,345 messages. At every position
+role and message content match the original, 4,333 identities match by
+explicit forkedFrom and 12 by unchanged UUID. These are SDK records,
+not ACP headers. The experiment checks one known fork against its source.
+It does not grant permission to infer links across rewinds, missing
+segments or arbitrary branches. No adapter fix has been installed.
+
+### Consequences for ownership
+
+In the Claude journal, 48 of 50 report delivery IDs, 11 of 11 mailbox
+IDs and all 39 remaining user IDs were absent from the original read.
+In Codex, all 64 matched, including two marked Steer. These are surviving
+journals potentially rewritten during catch-up. They cannot establish
+what ID a client originally saw. Capture that ID and the acknowledged
+native identity at submission before any replacement. Recheck after
+cache loss. A successful repeated read cannot certify completeness.
+
+On the same inventory, filtering SQLite copies in memory by trim marker
+and vacuuming each group separately gave 4,464,640 bytes for 136 unmarked
+journals (310,874,355 bytes) and 11,526,144 for 199 marked journals
+(1,552,894,530 bytes). Page packing differs from the original measurement.
+Even the unmarked group cannot establish that the history was never
+replaced. The observed size ratio is not a two-month growth rate.
