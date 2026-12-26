@@ -239,3 +239,27 @@ published an input. An immediate cancellation can leave no recipient
 record at all. The feature accepting the input owns that visible fact
 and its cancellation outcome. A transport-only core cannot replace it
 with a native alias or redeliver it during reconstruction.
+
+### Reopening an adapter-owned transcript without service IDs
+
+The isolated test in
+[ClientV2FaceTests.NativeOwnedInput.cs](../tests/Gorynych.Tests/ClientV2FaceTests.NativeOwnedInput.cs)
+supplies an adapter history to NativeIngress. One input precedes the
+SQLite base cut. A second input with identical text and a different ID
+may follow in the tail. No service input, receipt or alias is supplied.
+After reopening the store the diagnostic ACP v2 replay returns exactly
+the supplied IDs, with one header and chunk per input. The service journal
+position stays fixed and the test agent receives zero prompts. A stored
+checkpoint without range proofs cannot produce a verified view.
+
+This establishes the storage side only. Cancellation before dispatch
+and an unobserved insertion can both leave no second row. An observed
+insertion followed by loss of the adapter response can produce the same
+history as loss of the downstream response after the service saw success.
+Replay cannot by itself decide which party received a response or whether
+an uncertain request can be retried.
+
+The live replay guard with a current attachment still refuses root user
+rows without service input evidence. Retain the guard until Runtime can
+prove the publication boundary and exclude omitted local inputs. Never
+fall back to the unbound diagnostic reader for a live subscription.
