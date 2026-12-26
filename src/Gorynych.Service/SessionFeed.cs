@@ -1477,6 +1477,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         public bool JournalAttempted { get; private set; }
         public bool Journaled { get; private set; }
         public bool Keyed => commitReceipt is not null;
+        internal TransitInput? Transit { get; init; }
 
         public void BeforeAppend()
         {

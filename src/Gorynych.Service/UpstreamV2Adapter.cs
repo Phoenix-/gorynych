@@ -549,15 +549,23 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         var receipt = source is { Length: > 0 and <= 256 } && promptId is { Length: > 0 }
             ? new UpstreamV2PeerReceipt(source) : null;
         var exchange = session.BeginPrompt(peerTerminal ? promptId : null, receipt, promptId);
+        EarlyUpdates? early = null;
         try
         {
             var legacyMessageId = UpdateMetadata.Text(meta?[GorynychProtocol.MetaMessageId]);
+            if (Ingress is { TransitProbe: true, TracksPublication: true } &&
+                legacyMessageId?.StartsWith("transit-", StringComparison.Ordinal) == true)
+            {
+                meta!.Remove(GorynychProtocol.MetaMessageId);
+                early = new EarlyUpdates();
+                LazyInitializer.EnsureInitialized(ref earlyTransit)[sessionId] = early;
+            }
             try
             {
                 await SendPromptAsync(sessionId, request, ct, result =>
                 {
                     if (result is JsonObject reply && UpdateMetadata.Text(reply["messageId"]) is { Length: > 0 } id)
-                        session.Accept(exchange, id, legacyMessageId);
+                        session.Accept(exchange, id, early == null ? legacyMessageId : id);
                 });
             }
             catch (JsonRpcException e) when (e.Code == JsonRpcException.RequestCancelled)
@@ -570,6 +578,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             }
             if (exchange.NativeMessageId is null)
                 throw new JsonRpcException(JsonRpcException.InternalError, "Upstream ACP v2 did not acknowledge a message ID.");
+            early?.CheckBudget();
             if (Ingress is { TracksPublication: true } tracked && legacyMessageId is { Length: > 0 })
                 await local.SendNotificationAsync(Update, new JsonObject
                 {
@@ -583,6 +592,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                         },
                     },
                 });
+            if (early != null) await early.DrainAsync(this);
             var idle = await WaitForPeerAsync(exchange.Idle.Task, ct);
             if (ObserveBinding is { } binding)
                 NotifyObserver(binding, new(sessionId, legacyMessageId, exchange.NativeMessageId, exchange.Interval));
@@ -600,7 +610,11 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             }
             return result;
         }
-        finally { session.EndPrompt(exchange); }
+        finally
+        {
+            if (early != null) earlyTransit!.TryRemove(sessionId, out _);
+            session.EndPrompt(exchange);
+        }
     }
 
     async Task WaitForPeerAsync(Task result, CancellationToken ct)
@@ -665,6 +679,12 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         if (method == Update && args is JsonObject notification)
         {
             if (StageReadUpdate(notification)) return;
+            if (Ingress is { TransitProbe: true } probe && notification["update"] is JsonObject observed)
+            {
+                probe.TransitObserved?.Invoke(observed);
+                if (UpdateMetadata.Text(notification["sessionId"]) is { } root &&
+                    earlyTransit?.TryGetValue(root, out var early) == true && early.Stage(notification)) return;
+            }
             if (UpdateMetadata.Text(notification["update"]?["sessionUpdate"]) == "cursor_update") return;
         }
         await ForwardNotificationAsync(method, args);

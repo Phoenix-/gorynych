@@ -451,3 +451,54 @@ response loss. It does not show durability immediately at acknowledgement,
 prove provider consumption, or settle a lost upstream reply. The test waits
 for idle before stopping each process. The ordinary service still publishes
 early. Its client fanout and cancellation need separate integration checks.
+
+## Insertion through the compatibility host
+
+TransitAdapterHost and TransitStockHostLive opt in only inside the test
+process. They use the normal client connection, Conductor, InProcessHosts
+running AdapterHost, UpstreamV2Adapter and SessionFeed. No public setting
+enables this path. Scope is one dedicated Codex root, one unkeyed text
+prompt at a time and publication tracking enabled at both ends.
+
+The service passes a private attempt identifier over the host link.
+The compatibility adapter removes it before sending the prompt upstream.
+It returns the adapter-issued ID over the private prompt binding channel
+before waiting for idle. The service checks the attempt, root, source RPC,
+connection and current route before journaling the input. The public ID
+in the response and user updates comes from that binding. The attempt
+does not authorize retries. Only the test path changes acceptance.
+
+Early root updates wait in order for the adapter response. The queue
+holds at most 512 frames and has a 1 MiB cumulative staging budget.
+Overflow detected before binding, a missing ID and a lost host before
+confirmation all failed without publishing user input. An echo and
+agent output before confirmation, including an early idle, produced
+one user input followed by the answer after confirmation. Another test
+held idle until after the client received the ID. Cancellation before
+dispatch produced zero adapter prompts. This does not cover approval
+interleaving, child sessions, concurrent producers, host adoption,
+overflow during drain or durable recovery of an uncertain insertion.
+
+To repeat, use GORYNYCH_LIVE=1, GORYNYCH_CODEX_DIALOGUE_ENTRY pointing
+to the installed Codex ACP entry, CODEX_PATH pointing to codex.exe and
+GORYNYCH_TEST_PROMPT_ID unset. Run TransitStockHostLive with --report-trx.
+Each run creates two new roots and submits three text prompts in total.
+The interruption case kills only the test adapter process tree and drops
+the in-process host connection. Each restart uses a fresh service, host,
+adapter and client. Only the catalog database is copied, with host routes
+and cursors cleared. No journal, capture, or separate ID map is copied.
+
+Two runs on 2.17.0-gorynych.1 with low reasoning effort gave the same
+results. After two completed turns and two restarts, the four message
+IDs, roles, order and text matched. The second answer reproduced the
+random word. Adapter prompt counts were 1, 1, 0.
+
+In the interruption case the client initiated shutdown as soon as it
+received the first ID. Process tree termination and link drop took 44.82
+and 48.72 ms locally. Neither run observed an end-of-turn update before
+shutdown. The second run additionally checked at notification ingress
+before staging. Each fresh resume returned just the user header and text
+chunk with the accepted ID. The new adapter received initialize,
+_session/read and session/resume, with zero prompt or Steer requests.
+These observations do not establish an fsync boundary, survival of power
+loss, provider consumption or completion of the interrupted turn.

@@ -14,6 +14,7 @@ public sealed partial class ClientV2FaceTests
         System.Collections.Concurrent.ConcurrentQueue<string>? replayCalls = null,
         System.Collections.Concurrent.ConcurrentQueue<string>? permittedInputs = null) : IAgentAdapter
     {
+        internal Process? OwnedProcess { get; private set; }
         public string Name => name;
         public string DisplayName => Name;
         public async Task<AgentInstance> StartAsync(CancellationToken ct) =>
@@ -29,6 +30,7 @@ public sealed partial class ClientV2FaceTests
             };
             if (Name == "claude-acp") start.Environment["CLAUDE_AGENT_ACP_PROTOCOL"] = "v2";
             var process = Process.Start(start)!;
+            OwnedProcess = process;
             var exited = process.WaitForExitAsync();
             int stopping = 0;
             var output = process.StandardInput.BaseStream;

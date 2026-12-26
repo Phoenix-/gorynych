@@ -10,13 +10,20 @@ public sealed partial class ClientV2FaceTests
     // One ordinary client per fresh service and host. Only the catalog survives.
     // The test adapter accepts a proposed ID. This does not move the ack boundary.
     [TestMethod, TestCategory("Live"), DoNotParallelize]
-    public async Task NativeColdClientHandoffLive()
+    public Task NativeColdClientHandoffLive() => ColdClientHandoffAsync(false, false);
+
+    [TestMethod, TestCategory("Live"), DoNotParallelize]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task TransitStockHostLive(bool interrupt) => ColdClientHandoffAsync(true, interrupt);
+
+    async Task ColdClientHandoffAsync(bool transit, bool interrupt)
     {
         if (Environment.GetEnvironmentVariable("GORYNYCH_LIVE") != "1" ||
-            Environment.GetEnvironmentVariable("GORYNYCH_TEST_PROMPT_ID") != "1" ||
+            (Environment.GetEnvironmentVariable("GORYNYCH_TEST_PROMPT_ID") == "1") == transit ||
             Environment.GetEnvironmentVariable("GORYNYCH_CODEX_DIALOGUE_ENTRY") is not { Length: > 0 } entry)
         {
-            Assert.Inconclusive("Requires the isolated unkeyed Codex ID probe");
+            Assert.Inconclusive(transit ? "Requires stock Codex ACP" : "Requires the isolated unkeyed Codex ID probe");
             return;
         }
 
@@ -29,6 +36,7 @@ public sealed partial class ClientV2FaceTests
         var word = "river" + Guid.NewGuid().ToString("N")[..8];
         string[] prompts = [$"My code word is {word}. Reply with only that word. No tools.",
             "Repeat my code word from my previous message. Only that word. No tools."];
+        if (interrupt) prompts = [prompts[0]];
         var ids = new List<string>();
         var expected = new List<(string Kind, string Id, string? Text)>();
         static (string, string, string?)[] Messages(IEnumerable<JsonObject> rows) =>
@@ -60,17 +68,25 @@ public sealed partial class ClientV2FaceTests
             previous = db;
             var calls = new ConcurrentQueue<string>();
             var bindings = new ConcurrentQueue<NativePromptBinding>();
-            var ingress = new NativeIngress(4096, 8 << 20, trackPublication: true);
+            int ended = 0;
+            var ingress = new NativeIngress(4096, 8 << 20, trackPublication: true)
+            {
+                TransitProbe = transit, TransitObserved = row =>
+                {
+                    if (row["stopReason"] != null) Interlocked.Exchange(ref ended, 1);
+                }
+            };
+            var raw = new ConcurrentQueue<NativeSessionUpdate>();
             Assert.IsTrue(connections.Add(ingress.ConnectionId));
             var permit = new ConcurrentQueue<string>();
-            var adapter = new DialogueProcess(Path.GetFullPath(entry), cwd, name, ingress,
+            var adapter = new DialogueProcess(Path.GetFullPath(entry), cwd, name, ingress, raw.Enqueue,
                 binding: bindings.Enqueue, replayCalls: calls, permittedInputs: permit);
             var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
             try
             {
                 await using var service = new Conductor(new ConductorOptions
                 {
-                    DataDirectory = dir, ServiceId = "cold-handoff", AcpV2 = true, Hosts = hosts, HostToken = InProcessHosts.Token
+                    TransitProbe = transit, DataDirectory = dir, ServiceId = "cold-handoff", AcpV2 = true, Hosts = hosts, HostToken = InProcessHosts.Token
                 }, [adapter]);
                 hosts.Service = service;
                 await using var client = await ConnectAsync(service, 2, ct, agent: name);
@@ -93,8 +109,19 @@ public sealed partial class ClientV2FaceTests
                     Assert.IsNotNull(replay);
                     var rows = replay.History.Select(x => x.Update).ToArray();
                     File.WriteAllLines(Path.Combine(evidence, $"source-{pass}.jsonl"), rows.Select(x => x.ToJsonString()));
-                    CollectionAssert.AreEqual(expected.ToArray(), Messages(rows));
-                    CollectionAssert.AreEqual(expected.ToArray(), Messages(client.Rows));
+                    if (interrupt)
+                    {
+                        foreach (var stream in new[] { rows, client.Rows.ToArray() })
+                        {
+                            CollectionAssert.AreEqual(ids.ToArray(), Users(stream));
+                            Assert.AreEqual(prompts[0], Messages(stream).Single(m => m.Item1 == "user_message_chunk").Item3);
+                        }
+                    }
+                    else
+                    {
+                        CollectionAssert.AreEqual(expected.ToArray(), Messages(rows));
+                        CollectionAssert.AreEqual(expected.ToArray(), Messages(client.Rows));
+                    }
                     CollectionAssert.AreEqual(ids.ToArray(), Users(client.Rows));
                     Assert.AreEqual(1, client.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete"));
                     Assert.AreEqual(1, calls.Count(m => m == "session/resume"));
@@ -105,9 +132,26 @@ public sealed partial class ClientV2FaceTests
                     var offset = client.Rows.Count;
                     permit.Enqueue(prompts[pass]);
                     var reply = await client.Rpc.SendRequestAsync("session/prompt", Prompt(prompts[pass], root), ct);
+                    if (interrupt)
+                    {
+                        var start = System.Diagnostics.Stopwatch.StartNew();
+                        adapter.OwnedProcess!.Kill(entireProcessTree: true);
+                        hosts.BreakAll();
+                        Console.WriteLine($"Killed test adapter tree and dropped host link after {start.Elapsed.TotalMilliseconds:F2}ms");
+                        File.WriteAllText(Path.Combine(evidence, "accepted.json"), reply!.ToJsonString());
+                        Assert.IsFalse(raw.Any(x => x.Update["stopReason"] != null), "Adapter already ended the turn");
+                        Assert.AreEqual(0, Volatile.Read(ref ended), "Terminal state arrived before projection");
+                        Assert.IsEmpty(bindings);
+                    }
                     var id = (string)reply!["messageId"]!;
                     Assert.IsFalse(string.IsNullOrEmpty(id) || ids.Contains(id));
                     ids.Add(id);
+                    if (interrupt)
+                    {
+                        Assert.AreEqual(1, calls.Count(m => m == "session/prompt"));
+                        Assert.IsFalse(calls.Contains(GorynychProtocol.MethodSteering));
+                        continue;
+                    }
                     await LinkHarness.Until(() => client.Rows.Skip(offset).Any(x =>
                         (string?)x["state"] == "idle" && x["stopReason"] != null), "turn ended").WaitAsync(ct);
                     var answer = string.Concat(client.Rows.Skip(offset)
@@ -133,6 +177,7 @@ public sealed partial class ClientV2FaceTests
             {
                 if (hosts.Of(name).Length != 0) await hosts.KillAsync(name);
                 File.WriteAllLines(Path.Combine(evidence, $"calls-{pass}.txt"), calls);
+                File.WriteAllLines(Path.Combine(evidence, $"raw-{pass}.jsonl"), raw.Select(x => x.Update.ToJsonString()));
             }
             Assert.AreEqual(pass < prompts.Length ? 1 : 0, calls.Count(m => m == "session/prompt"));
             Assert.IsFalse(calls.Contains(GorynychProtocol.MethodSteering));

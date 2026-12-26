@@ -14,6 +14,7 @@ namespace Gorynych.Service;
 
 public sealed class ConductorOptions
 {
+    internal bool TransitProbe { get; init; }
     internal Action<NativeHostSample>? ObserveNative { get; init; }
     internal SqliteInputQueue? HostedSteeringQueue { get; init; }
     internal Func<ClientConnection, string?>? HostedActor { get; init; }
@@ -1950,7 +1951,9 @@ public sealed partial class Conductor : IAsyncDisposable
                 {
                     var route = binding != null && Guid.TryParseExact(UpdateMetadata.Text(binding["connection"]), "D", out var guid)
                         ? host.PublicationRoute(sessionId, source, guid) : null;
-                    await feed.ObserveNativeInputAsync(publication, route, binding);
+                    if (binding != null && feed.PendingTransit is { } pending)
+                        await pending.AcceptAsync(host, feed, source, route, binding, () => store.Touch(sessionId));
+                    else await feed.ObserveNativeInputAsync(publication, route, binding);
                 }
                 return;
             }
@@ -3953,9 +3956,10 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if (idempotencyKey is null)
         {
-            var id = SessionFeed.NewMessageId();
-            await InsertV2PromptAsync(client, request, id, new SessionFeed.V2Insertion(), ct);
-            return new JsonObject { ["messageId"] = id };
+            var probe = options.TransitProbe ? new SessionFeed.TransitInput() : null;
+            var id = probe?.Attempt ?? SessionFeed.NewMessageId();
+            await InsertV2PromptAsync(client, request, id, new SessionFeed.V2Insertion { Transit = probe }, ct);
+            return new JsonObject { ["messageId"] = probe == null ? id : probe.AcceptedId };
         }
 
         var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(idempotencyKey));
@@ -3993,6 +3997,8 @@ public sealed partial class Conductor : IAsyncDisposable
         if (!insertion.Acknowledged.Task.IsCompleted)
         {
             await turn;
+            if (insertion.Transit?.Source != null)
+                throw new JsonRpcException(JsonRpcException.InternalError, "Adapter insertion is uncertain.");
             throw new JsonRpcException(JsonRpcException.RequestCancelled, "The prompt was cancelled before insertion.");
         }
         Track(ObserveTurnAsync());
@@ -4682,7 +4688,11 @@ public sealed partial class Conductor : IAsyncDisposable
             if (blocks is null) await feed.PublishAsync(update, except: client, () => store.Touch(record.SessionId), serviceInput: true);
             else blocks.Add(update);
         }
-        if (blocks is not null)
+        var transit = insertion?.Transit;
+        if (transit != null && (localCommand || record.ParentSessionId != null || record.Agent != "codex-acp" ||
+            blocks is not { Count: 1 } || prompt.Prompt.Single() is not TextContent))
+            throw new JsonRpcException(JsonRpcException.InvalidRequest, "Expected a single transit text prompt");
+        if (blocks is not null && transit == null)
             await feed.PublishV2PromptAsync(blocks, () => store.Touch(record.SessionId),
                 insertion!, cancelled, ct);
         await ProvisionalTitleAsync(feed, record, rpc, prompt.Prompt);
@@ -4714,6 +4724,18 @@ public sealed partial class Conductor : IAsyncDisposable
                 report = AdmitReport(record, rpc, promptId!, "user:" + messageId, ReportCause.User,
                     openAssignment ? (string?)assignment?["assignmentId"] : null, messageId,
                     openAssignment ? (string?)assignment?["generation"] : null);
+                if (transit != null)
+                {
+                    var host = HostOf(record);
+                    var connection = host.OnCurrentRoute<Guid?>(record.SessionId, rpc, link => link.NativeConnectionId, null);
+                    if (connection is not Guid guid || host.PublicationRoute(record.SessionId, rpc, guid) is not { } route)
+                        throw new IOException("Missing transit publication route");
+                    transit.Source = rpc;
+                    transit.Route = route;
+                    transit.Insertion = insertion;
+                    transit.Blocks = blocks;
+                    feed.PendingTransit = transit;
+                }
                 var forwarded = WithReport(WithMessageId(request.Params, messageId), report);
                 feed.InvalidateConfirmedIdle();
                 startAttempted = true;
@@ -4760,7 +4782,11 @@ public sealed partial class Conductor : IAsyncDisposable
             if (options.AcpV2) await feed.PublishV2StateAsync("idle", e.Message);
             throw;
         }
-        finally { ForgetAdmission(report); }
+        finally
+        {
+            if (transit != null && feed.PendingTransit == transit) feed.PendingTransit = null;
+            ForgetAdmission(report);
+        }
     }
 
     /// <summary>
