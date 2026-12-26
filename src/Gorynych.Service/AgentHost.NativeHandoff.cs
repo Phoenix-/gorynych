@@ -31,7 +31,6 @@ public sealed partial class AgentHost
             if (!Current() || link.NativeConnectionId is not Guid connection ||
                 SessionFeed.ReadReplacementDialogue(scope, store, token, connection) is not { } old ||
                 UpdateMetadata.Text(old.RootState["state"]) != "idle" ||
-                old.RootState["background"] is not JsonArray { Count: 0 } ||
                 await NativeHostRead.SampleAsync(host, link, scope.Root, ct) is not { } sample ||
                 !Matches(old, sample.Replay)) return null;
 
@@ -49,20 +48,7 @@ public sealed partial class AgentHost
 
             var reserved = old.History.Select(x => UpdateMetadata.Text(x.Patch["messageId"])).ToHashSet();
             reserved.UnionWith(old.Inputs.Select(x => x.NativeId));
-            JsonObject? state = null;
-            foreach (var row in sample.Tail)
-            {
-                var patch = row.Update;
-                if (UpdateMetadata.Text(patch["sessionUpdate"]) == "state_update")
-                {
-                    if (UpdateMetadata.Text(patch["state"]) is not ("idle" or "running") ||
-                        patch["background"] is not JsonArray { Count: 0 }) return null;
-                    state = patch;
-                }
-                else if (UpdateMetadata.Text(patch["sessionUpdate"]) != "agent_message_chunk" ||
-                    UpdateMetadata.Text(patch["messageId"]) is not { Length: > 0 } id || reserved.Contains(id) ||
-                    !TextBlock(patch["content"])) return null;
-            }
+            var state = NativeIngress.ReplacementState(sample.Replay, sample.Tail, reserved);
             ct.ThrowIfCancellationRequested();
             if (state == null || !Attached()) return null;
             return new(old, marker, sample.Next, token,
@@ -77,8 +63,8 @@ public sealed partial class AgentHost
         static bool TextBlock(JsonNode? block) => block is JsonObject obj &&
             UpdateMetadata.Text(obj["type"]) == "text" && UpdateMetadata.Text(obj["text"]) != null;
 
-        // Only contiguous text messages. Keep every block boundary, including
-        // empty blocks. The service ID survives in Previous, never in the comparison.
+        // Compare work patches in order. Only fold contiguous message chunks, keeping
+        // every block boundary. Service IDs survive in Previous.
         static bool Matches(SessionFeed.HistoricalDialogue old, NativeIngress.ReplaySlice replay)
         {
             if (old.History.Any(x => x.Target != replay.End.Root)) return false;
@@ -86,7 +72,7 @@ public sealed partial class AgentHost
             foreach (var input in old.Inputs)
                 if (input.NativeId is not { Length: > 0 } native || !bindings.TryAdd(input.Id, native)) return false;
 
-            static JsonArray? Messages(IEnumerable<JsonObject?> stream, Dictionary<string, string>? map)
+            static JsonArray? Transcript(IEnumerable<JsonObject?> stream, Dictionary<string, string>? map)
             {
                 var seen = new HashSet<string>();
                 var result = new JsonArray();
@@ -94,8 +80,16 @@ public sealed partial class AgentHost
                 string? current = null, role = null;
                 foreach (var patch in stream)
                 {
-                    if (patch == null || UpdateMetadata.Text(patch["messageId"]) is not { Length: > 0 } id ||
-                        UpdateMetadata.Text(patch["sessionUpdate"]) is not { } kind) return null;
+                    if (patch == null || UpdateMetadata.Text(patch["sessionUpdate"]) is not { } kind) return null;
+                    if (kind is "tool_call_update" or "tool_call_content_chunk" or
+                        "terminal_update" or "terminal_output_chunk")
+                    {
+                        if (blocks?.Count == 0) return null;
+                        blocks = null;
+                        result.Add(patch.DeepClone());
+                        continue;
+                    }
+                    if (UpdateMetadata.Text(patch["messageId"]) is not { Length: > 0 } id) return null;
                     if (map != null && kind is ("user_message" or "user_message_chunk"))
                     {
                         if (!map.TryGetValue(id, out var native)) return null;
@@ -119,11 +113,11 @@ public sealed partial class AgentHost
                         blocks.Add(patch["content"]!.DeepClone());
                     }
                 }
-                return blocks is { Count: > 0 } ? result : null;
+                return blocks?.Count == 0 || result.Count == 0 ? null : result;
             }
 
-            return Messages(old.History.Select(x => x.Patch), bindings) is { } expected &&
-                JsonNode.DeepEquals(expected, Messages(replay.History.Select(
+            return Transcript(old.History.Select(x => x.Patch), bindings) is { } expected &&
+                JsonNode.DeepEquals(expected, Transcript(replay.History.Select(
                     row => V2ClientProjection.Update(row, history: true)), null));
         }
     }

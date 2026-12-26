@@ -25,6 +25,9 @@ internal sealed partial class NativeIngress
         readonly Dictionary<(string Session, string Id), bool> activeTools = [];
         internal long Bytes;
 
+        internal bool HasTerminal(string session, string id) => terminals.ContainsKey((session, id));
+        internal bool HasTool(string session, string id) => activeTools.ContainsKey((session, id));
+
         internal bool Complete => States.Count == Routes.Count &&
             States.Values.All(e => BackgroundKnown(e.Session, e.Decode().Update));
 
@@ -140,6 +143,50 @@ internal sealed partial class NativeIngress
 
         static bool TextBlock(JsonNode? block) => block is JsonObject text &&
             UpdateMetadata.Text(text["type"]) == "text" && UpdateMetadata.Text(text["text"]) is not null;
+    }
+
+    // Only the successor can describe current work. Rebuild its entity references
+    // from the matched replay and validate every later state, including the last
+    // state after any intervening terminal exits or tool completions.
+    internal static JsonObject? ReplacementState(ReplaySlice replay, IReadOnlyList<NativeSessionUpdate> tail,
+        HashSet<string?> reservedMessages)
+    {
+        var root = replay.End.Root;
+        var projection = new Projection(root);
+        JsonObject? state = null;
+
+        bool Apply(NativeSessionUpdate row, bool history)
+        {
+            if (row.SessionId != root || row.OwnerSessionId != null || row.History != history) return false;
+            var patch = row.Update;
+            switch (UpdateMetadata.Text(patch["sessionUpdate"]))
+            {
+                case "state_update" when !history:
+                    state = patch;
+                    break;
+                case "agent_message_chunk" when !history:
+                    if (reservedMessages.Contains(UpdateMetadata.Text(patch["messageId"]))) return false;
+                    break;
+                case "user_message" or "user_message_chunk" or "agent_message" or "agent_message_chunk" when history:
+                    break;
+                case "tool_call_update" or "terminal_update":
+                    break;
+                case "tool_call_content_chunk":
+                    if (UpdateMetadata.Text(patch["toolCallId"]) is not { } call || !projection.HasTool(root, call)) return false;
+                    break;
+                case "terminal_output_chunk":
+                    if (UpdateMetadata.Text(patch["terminalId"]) is not { } id || !projection.HasTerminal(root, id)) return false;
+                    break;
+                default: return false;
+            }
+            return projection.Restore(row with { History = false });
+        }
+
+        foreach (var row in replay.History)
+            if (!Apply(row, true)) return null;
+        foreach (var row in tail)
+            if (!Apply(row, false)) return null;
+        return projection.Complete ? state : null;
     }
 
     // Check the received projection independently of the transport cursor.

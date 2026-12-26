@@ -614,7 +614,7 @@ journal retention, coordination receipts and the capture loop are unchanged.
 
 [ObserveReplacementAsync](../src/Gorynych.Service/AgentHost.NativeHandoff.cs)
 is a read-only experiment. A replacement writer can compare a saved idle
-root with no background references against a successful resume from start.
+root, including background work, against a successful resume from start.
 The private host-state request uses `sampleResume` inside the existing
 `_meta` envelope. Its two response keys identify the retained replay and
 the suffix starting exactly at the root marker. Separate range checks bind
@@ -635,10 +635,25 @@ suffix again.
 [The scripted host test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeHandoff.cs)
 replaces the service and host on both adapter paths. It exercises ID and
 content changes, missing or reordered messages, block splits, eviction,
-a second resume and same-connection route replacement. The probe accepts
-only new agent text chunks and state with empty background after the
-marker. Tools, children, later user inputs and other unsupported events
-require separate evidence. Matching visible history cannot establish
+a second resume and same-connection route replacement.
+
+Tool and terminal history must match the ordered visible patches, including
+IDs, status, content and output bytes. A differently compacted history may
+therefore be rejected. After the marker the probe accepts new agent text
+chunks, tool and terminal updates, chunks for introduced entities and
+root state. It validates the replacement's references using the host
+projection. The old background list is historical only. An idle successor
+may list a running Monitor or a terminal with no tool. An empty list
+does not establish an exit. If a listed terminal exits or a listed tool
+completes before the next state, retain the previous observation until a
+consistent state arrives. Explicit exit status and output remain in the
+saved suffix after removal from the list.
+
+The fixture also exercises two readers with identical row counts across
+an advance caused by another root. Only the reader with the current end
+and prefix can extend the stored suffix. A verified retry of the same
+result leaves the suffix unchanged. Children, later user inputs and
+unsupported events require separate evidence. Matching visible history cannot establish
 provider retention, service-only inputs since the saved prefix or a live
 publication frontier. The observation grants no authority to install a
 base, subscribe a client, retry an input or change the recovery checkpoint.

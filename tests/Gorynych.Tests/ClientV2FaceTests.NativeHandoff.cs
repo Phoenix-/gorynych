@@ -9,6 +9,13 @@ namespace Gorynych.Tests;
 public sealed partial class ClientV2FaceTests
 {
     [TestMethod]
+    [DataRow("claude-acp", "standalone")]
+    [DataRow("codex-acp", "standalone")]
+    [DataRow("claude-acp", "monitor")]
+    [DataRow("codex-acp", "monitor")]
+    [DataRow("claude-acp", "cleared")]
+    [DataRow("codex-acp", "bytes")]
+    [DataRow("claude-acp", "tool-id")]
     [DataRow("claude-acp", "exact")]
     [DataRow("codex-acp", "exact")]
     [DataRow("claude-acp", "evict")]
@@ -29,6 +36,10 @@ public sealed partial class ClientV2FaceTests
         var scope = new NativeScope(name, Session);
         const string idle = """{"sessionUpdate":"state_update","state":"idle","background":[]}""";
         const string late = """{"sessionUpdate":"agent_message_chunk","messageId":"late","content":{"type":"text","text":"late"}}""";
+        bool work = scenario is "monitor" or "cleared" or "bytes" or "tool-id";
+        const string terminal = """{"sessionUpdate":"terminal_update","terminalId":"term","output":{"data":"AAE="}}""";
+        const string tool = """{"sessionUpdate":"tool_call_update","toolCallId":"watch","title":"Monitor","status":"in_progress","content":[]}""";
+        const string watching = """{"sessionUpdate":"state_update","state":"idle","background":[{"type":"tool_call","toolCallId":"watch"},{"type":"terminal","terminalId":"term"}]}""";
         var calls = 0;
         Guid? previous = null;
         string? serviceId = null;
@@ -67,9 +78,14 @@ public sealed partial class ClientV2FaceTests
                                 "split" => reply.Replace("done", "do\"},{\"type\":\"text\",\"text\":\"ne"),
                                 _ => reply,
                             });
+                        if (work)
+                        {
+                            await Emit(rpc, scenario == "bytes" ? terminal.Replace("AAE=", "AAI=") : terminal);
+                            await Emit(rpc, scenario == "tool-id" ? tool.Replace("watch", "other") : tool);
+                        }
                         await Emit(rpc, """{"sessionUpdate":"replay_complete"}""");
                         await Emit(rpc, scenario == "reuse" ? late.Replace("\"messageId\":\"late\"", "\"messageId\":\"a\"") : late);
-                        await Emit(rpc, idle);
+                        await Emit(rpc, scenario == "monitor" ? watching : idle);
                         return new JsonObject();
                     default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
                 }
@@ -103,7 +119,12 @@ public sealed partial class ClientV2FaceTests
                     await LinkHarness.Until(() => ingress.Capture(Session)?.Rows.Any(row =>
                         (string?)row.Update["state"] == "running") == true, "native running").WaitAsync(ct);
                     await Emit(rpc, """{"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"type":"text","text":"done"}}""");
-                    await Emit(rpc, """{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[]}""");
+                    if (work)
+                    {
+                        await Emit(rpc, terminal);
+                        await Emit(rpc, tool);
+                    }
+                    await Emit(rpc, (work ? watching : idle).Replace("\"background\"", "\"stopReason\":\"end_turn\",\"background\""));
                     await LinkHarness.Until(() => SessionFeed.ReadDialogue(scope, store) is
                         { Inputs: [{ NativeId: "native-prompt" }] } snapshot &&
                         (string?)snapshot.RootState["stopReason"] == "end_turn", "bound idle dialogue").WaitAsync(ct);
@@ -125,7 +146,30 @@ public sealed partial class ClientV2FaceTests
                     Assert.IsNotNull(writer);
                     Assert.AreEqual(NativeIngress.ResumeCoverage.RootProjection, ingress.InspectResume(Session));
                     var sample = await writer.ObserveReplacementAsync(null, ct);
-                    if (scenario is "exact" or "evict")
+                    if (scenario == "standalone")
+                    {
+                        Assert.IsNotNull(sample);
+                        Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, sample));
+                        await CheckStandaloneTerminal(writer, store, path, scope, ingress, sample, ct);
+                    }
+                    else if (scenario is "monitor" or "cleared")
+                    {
+                        Assert.IsNotNull(sample);
+                        Assert.HasCount(2, before.RootState["background"]!.AsArray());
+                        Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, sample));
+                        Assert.IsTrue(JsonNode.DeepEquals(JsonNode.Parse(scenario == "monitor" ? watching : idle),
+                            sample.CurrentState));
+                        if (scenario == "monitor")
+                            await CheckMonitorExit(writer, store, path, scope, ingress, sample, ct);
+                        else
+                        {
+                            var view = new SqliteNativeIngressStore(path).ReadContinuation(scope)!;
+                            Assert.IsEmpty(view.LastState["background"]!.AsArray());
+                            Assert.IsFalse(view.Rows.Any(row => row.Update.ContainsKey("exitStatus") ||
+                                row.Update.ContainsKey("status")));
+                        }
+                    }
+                    else if (scenario is "exact" or "evict")
                     {
                         Assert.IsNotNull(sample, before.RootState.ToJsonString());
                         Assert.AreEqual(serviceId, sample.Previous.Inputs.Single().Id);
@@ -167,7 +211,14 @@ public sealed partial class ClientV2FaceTests
                         Assert.AreEqual(NativeCommitResult.Conflict, store.CommitContinuation(scope, sample));
 
                         ingress.Append(new(Session, null, JsonNode.Parse(late)!.AsObject()));
+                        // A second observer missed the empty advance. Same row count,
+                        // same new bytes, but a stale predecessor cannot extend the range.
+                        var stale = await writer.ObserveReplacementAsync(sample, ct);
+                        Assert.IsNotNull(stale);
+                        Assert.AreEqual(NativeCommitResult.Conflict, reopened.CommitContinuation(scope, stale));
+                        Assert.AreEqual(empty.Next, store.ReadContinuation(scope)!.End);
                         var next = await writer.ObserveReplacementAsync(empty, ct);
+                        Assert.AreEqual(stale.Prefix, next!.Prefix);
                         Assert.AreEqual("late", (string?)next!.Delta.Single().Update["messageId"]);
                         Assert.AreEqual(empty.Next, next.PreviousEnd);
                         Assert.AreEqual(empty.Prefix, next.PreviousPrefix);
@@ -201,5 +252,58 @@ public sealed partial class ClientV2FaceTests
             }
             finally { hosts.BreakAll(); }
         }
+    }
+
+    static async Task CheckStandaloneTerminal(AgentHost.NativeWriter writer, SqliteNativeIngressStore store,
+        string path, NativeScope scope, NativeIngress ingress, AgentHost.NativeWriter.Observation initial,
+        CancellationToken ct)
+    {
+        void Append(string json) => ingress.Append(new(Session, null, JsonNode.Parse(json)!.AsObject()));
+        Append("""{"sessionUpdate":"terminal_update","terminalId":"solo"}""");
+        Append("""{"sessionUpdate":"state_update","state":"idle","background":[{"type":"terminal","terminalId":"solo"}]}""");
+        var listed = await writer.ObserveReplacementAsync(initial, ct);
+        Assert.IsNotNull(listed);
+        Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, listed));
+        Assert.AreEqual("solo", (string?)store.ReadContinuation(scope)!.LastState["background"]![0]!["terminalId"]);
+        Append("""{"sessionUpdate":"terminal_update","terminalId":"solo","exitStatus":{"exitCode":0}}""");
+        Append("""{"sessionUpdate":"state_update","state":"idle","background":[]}""");
+        var exited = await writer.ObserveReplacementAsync(listed, ct);
+        Assert.IsNotNull(exited);
+        Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, exited));
+        var retained = new SqliteNativeIngressStore(path).ReadContinuation(scope)!;
+        Assert.IsEmpty(retained.LastState["background"]!.AsArray());
+        Assert.AreEqual(0, (int?)retained.Rows.Single(r => r.Update["exitStatus"] != null).Update["exitStatus"]!["exitCode"]);
+        Append("""{"sessionUpdate":"terminal_output_chunk","terminalId":"unknown","data":"AA=="}""");
+        Assert.IsNull(await writer.ObserveReplacementAsync(exited, ct));
+    }
+
+    static async Task CheckMonitorExit(AgentHost.NativeWriter writer, SqliteNativeIngressStore store,
+        string path, NativeScope scope, NativeIngress ingress, AgentHost.NativeWriter.Observation active,
+        CancellationToken ct)
+    {
+        void Append(string json) => ingress.Append(new(Session, null, JsonNode.Parse(json)!.AsObject()));
+        Append("""{"sessionUpdate":"terminal_output_chunk","terminalId":"term","data":"AP8="}""");
+        Append("""{"sessionUpdate":"tool_call_content_chunk","toolCallId":"watch","content":{"type":"content","content":{"type":"text","text":"done"}}}""");
+        Append("""{"sessionUpdate":"terminal_update","terminalId":"term","exitStatus":{"exitCode":7}}""");
+        // The last state still lists the exited terminal. Keep the saved prefix until refreshed.
+        Assert.IsNull(await writer.ObserveReplacementAsync(active, ct));
+        Assert.AreEqual(active.Next, store.ReadContinuation(scope)!.End);
+        Append("""{"sessionUpdate":"tool_call_update","toolCallId":"watch","status":"completed"}""");
+        Append("""{"sessionUpdate":"state_update","state":"idle","background":[]}""");
+        var done = await writer.ObserveReplacementAsync(active, ct);
+        Assert.IsNotNull(done);
+        Assert.HasCount(5, done.Delta);
+        Assert.AreEqual(NativeCommitResult.Committed, store.CommitContinuation(scope, done));
+        var reopened = new SqliteNativeIngressStore(path);
+        Assert.AreEqual(NativeCommitResult.Unchanged, reopened.CommitContinuation(scope, done));
+        var saved = reopened.ReadContinuation(scope)!;
+        Assert.IsEmpty(saved.LastState["background"]!.AsArray());
+        var patches = saved.Rows.Select(r => r.Update).ToArray();
+        Assert.AreEqual("AP8=", (string?)patches.Single(p => p.ContainsKey("data"))["data"]);
+        Assert.AreEqual(7, (int?)patches.Single(p => p.ContainsKey("exitStatus"))["exitStatus"]!["exitCode"]);
+        Assert.AreEqual("completed", (string?)patches.Single(p => p.ContainsKey("status"))["status"]);
+        Append("""{"sessionUpdate":"state_update","state":"idle","background":[{"type":"tool_call","toolCallId":"watch"}]}""");
+        Assert.IsNull(await writer.ObserveReplacementAsync(done, ct));
+        Assert.AreEqual(done.Next, reopened.ReadContinuation(scope)!.End);
     }
 }
