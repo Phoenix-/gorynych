@@ -248,7 +248,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         {
             old = [.. links];
             links.Clear();
-            foreach (var (session, oldRoute) in route) conductor.InvalidateBackgroundEvidence(session, oldRoute.Rpc);
+            foreach (var (session, oldRoute) in route) conductor.InvalidateRouteEvidence(session, oldRoute.Rpc);
             route.Clear();
             links.Add(link);
         }
@@ -355,7 +355,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
     {
         lock (linksGate)
         {
-            if (route.Remove(sessionId, out var on)) { conductor.InvalidateBackgroundEvidence(sessionId, on.Rpc); on.Sessions.Remove(sessionId); }
+            if (route.Remove(sessionId, out var on)) { conductor.InvalidateRouteEvidence(sessionId, on.Rpc); on.Sessions.Remove(sessionId); }
             if (links.Contains(link)) pinned[sessionId] = link;
         }
         Reap();
@@ -544,14 +544,22 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         rpc.RequestDone = conductor.OnAgentRequestDone;
         rpc.RequestHandler = (req, token) => conductor.OnAgentRequestAsync(this, req, token, rpc);
         var shadow = hello.NativeShadow && conductor.WantsNativeShadow && Name is "claude-acp" or "codex-acp";
-        rpc.NotificationHandler = (method, p) => conductor.OnAgentNotificationAsync(this, method, p, rpc, hello.HostId, shadow);
+        // A returning host may replay a confirmed insertion before its route
+        // is published. Only its negotiated projection can supply this signal.
+        var returningProjection = false;
+        rpc.NotificationHandler = (method, p) => conductor.OnAgentNotificationAsync(this, method, p, rpc, hello.HostId,
+            shadow, Volatile.Read(ref returningProjection));
         var phaseStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         var request = InitializeParams(shadow);
         var init = await rpc.RequestAsync<InitializeRequest, InitializeResponse>(AcpMethods.Agent.Initialize, request, ct);
         var initializeElapsed = System.Diagnostics.Stopwatch.GetElapsedTime(phaseStarted);
         var reattached = init.Meta?[GorynychProtocol.MetaHost]?["reattached"] is JsonValue r && r.TryGetValue<bool>(out var back) && back;
         JsonObject? report = null;
-        if (reattached) report = await rpc.SendRequestAsync(GorynychProtocol.MethodHostState, new JsonObject(), ct) as JsonObject;
+        if (reattached)
+        {
+            Volatile.Write(ref returningProjection, UpstreamV2Projection.ReportsPromptAcceptance(init.Meta));
+            report = await rpc.SendRequestAsync(GorynychProtocol.MethodHostState, new JsonObject(), ct) as JsonObject;
+        }
         var sessions = Strings(report?["sessions"]);
         var expected = Expected;
         var link = new HostLink(rpc, init)
@@ -600,7 +608,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             {
                 replayed = await rpc.SendRequestAsync(GorynychProtocol.MethodHostReplay, new JsonObject { ["after"] = after }, ct);
                 var trimmed = Strings(replayed?["trimmed"]);
-                foreach (var session in trimmed) conductor.HostTrimmed(this, session);
+                foreach (var session in trimmed) conductor.HostTrimmed(this, session, returningProjection);
                 if (replayed?["trimmed"] is JsonArray list && list.Count == trimmed.Count && trimmed.All(s => s.Length > 0))
                     coverage = trimmed.ToHashSet(StringComparer.Ordinal);
             }
@@ -716,7 +724,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             var lost = link.Sessions.ToList();
             foreach (var s in lost)
                 if (route.TryGetValue(s, out var on) && on == link)
-                { conductor.InvalidateBackgroundEvidence(s, on.Rpc); route.Remove(s); }
+                { conductor.InvalidateRouteEvidence(s, on.Rpc); route.Remove(s); }
             link.Sessions.Clear();
             return lost;
         }
@@ -798,7 +806,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         {
             if (links.FirstOrDefault(l => l.Rpc == rpc) is not { } link) return; // it went meanwhile
             if (route.TryGetValue(sessionId, out var was) && was != link)
-            { conductor.InvalidateBackgroundEvidence(sessionId, was.Rpc); was.Sessions.Remove(sessionId); }
+            { conductor.InvalidateRouteEvidence(sessionId, was.Rpc); was.Sessions.Remove(sessionId); }
             route[sessionId] = link;
             link.Sessions.Add(sessionId);
             pinned.Remove(sessionId);
@@ -829,7 +837,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             if (route.TryGetValue(sessionId, out var link) && (expected is null || link.Rpc == expected))
             {
                 route.Remove(sessionId);
-                conductor.InvalidateBackgroundEvidence(sessionId, link.Rpc);
+                conductor.InvalidateRouteEvidence(sessionId, link.Rpc);
                 link.Sessions.Remove(sessionId);
                 link.AirTasks?.Forget(sessionId);
             }
@@ -1132,7 +1140,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         {
             all = [.. links];
             links.Clear();
-            foreach (var (session, oldRoute) in route) conductor.InvalidateBackgroundEvidence(session, oldRoute.Rpc);
+            foreach (var (session, oldRoute) in route) conductor.InvalidateRouteEvidence(session, oldRoute.Rpc);
             route.Clear();
             pinned.Clear();
             claimed.Clear();
@@ -1170,7 +1178,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             closing = closed = true;
             all = [.. links];
             links.Clear();
-            foreach (var (session, oldRoute) in route) conductor.InvalidateBackgroundEvidence(session, oldRoute.Rpc);
+            foreach (var (session, oldRoute) in route) conductor.InvalidateRouteEvidence(session, oldRoute.Rpc);
             route.Clear();
         }
         var running = Interlocked.Exchange(ref instance, null);

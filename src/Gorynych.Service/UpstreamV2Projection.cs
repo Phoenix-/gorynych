@@ -15,6 +15,9 @@ internal static class UpstreamV2Projection
     internal static bool IsNegotiated(JsonNode? meta) =>
         meta?[MetaNegotiatedV2] is JsonValue value && value.TryGetValue<bool>(out var negotiated) && negotiated;
 
+    internal static bool ReportsPromptAcceptance(JsonNode? meta) => IsNegotiated(meta) &&
+        meta?[UpstreamV2Connection.PromptAcceptance] is JsonValue cap && cap.TryGetValue<bool>(out var enabled) && enabled;
+
     internal static JsonObject Initialize(V2.InitializeResponse response, bool peerTerminal)
     {
         var native = JsonSerializer.SerializeToNode(response, V2.AcpV2JsonContext.Default.InitializeResponse)!.AsObject();
@@ -28,6 +31,7 @@ internal static class UpstreamV2Projection
         visible.Remove(GorynychProtocol.CapPeerTerminalAdapter);
         visible.Remove(GorynychProtocol.CapPeerTerminalReceiver);
         visible[MetaNegotiatedV2] = true;
+        visible[UpstreamV2Connection.PromptAcceptance] = true;
         if (peerTerminal) visible[GorynychProtocol.CapPeerTerminalAdapter] = true;
         legacy["_meta"] = visible;
 

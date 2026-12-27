@@ -252,6 +252,20 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      message can be mistaken for an echo.
      The journal writer stays v1.
 4. **v2 client face** (decisions 3 and 4).
+   - **Adapter-owned insertion.** For an ordinary root `session/prompt` with
+     one text block and no key, a negotiated v2 upstream with the
+     [host projection](service-protocol.md#adapter-hosts) supplies the
+     [insertion response and message ID](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle).
+     This applies to new input from direct and bridged ACP v2 clients.
+     No existing user message, alias or key changes owner. Older hosts,
+     v1, AHP, slash commands, child reports, multipart input, Steer and
+     explicit keyed prompts keep their existing paths.
+     A submission can be withdrawn before the first write. After the write
+     starts, an explicit withdrawal follows the request and the adapter
+     decides whether insertion won. A lost client connection does not
+     withdraw it. The caller receives the adapter's ID independently of
+     the cache append or the later foreground outcome. An unmatched echo,
+     a missing response or an empty ID cannot supply that result.
    - **4a (implemented).** Per-connection handshake, `session/new`, prompt insertion
      acknowledgement, session-wide cancellation of held v2 prompts, and live projection
      of the journal model. Upstream-originated work reports its own stop reason or

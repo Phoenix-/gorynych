@@ -41,6 +41,7 @@ internal sealed class UpstreamV2Session
         const int MaxEchoes = 64;
         int remainingBytes = 1 << 20;
         bool overflow, lostContinuity;
+        bool sawRunning, endedBeforeAck;
 
         public readonly TaskCompletionSource<JsonObject> Idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public string? NativeMessageId { get; private set; }
@@ -67,13 +68,15 @@ internal sealed class UpstreamV2Session
             echoes.Add(messageId, current);
         }
 
-        public void Accept(string messageId, bool foregroundActive, Guid? interval)
+        public void Accept(string messageId, bool foregroundActive, Guid? interval, bool adapterReceipt = false)
         {
             NativeMessageId = messageId;
             var seen = echoes?.GetValueOrDefault(messageId);
             echoes = null;
             if (seen is null && current is not null) receipt?.Invalidate();
-            if (seen is null && overflow)
+            // An uncorrelated running/idle pair cannot complete this prompt.
+            // Waiting for the next turn's idle would also misattribute work.
+            if (seen is null && (overflow || adapterReceipt && endedBeforeAck && !foregroundActive))
             {
                 current = null;
                 Idle.TrySetException(new JsonRpcException(JsonRpcException.InternalError,
@@ -91,6 +94,11 @@ internal sealed class UpstreamV2Session
 
         public void ObserveForeground(string? state, JsonObject row, Guid? interval, int frameBytes)
         {
+            if (NativeMessageId is null)
+            {
+                if (state is "running" or "requires_action") sawRunning = true;
+                if (state == "idle" && sawRunning) endedBeforeAck = true;
+            }
             if (current is not { Terminal: null } work) return;
             switch (work.Running, state)
             {
@@ -125,12 +133,12 @@ internal sealed class UpstreamV2Session
 
     public bool HasObservedInsertion(PromptExchange exchange) { lock (gate) return exchange.HasObservedInsertion; }
 
-    public void Accept(PromptExchange exchange, string messageId, string? legacyMessageId)
+    public void Accept(PromptExchange exchange, string messageId, string? legacyMessageId, bool adapterReceipt = false)
     {
         lock (gate)
         {
             if (legacyMessageId is { Length: > 0 }) RememberLegacyUserId(messageId, legacyMessageId);
-            exchange.Accept(messageId, foregroundActive, observedInterval);
+            exchange.Accept(messageId, foregroundActive, observedInterval, adapterReceipt);
         }
     }
 

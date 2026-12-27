@@ -176,6 +176,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             {
                 var response = await upstream.SendRequestAsync(Initialize,
                     UpstreamAcpHandshake.OfferReadCursors(request.Params!.DeepClone().AsObject()), ct);
+                if (response?["_meta"] is JsonObject oneMeta) oneMeta.Remove(PromptAcceptance);
                 ReadCapabilities(response?["_meta"]);
                 if (response is JsonObject legacy)
                     UpstreamAcp.MarkOptions(legacy, legacy["agentCapabilities"]?["sessionCapabilities"]?["options"] is JsonObject);
@@ -210,6 +211,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 UpstreamAcpHandshake.Version2 two => UpstreamV2Projection.Initialize(two.Response, peerTerminal),
                 _ => throw new InvalidOperationException("Unknown upstream ACP version"),
             };
+            if (selected is UpstreamAcpHandshake.Version1 && projected?["_meta"] is JsonObject legacyMeta)
+                legacyMeta.Remove(PromptAcceptance);
             v2Steering = selected is UpstreamAcpHandshake.Version2 && AcpSteering.Supports(projected);
             if (v2Steering && projected?["_meta"] is JsonObject extensions)
             {
@@ -490,16 +493,25 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         try
         {
             var legacyMessageId = UpdateMetadata.Text(meta?[GorynychProtocol.MetaMessageId]);
+            var relay = promptId is { Length: > 0 } && meta?[PromptAcceptance] is JsonValue flag &&
+                flag.TryGetValue<bool>(out var requested) && requested;
+            var incomplete = false;
+            void ObserveResult(JsonNode? response)
+            {
+                if (response is JsonObject reply && UpdateMetadata.Text(reply["messageId"]) is { Length: > 0 } id &&
+                    (!relay || !string.IsNullOrWhiteSpace(id)))
+                    session.Accept(exchange, id, relay ? id : legacyMessageId, adapterReceipt: relay);
+            }
             try
             {
-                await SendPromptAsync(sessionId, request, ct, result =>
-                {
-                    if (result is JsonObject reply && UpdateMetadata.Text(reply["messageId"]) is { Length: > 0 } id)
-                        session.Accept(exchange, id, legacyMessageId);
-                });
+                if (relay)
+                    incomplete = await SendForInsertionAsync(sessionId, request, promptId!, ObserveResult, ct);
+                else
+                    await SendPromptAsync(sessionId, request, ct, ObserveResult);
             }
             catch (JsonRpcException e) when (e.Code == JsonRpcException.RequestCancelled)
             {
+                if (relay) throw;
                 if (!session.HasObservedInsertion(exchange) && promptId is { Length: > 0 } &&
                     UpdateMetadata.Text(meta?[GorynychProtocol.MetaMailboxMessage]) is { Length: > 0 })
                     throw new JsonRpcException(JsonRpcException.RequestCancelled,
@@ -508,9 +520,12 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             }
             if (exchange.NativeMessageId is null)
                 throw new JsonRpcException(JsonRpcException.InternalError, "Upstream ACP v2 did not acknowledge a message ID.");
-            var idle = await WaitForPeerAsync(exchange.Idle.Task, ct);
+            var idle = await WaitForPeerAsync(exchange.Idle.Task, relay ? CancellationToken.None : ct);
             if (ObserveBinding is { } binding)
                 NotifyObserver(binding, new(sessionId, legacyMessageId, exchange.NativeMessageId, exchange.Interval));
+            if (incomplete)
+                throw new JsonRpcException(JsonRpcException.InternalError,
+                    "The prompt was inserted, but the stream of updates is incomplete. Check the native history before continuing.");
             var result = UpstreamV2Projection.PromptResult(idle);
             if (receipt is not null && UpdateMetadata.Text(idle["stopReason"]) == "end_turn" &&
                 Guid.TryParseExact(exchange.NativeMessageId, "D", out var native) &&
@@ -583,6 +598,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             await Task.WhenAny(boundary.Written.Task, local.Completion);
         if (!IsV2 || method != Update)
         {
+            if (method == Update && args?["_meta"] is JsonObject metadata) metadata.Remove(PromptAcceptance);
             await local.SendNotificationAsync(method, args);
             return;
         }
@@ -628,6 +644,11 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             if (openSessions.ContainsKey(root) && !openSessions.ContainsKey(child))
                 subagents.Announce(id, child, root);
         }
+        if (owner is null && batch is null && !session.Reopening &&
+            UpdateMetadata.Text(update["sessionUpdate"]) is "user_message" or "user_message_chunk" &&
+            pendingPrompts.TryGetValue(id, out var awaiting))
+            awaiting.Hold(update, echo: true);
+
         // SendMessage can resume a child under its existing ID. Ownership is
         // connection-wide, while the root prompt bounds which tool updates count.
         if (owner is not null && UpdateMetadata.Text(update["sessionUpdate"]) == "tool_call_update" &&
@@ -658,6 +679,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         var parameters = new JsonObject { ["sessionId"] = sessionId, ["update"] = update };
         if (capturePromptId is not null)
             parameters["_meta"] = new JsonObject { [GorynychProtocol.MetaBoundReportPrompt] = capturePromptId };
+        if (!pendingPrompts.IsEmpty && pendingPrompts.TryGetValue(subagents.RootOf(sessionId) ?? sessionId, out var pending)
+            && pending.Hold(parameters)) return Task.CompletedTask;
         return local.SendNotificationAsync(Update, parameters);
     }
 }

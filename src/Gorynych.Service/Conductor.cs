@@ -956,10 +956,14 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>A host kept fewer updates than the session missed: the journal lacks some, and says so.</summary>
-    internal void HostTrimmed(AgentHost host, string sessionId)
+    internal void HostTrimmed(AgentHost host, string sessionId, bool returningProjection)
     {
         ServiceLog.Warn($"{host.Name} {sessionId}: its host had let go of updates this service had not journaled; the journal is marked trimmed");
-        Feed(sessionId).Journal.MarkTrimmed();
+        // An insertion can be among the numbered frames the host already
+        // evicted. The surviving terminal cannot certify the missing prefix.
+        var feed = Feed(sessionId);
+        if (returningProjection) feed.MarkReplayGap();
+        else feed.Journal.MarkTrimmed();
     }
 
     /// <summary>
@@ -1807,9 +1811,13 @@ public sealed partial class Conductor : IAsyncDisposable
 
     // Re-resolve both the session and its current route at every evidence read. The
     // observation itself is never authority to select or reopen a session/host.
-    internal void InvalidateBackgroundEvidence(string sessionId, JsonRpcConnection source)
+    internal void InvalidateRouteEvidence(string sessionId, JsonRpcConnection source)
     {
-        if (feeds.TryGetValue(sessionId, out var feed)) { feed.InvalidateBackgroundEvidence(source); feed.InvalidateAssignmentEvidence(source); feed.ClearReattachedOpenRoute(source); }
+        if (!feeds.TryGetValue(sessionId, out var feed)) return;
+        if (feed.PendingAdapterPrompt is { } pending && pending.Route.Rpc == source) pending.Revoked = true;
+        feed.InvalidateBackgroundEvidence(source);
+        feed.InvalidateAssignmentEvidence(source);
+        feed.ClearReattachedOpenRoute(source);
     }
 
     internal BackgroundEvidence? CurrentBackgroundEvidence(string sessionId)
@@ -1821,7 +1829,8 @@ public sealed partial class Conductor : IAsyncDisposable
 
     // ---------------------------------------------------------------- from agents
 
-    internal async Task OnAgentNotificationAsync(AgentHost host, string method, JsonNode? @params, JsonRpcConnection? source = null, string? sourceHostId = null, bool nativeShadow = false)
+    internal async Task OnAgentNotificationAsync(AgentHost host, string method, JsonNode? @params, JsonRpcConnection? source = null,
+        string? sourceHostId = null, bool nativeShadow = false, bool returningProjection = false)
     {
         if (method == GorynychProtocol.MethodHostState)
         {
@@ -1968,8 +1977,29 @@ public sealed partial class Conductor : IAsyncDisposable
                 }));
                 return;
             }
+            // Validate private origin before a packet can advance the host cursor.
+            var receipt = @params["_meta"]?[UpstreamV2Connection.PromptAcceptance];
+            var insertionAttempt = feed.PendingAdapterPrompt;
+            var hostStamp = UpdateMetadata.Text(update["_meta"]?[GorynychProtocol.MetaHostSeq]);
+            if (receipt is not null && !AcceptsInsertionFrame(host, feed, source, sourceHostId,
+                returningProjection, insertionAttempt, hostStamp, update, receipt)) return;
             // From a host: taken once, though a host that comes back sends what it kept again.
-            if (update["_meta"]?[GorynychProtocol.MetaHostSeq] is JsonValue s && s.TryGetValue<string>(out var hostSeq) && !feed.TakeFromHost(hostSeq)) return;
+            if (hostStamp is not null && !feed.TakeFromHost(hostStamp)) return;
+            if (receipt is not null)
+            {
+                if (UpdateMetadata.Text(receipt) == "gap")
+                {
+                    ServiceLog.Warn($"{sessionId}: upstream updates exceeded the prompt staging budget");
+                    feed.MarkReplayGap();
+                    return;
+                }
+                if (insertionAttempt is not null)
+                {
+                    await ObserveInsertionAsync(host, feed, source!, update, insertionAttempt);
+                    return;
+                }
+                // A returning host can restore the numbered update without a live caller.
+            }
             if (host.Name == "claude-acp") feed.Active(options.Time.GetUtcNow()); // include consumed AIR activity
             if ((bool?)update["_meta"]?["gorynych/airActivity"] == true)
             {
@@ -3891,9 +3921,9 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if (idempotencyKey is null)
         {
-            var id = SessionFeed.NewMessageId();
-            await InsertV2PromptAsync(client, request, id, new SessionFeed.V2Insertion(), ct);
-            return new JsonObject { ["messageId"] = id };
+            var insertion = new SessionFeed.V2Insertion();
+            await InsertV2PromptAsync(client, request, null, insertion, ct);
+            return new JsonObject { ["messageId"] = insertion.MessageId };
         }
 
         var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(idempotencyKey));
@@ -3923,7 +3953,7 @@ public sealed partial class Conductor : IAsyncDisposable
         return new JsonObject { ["messageId"] = messageId };
     }
 
-    async Task InsertV2PromptAsync(ClientConnection client, JsonRpcRequest request, string messageId, SessionFeed.V2Insertion insertion,
+    async Task InsertV2PromptAsync(ClientConnection client, JsonRpcRequest request, string? messageId, SessionFeed.V2Insertion insertion,
         CancellationToken ct)
     {
         var turn = PromptAsync(client, request, ct, messageId, insertion: insertion);
@@ -3931,6 +3961,9 @@ public sealed partial class Conductor : IAsyncDisposable
         if (!insertion.Acknowledged.Task.IsCompleted)
         {
             await turn;
+            if (insertion.ForwardedForAcceptance)
+                throw new JsonRpcException(JsonRpcException.InternalError,
+                    "The adapter's insertion response was lost. The prompt may have been inserted.");
             throw new JsonRpcException(JsonRpcException.RequestCancelled, "The prompt was cancelled before insertion.");
         }
         Track(ObserveTurnAsync());
@@ -3955,7 +3988,7 @@ public sealed partial class Conductor : IAsyncDisposable
             foreach (var name in new[] { GorynychProtocol.MetaReportId, GorynychProtocol.MetaReportCapture, GorynychProtocol.MetaReportDelivery, GorynychProtocol.MetaPeerTerminal,
                 GorynychProtocol.MetaAssignmentId, GorynychProtocol.MetaOrigin, GorynychProtocol.MetaMailboxMessage, GorynychProtocol.MetaHostBackgroundEvidence, GorynychProtocol.MetaBackgroundCompleteStream,
                 GorynychProtocol.MetaSender, GorynychProtocol.MetaParentSessionId, GorynychProtocol.MetaFromSessionId,
-                GorynychProtocol.MetaCodexLoadedIdle }) untrusted.Remove(name);
+                GorynychProtocol.MetaCodexLoadedIdle, UpstreamV2Connection.PromptAcceptance }) untrusted.Remove(name);
             prompt.Meta = untrusted.DeepClone().AsObject();
         }
         var promptId = PromptIdOf(prompt);
@@ -4026,6 +4059,14 @@ public sealed partial class Conductor : IAsyncDisposable
             // This service exits for a restart and leaves the hosts running.
             if (!use.Feed.WasHanded(key))
             {
+                if (insertion?.ForwardedForAcceptance == true)
+                {
+                    // The host can have read a complete frame before this pipe
+                    // reported its write failure. Never authorize a bridge retry.
+                    livesOn = true;
+                    throw new JsonRpcException(JsonRpcException.InternalError,
+                        "The host write failed during restart. The prompt may have been inserted.");
+                }
                 failure = Restarting(); // it never reached the agent: it goes whole to the next service
                 throw failure;
             }
@@ -4060,7 +4101,7 @@ public sealed partial class Conductor : IAsyncDisposable
             if (!IsRestartingRefusal(failure) && !livesOn)
                 await use.Feed.WaitForSteeringAsync();
             if (!contentRefused && !IsRestartingRefusal(failure) && !livesOn && failure is not ReportPersistenceException &&
-                (insertion is null || insertion.Journaled))
+                (insertion is null || insertion.Journaled || insertion.ForwardedForAcceptance && insertion.Acknowledged.Task.IsCompletedSuccessfully))
                 await MarkPromptEndAsync(use.Feed, promptId, result, failure);
             use.Feed.EndPrompt(key);
             if (liftedHold) { QueueMailbox(prompt.SessionId); QueueReportDeliveries(prompt.SessionId); QueueRecoveredHeldSpawn(prompt.SessionId); }
@@ -4585,30 +4626,36 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if (handedSignal is not null || insertion is not null) ct.ThrowIfCancellationRequested();
         if (cancelled()) return Cancelled();
-        // Journal the user's message, show it to the session's other clients, and use the
-        // first prompt as the title until the harness provides one.
-        messageId ??= SessionFeed.NewMessageId(); // one message, however many blocks
-        // The prompt's ID goes with its text: a client on the link never gets its own text live, and
-        // drops it when a resume after a reconnect sends it from the journal; the others learn its turn.
         var promptId = PromptIdOf(prompt);
-        List<JsonObject>? blocks = insertion is null ? null : [];
-        foreach (var block in prompt.Prompt)
+        var host = HostOf(record);
+        var adapter = BeginAdapterPrompt(host, feed, record, rpc, prompt, localCommand, insertion);
+        if (adapter is null)
         {
-            var meta = new JsonObject();
-            if (promptId is not null) meta[GorynychProtocol.MetaPromptId] = promptId;
-            if (localCommand) meta[GorynychProtocol.MetaLocalCommand] = true;
-            var update = AcpJson.ToNode<SessionUpdate>(new SessionUpdateUserMessageChunk
+            // Journal the user's message, show it to the session's other clients, and use the
+            // first prompt as the title until the harness provides one.
+            messageId ??= SessionFeed.NewMessageId(); // one message, however many blocks
+            // The prompt's ID goes with its text: a client on the link never gets its own text live, and
+            // drops it when a resume after a reconnect sends it from the journal; the others learn its turn.
+            if (insertion is not null) insertion.MessageId = messageId;
+            List<JsonObject>? blocks = insertion is null ? null : [];
+            foreach (var block in prompt.Prompt)
             {
-                Content = block, MessageId = messageId,
-                Meta = meta.Count > 0 ? meta : null,
-            })!.AsObject();
-            if (blocks is null) await feed.PublishAsync(update, except: client, () => store.Touch(record.SessionId));
-            else blocks.Add(update);
+                var meta = new JsonObject();
+                if (promptId is not null) meta[GorynychProtocol.MetaPromptId] = promptId;
+                if (localCommand) meta[GorynychProtocol.MetaLocalCommand] = true;
+                var update = AcpJson.ToNode<SessionUpdate>(new SessionUpdateUserMessageChunk
+                {
+                    Content = block, MessageId = messageId,
+                    Meta = meta.Count > 0 ? meta : null,
+                })!.AsObject();
+                if (blocks is null) await feed.PublishAsync(update, except: client, () => store.Touch(record.SessionId));
+                else blocks.Add(update);
+            }
+            if (blocks is not null)
+                await feed.PublishV2PromptAsync(blocks, () => store.Touch(record.SessionId),
+                    insertion!, cancelled, ct);
+            await ProvisionalTitleAsync(feed, record, rpc, prompt.Prompt);
         }
-        if (blocks is not null)
-            await feed.PublishV2PromptAsync(blocks, () => store.Touch(record.SessionId),
-                insertion!, cancelled, ct);
-        await ProvisionalTitleAsync(feed, record, rpc, prompt.Prompt);
         // A turn outlives the client that started it: closing the GUI must not stop the agent.
         // Stopping a turn is an explicit session/cancel, which must reach the agent after the
         // prompt, so both go through the session's forward gate.
@@ -4617,30 +4664,38 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             Task<JsonNode?> response;
             var startAttempted = false;
-            await feed.ForwardGate.WaitAsync(CancellationToken.None);
+            await feed.ForwardGate.WaitAsync(adapter is null ? CancellationToken.None : ct);
             try
             {
                 if (handedSignal is not null) ct.ThrowIfCancellationRequested();
                 if (cancelled() || insertion?.Keyed == true && ct.IsCancellationRequested)
                 {
-                    // The entire message is already in the conversation. Acknowledge it
-                    // and finish the turn without handing it to the adapter.
+                    // Local insertion may already have completed. The adapter-owned
+                    // path still has no insertion and will report cancellation.
                     insertion?.Complete(SessionJournal.PromptReceiptState.Cancelled);
                     return Cancelled();
                 }
                 // Read the trusted stored assignment at admission, after the turn gates.
                 var current = store.Get(record.SessionId);
                 if (current is { PendingSpawn: true }) throw PendingSpawnError(record.SessionId);
-                var assignment = current?.SpawnAssignment;
-                var openAssignment = (string?)assignment?["status"] == "open" &&
-                    (string?)assignment?["child"] == record.SessionId && (string?)assignment?["parent"] == record.ParentSessionId;
-                report = AdmitReport(record, rpc, promptId!, "user:" + messageId, ReportCause.User,
-                    openAssignment ? (string?)assignment?["assignmentId"] : null, messageId,
-                    openAssignment ? (string?)assignment?["generation"] : null);
-                var forwarded = WithReport(WithMessageId(request.Params, messageId), report);
-                feed.InvalidateConfirmedIdle();
-                startAttempted = true;
-                response = await rpc.StartRequestAsync(request.Method, forwarded, CancellationToken.None);
+                if (adapter is not null)
+                {
+                    feed.InvalidateConfirmedIdle();
+                    response = await ForwardForInsertionAsync(host, feed, adapter, client, request, cancelled, ct);
+                }
+                else
+                {
+                    var assignment = current?.SpawnAssignment;
+                    var openAssignment = (string?)assignment?["status"] == "open" &&
+                        (string?)assignment?["child"] == record.SessionId && (string?)assignment?["parent"] == record.ParentSessionId;
+                    report = AdmitReport(record, rpc, promptId!, "user:" + messageId, ReportCause.User,
+                        openAssignment ? (string?)assignment?["assignmentId"] : null, messageId,
+                        openAssignment ? (string?)assignment?["generation"] : null);
+                    var forwarded = WithReport(WithMessageId(request.Params, messageId!), report);
+                    feed.InvalidateConfirmedIdle();
+                    startAttempted = true;
+                    response = await rpc.StartRequestAsync(request.Method, forwarded, CancellationToken.None);
+                }
                 handed();
                 handedSignal?.TrySetResult();
                 insertion?.Complete(SessionJournal.PromptReceiptState.Handed);
@@ -4682,7 +4737,11 @@ public sealed partial class Conductor : IAsyncDisposable
             if (options.AcpV2) await feed.PublishV2StateAsync("idle", e.Message);
             throw;
         }
-        finally { ForgetAdmission(report); }
+        finally
+        {
+            if (adapter is not null) feed.PendingAdapterPrompt = null;
+            ForgetAdmission(report);
+        }
     }
 
     /// <summary>

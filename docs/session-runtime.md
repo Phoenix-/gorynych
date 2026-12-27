@@ -319,6 +319,31 @@ facts before enabling the dependent projection. This experiment establishes
 a retention requirement, not a particular new journal encoding.
 
 
+## Adapter insertion checks
+
+The [ordinary prompt tests](../tests/Gorynych.Tests/ClientV2FaceTests.AdapterPrompt.cs)
+use the normal Conductor and upstream projection, including the hosted
+pipe. They check early and late events, a missing response, the two
+cancellation boundaries, a new owner on the same connection, a failed
+cache write and a host returning with a buffered insertion. If the
+returning host reports a lost range, even a retained terminal cannot
+prove which inputs survived. A full v2 replay fails before its first
+frame until the history has been replaced. Count actual adapter calls
+separately from the service's local journal entries.
+
+[The opt-in test](../tests/Gorynych.Tests/ClientV2FaceTests.AdapterPromptLive.cs)
+requires `GORYNYCH_LIVE=1`, `GORYNYCH_LIVE_PROMPT_ACK=1` and the selected
+adapter entry in `GORYNYCH_CODEX_DIALOGUE_ENTRY` or
+`GORYNYCH_CLAUDE_PROCESSING_ENTRY`. Launch Claude ACP with v2 enabled.
+The two readers alternate identical text submissions. Each adapter
+returned two distinct IDs. Both readers recovered them with the same
+content on two further opens using fresh service directories, each
+seeded only with the native session address and working directory.
+The outgoing adapter pipe carried two prompts in the initial run and
+zero on both cold opens. This checks completed text turns. Crash
+durability, model consumption and general transcript fidelity require
+separate evidence.
+
 ## Retry and host replacement
 
 Cold reconstruction has an independent coverage requirement. A native
