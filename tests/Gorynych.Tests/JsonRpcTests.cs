@@ -16,6 +16,93 @@ public sealed class JsonRpcTests
     }
 
     [TestMethod]
+    public async Task CancelForwardQueuedBehindAnotherWrite()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cancel = new CancellationTokenSource();
+        var output = new StuckStream();
+        await using var rpc = new JsonRpcConnection(new DuplexLink().ClientEnd.Input, output, "client");
+        rpc.Start();
+        var stuck = rpc.SendNotificationAsync("stuck", null);
+        await output.Writing.Task.WaitAsync(limit.Token);
+        bool admitted = false;
+        try
+        {
+            var queued = rpc.ForwardRequestAsync("prompt", null, () => admitted = true, cancel.Token);
+            cancel.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => queued.WaitAsync(TimeSpan.FromSeconds(3)));
+            Assert.IsFalse(admitted);
+            Assert.IsFalse(rpc.IsClosed);
+            Assert.IsFalse(stuck.IsCompleted);
+        }
+        finally
+        {
+            await rpc.DisposeAsync();
+            await Assert.ThrowsExactlyAsync<IOException>(() => stuck.WaitAsync(limit.Token));
+        }
+    }
+
+    [TestMethod]
+    public async Task ForwardWithoutAdmissionSendsNothing()
+    {
+        var (client, agent) = Link();
+        await using (client) await using (agent)
+        {
+            var sent = 0;
+            client.Trace = (direction, _) => { if (direction == ">") Interlocked.Increment(ref sent); };
+            client.Start();
+            agent.Start();
+            using var cancel = new CancellationTokenSource();
+            var refusal = await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
+                client.ForwardRequestAsync("prompt", null, () => false, cancel.Token));
+            Assert.AreEqual(JsonRpcException.InvalidRequest, refusal.Code);
+            cancel.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() =>
+                client.ForwardRequestAsync("prompt", null, () => true, cancel.Token));
+            Assert.AreEqual(0, sent);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ForwardRelaysWithdrawalButOnlyThePeerDecidesWhetherItWon(bool inserted)
+    {
+        var (client, agent) = Link();
+        await using (client) await using (agent)
+        {
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var cancel = new CancellationTokenSource();
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            agent.RequestHandler = async (request, ct) =>
+            {
+                if (request.Method == "other") return JsonValue.Create("ok");
+                using var registered = ct.Register(() => cancelled.TrySetResult());
+                started.SetResult();
+                await finish.Task.WaitAsync(limit.Token);
+                if (!inserted) ct.ThrowIfCancellationRequested();
+                return new JsonObject { ["messageId"] = "accepted" };
+            };
+            client.Start();
+            agent.Start();
+            var result = client.ForwardRequestAsync("prompt", null, () => true, cancel.Token);
+            await started.Task.WaitAsync(limit.Token);
+            cancel.Cancel();
+            await cancelled.Task.WaitAsync(limit.Token);
+            Assert.IsFalse(result.IsCompleted);
+            Assert.AreEqual("ok", (string?)await client.ForwardRequestAsync("other", null, () => true, limit.Token));
+            finish.SetResult();
+            if (inserted)
+                Assert.AreEqual("accepted", (string?)(await result.WaitAsync(limit.Token))?["messageId"]);
+            else
+                Assert.AreEqual(JsonRpcException.RequestCancelled,
+                    (await Assert.ThrowsExactlyAsync<JsonRpcException>(() => result.WaitAsync(limit.Token))).Code);
+        }
+    }
+
+    [TestMethod]
     public async Task Request_ReturnsResult_AndNotificationsArriveFirst()
     {
         var (client, agent) = Link();
