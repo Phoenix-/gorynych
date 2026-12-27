@@ -201,11 +201,19 @@ public sealed class JsonRpcConnection : IAsyncDisposable
     /// still await the actual response. Closing the connection ends the wait.
     /// </summary>
     public async Task<JsonNode?> ForwardRequestAsync(string method, JsonNode? parameters,
-        Func<bool> commit, CancellationToken ct)
+        Func<bool> commit, CancellationToken ct) =>
+        await await StartForwardRequestAsync(method, parameters, commit, ct);
+
+    /// <summary>
+    /// Like ForwardRequestAsync, but release the caller's ordering gate after the frame is written.
+    /// A relay can distinguish explicit withdrawal from losing the downstream connection.
+    /// </summary>
+    public async Task<Task<JsonNode?>> StartForwardRequestAsync(string method, JsonNode? parameters,
+        Func<bool> commit, CancellationToken ct, Action<JsonNode?>? onReceipt = null, Func<bool>? canWithdraw = null)
     {
         ArgumentNullException.ThrowIfNull(commit);
         ct.ThrowIfCancellationRequested();
-        var (id, message, result) = PrepareRequest(method, parameters, null, null);
+        var (id, message, result) = PrepareRequest(method, parameters, onReceipt, null);
         try
         {
             if (!await WriteCoreAsync(message, commit, admission: ct).ConfigureAwait(false))
@@ -221,15 +229,20 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         }
 
         // Register after writing so the withdrawal cannot overtake the request.
-        using var registration = ct.Register(() => _ = WithdrawAsync());
-        return await result.Task.ConfigureAwait(false);
+        return WaitForOutcomeAsync();
+
+        async Task<JsonNode?> WaitForOutcomeAsync()
+        {
+            using var registration = ct.Register(() => _ = WithdrawAsync());
+            return await result.Task.ConfigureAwait(false);
+        }
 
         async Task WithdrawAsync()
         {
             try
             {
                 await SendGuardedNotificationAsync(CancelNotification, new JsonObject { ["requestId"] = id },
-                    () => pending.ContainsKey(id)).ConfigureAwait(false);
+                    () => pending.ContainsKey(id) && (canWithdraw?.Invoke() ?? true)).ConfigureAwait(false);
             }
             catch (IOException) { /* Connection loss settles the pending call. */ }
         }
