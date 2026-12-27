@@ -855,7 +855,9 @@ public sealed class ResumableLinkTests
 
     [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]
-    public async Task ARefusalThatComesAfterTheCallOff_GoesAgainAtOnceToTheSameService()
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ARefusalThatComesAfterTheCallOff_GoesAgainOnlyForARestart(bool restart)
     {
         // A service that sends, on cue, the order the real one may but cannot be made to: the
         // call-off of a restart before the refusal of a prompt that restart made.
@@ -881,7 +883,9 @@ public sealed class ResumableLinkTests
                         await fake!.SendNotificationAsync(GorynychProtocol.MethodRestarting, new JsonObject { ["restart"] = 7 });
                         await fake.SendNotificationAsync(GorynychProtocol.MethodRestartAborted, new JsonObject { ["restart"] = 7 });
                         await Task.Delay(300); // the link has released what it held by now: nothing
-                        throw new JsonRpcException(JsonRpcException.InternalError, "restarting",
+                        // Older services could also pass through an adapter error
+                        // with these fields. A different code is never a refusal.
+                        throw new JsonRpcException(restart ? JsonRpcException.InternalError : JsonRpcException.InvalidParams, "restarting",
                             new JsonObject { [GorynychProtocol.MetaRestarting] = true, [GorynychProtocol.MetaRestart] = 7 });
                     case AcpMethods.Agent.SessionPrompt:
                         return new JsonObject { ["stopReason"] = "end_turn" };
@@ -899,13 +903,22 @@ public sealed class ResumableLinkTests
         await zed.SendRequestAsync(AcpMethods.Agent.Initialize, new JsonObject { ["protocolVersion"] = 1 }).WaitAsync(Wait);
         await zed.SendRequestAsync(AcpMethods.Agent.SessionNew, new JsonObject { ["cwd"] = Path.GetTempPath(), ["mcpServers"] = new JsonArray() }).WaitAsync(Wait);
 
-        var result = await zed.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject
+        var result = zed.SendRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject
         {
             ["sessionId"] = "s1", ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "one" }),
         }).WaitAsync(Wait);
 
-        Assert.AreEqual("end_turn", (string?)result!["stopReason"]);
-        Assert.AreEqual(2, Volatile.Read(ref prompts), "sent again to the service that called the restart off, at once");
+        if (restart)
+        {
+            Assert.AreEqual("end_turn", (string?)(await result)!["stopReason"]);
+            Assert.AreEqual(2, Volatile.Read(ref prompts), "sent again to the service that called the restart off, at once");
+        }
+        else
+        {
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => result);
+            Assert.AreEqual(JsonRpcException.InvalidParams, error.Code);
+            Assert.AreEqual(1, Volatile.Read(ref prompts));
+        }
         await zed.DisposeAsync();
         Assert.AreEqual(0, await running.WaitAsync(Wait), "the client went: the link ends");
         await fake.DisposeAsync();

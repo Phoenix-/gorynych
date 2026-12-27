@@ -114,6 +114,9 @@ public sealed class JsonRpcConnection : IAsyncDisposable
     /// </summary>
     public Action<JsonRpcRequest>? RequestDone { get; set; }
 
+    /// <summary>Local control fields to discard from the peer's JSON-RPC error data before exposing it to callers.</summary>
+    public IReadOnlyList<string>? LocalErrorDataKeys { get; set; }
+
     /// <summary>Handles notifications from the peer, one at a time in arrival order.</summary>
     public Func<string, JsonNode?, Task>? NotificationHandler { get; set; }
 
@@ -396,7 +399,10 @@ public sealed class JsonRpcConnection : IAsyncDisposable
             {
                 var code = error["code"] is JsonValue c && c.TryGetValue<int>(out var ci) ? ci : JsonRpcException.InternalError;
                 var text = error["message"] is JsonValue t && t.TryGetValue<string>(out var ts) ? ts : "error";
-                tcs.TrySetException(new JsonRpcException(code, text, error["data"]?.DeepClone()));
+                var data = error["data"]?.DeepClone();
+                if (data is JsonObject fields && LocalErrorDataKeys is { } reserved)
+                    foreach (var field in reserved) fields.Remove(field);
+                tcs.TrySetException(new JsonRpcException(code, text, data));
             }
             else
             {

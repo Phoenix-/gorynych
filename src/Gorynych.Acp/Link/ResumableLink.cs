@@ -1400,7 +1400,10 @@ public sealed class ResumableLink
     static long? Number(JsonNode? node) => node is JsonValue v && v.TryGetValue<long>(out var n) ? n : null;
 
     static bool IsRestarting(JsonObject response) =>
-        response["error"]?["data"]?[GorynychProtocol.MetaRestarting] is JsonValue v && v.TryGetValue<bool>(out var restarting) && restarting;
+        response["error"] is JsonObject error && error["code"] is JsonValue code &&
+        code.TryGetValue<int>(out var number) && number == JsonRpcException.InternalError &&
+        error["data"] is JsonObject data && data[GorynychProtocol.MetaRestarting] is JsonValue v &&
+        v.TryGetValue<bool>(out var restarting) && restarting;
 
     static string? Text(JsonNode? node) => node is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
 
