@@ -216,8 +216,7 @@ public sealed class SteeringTests
         var batch = mailbox.SteerCandidates("session");
         Assert.IsTrue(mailbox.ClaimSteerBatch(batch));
         mailbox.MarkSteerBatchDelivered(batch, "session", new("turn", "host", "1", awaitingResponse));
-        var method = typeof(Conductor).GetMethod("MarkPromptEndAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-        await (Task)method.Invoke(conductor, [conductor.Feed("session"), "turn", null, new IOException("host lost"), null])!;
+        Assert.IsTrue(await conductor.MarkPromptEndAsync(conductor.Feed("session"), "turn", null, new IOException("host lost")));
         Assert.AreEqual(0, mailbox.PendingSteerReadChecks().Count);
         Assert.AreEqual(0, mailbox.Read("session", 0, 10, pendingOnly: true).Count);
     }
@@ -233,10 +232,9 @@ public sealed class SteeringTests
         Assert.IsTrue(mailbox.ClaimSteerBatch(batch));
         mailbox.MarkSteerBatchDelivered(batch, "session", new("turn", "host", "1", true));
         var steering = feed.BeginSteering();
-        var method = typeof(Conductor).GetMethod("MarkPromptEndAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         try
         {
-            await (Task)method.Invoke(conductor, [feed, "turn", null, new IOException("host lost"), null])!;
+            Assert.IsTrue(await conductor.MarkPromptEndAsync(feed, "turn", null, new IOException("host lost")));
             Assert.AreEqual(1, mailbox.PendingSteerReadChecks().Count);
         }
         finally { steering.Dispose(); }

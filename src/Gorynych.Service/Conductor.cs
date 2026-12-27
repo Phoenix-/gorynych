@@ -968,7 +968,8 @@ public sealed partial class Conductor : IAsyncDisposable
     /// whether this service sent the prompt and its answer follows, or an earlier one sent it and the
     /// answer was lost with it. A turn taken back from the host (<see cref="AdoptAsync"/>) is over.
     /// </summary>
-    async Task OnTurnEndedAsync(AgentHost host, JsonObject report, bool hostSeqTaken = false, string? sourceHostId = null)
+    async Task OnTurnEndedAsync(AgentHost host, JsonObject report, bool hostSeqTaken = false, string? sourceHostId = null,
+        JsonRpcConnection? source = null, TaskCompletionSource? deferredEnd = null)
     {
         if ((string?)report["sessionId"] is not { } sessionId || removed.ContainsKey(sessionId)) return;
         var feed = Feed(sessionId);
@@ -980,7 +981,20 @@ public sealed partial class Conductor : IAsyncDisposable
             // Report import also publishes its preview; it must wait for the journal callback.
             var deferredAdmission = admittedReports.Values.FirstOrDefault(a => a.Session == sessionId && a.PromptId == (string?)report["promptId"]);
             if (deferredAdmission is not null) Volatile.Write(ref deferredAdmission.TerminalDeferred, 1);
-            Track(Task.Run(async () => { await feed.WaitForSteeringAsync(); await OnTurnEndedAsync(host, report, hostSeqTaken: true, sourceHostId); }));
+            var link = host.RouteOf(sessionId);
+            var done = link != null && link.Rpc == source && !link.Rpc.IsClosed &&
+                SessionJournal.TryParseHostSeq(hostSeq, out var producer, out var end) &&
+                producer == sourceHostId && producer == link.HostId && end > feed.HostCursor(producer) &&
+                (string?)report["promptId"] is { Length: > 0 } id ? feed.RegisterDeferredEnd(id, link) : null;
+            Track(Task.Run(async () =>
+            {
+                try
+                {
+                    await feed.WaitForSteeringAsync();
+                    await OnTurnEndedAsync(host, report, hostSeqTaken: true, sourceHostId, deferredEnd: done?.Settled);
+                }
+                finally { done?.Finished.TrySetResult(); }
+            }));
             return;
         }
         if (!ImportTerminal(report, sessionId)) return; // no cursor or end mark before durable import and ACK
@@ -1050,7 +1064,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     reports.FindDeliveryByPrompt(sessionId, promptId).Length != 0;
                 if (deliveryTerminal && !ObserveReportDeliveryTerminal(report, sessionId, promptId, hostSeq))
                     throw new InvalidOperationException("Report delivery terminal lacks matching durable host correlation");
-                var marked = await MarkPromptEndAsync(feed, promptId, result, failure, hostSeq);
+                var marked = await MarkPromptEndAsync(feed, promptId, result, failure, hostSeq, deferredEnd);
                 if (!marked && !feed.HasEndMark(promptId)) throw new InvalidOperationException("terminal journal mark failed");
                 var matching = reports.FindByPrompt(sessionId, promptId).Where(item => item.ProducerAck).ToArray();
                 var reportId = (string?)report["_meta"]?[GorynychProtocol.MetaReportId];
@@ -1894,7 +1908,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         if (method == GorynychProtocol.MethodTurnEnded)
         {
-            if (@params is JsonObject report) await OnTurnEndedAsync(host, report, sourceHostId: sourceHostId);
+            if (@params is JsonObject report) await OnTurnEndedAsync(host, report, sourceHostId: sourceHostId, source: source);
             return;
         }
         if (method == GorynychProtocol.MethodSteerAccepted)
@@ -4386,7 +4400,9 @@ public sealed partial class Conductor : IAsyncDisposable
     /// a report after a service ended it for a host it took for gone.
     /// </summary>
     /// <param name="hostSeq">The host's report it comes from, journaled with it so that it is marked once.</param>
-    async Task<bool> MarkPromptEndAsync(SessionFeed feed, string promptId, JsonNode? result, Exception? failure, string? hostSeq = null)
+    /// <param name="deferredEnd">Allows this turn to advance after a successful settlement pass, before client output.</param>
+    internal async Task<bool> MarkPromptEndAsync(SessionFeed feed, string promptId, JsonNode? result, Exception? failure,
+        string? hostSeq = null, TaskCompletionSource? deferredEnd = null)
     {
         if (promptId.Length == 0) return false;
         await feed.EndMarkGate.WaitAsync();
@@ -4417,7 +4433,7 @@ public sealed partial class Conductor : IAsyncDisposable
             // Settle against the committed terminal while the feed still serializes
             // history replacement, before a slow or disconnected observer can intervene.
             await feed.PublishAsync(AcpJson.ToNode<SessionUpdate>(new SessionInfoUpdate { Meta = meta })!.AsObject(),
-                except: null, () => TrySettleSteeredReadChecks(feed, promptId));
+                except: null, () => TrySettleSteeredReadChecks(feed, promptId, deferredEnd));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -4549,9 +4565,17 @@ public sealed partial class Conductor : IAsyncDisposable
                 if (feed.ForwardedClientTurn == turnKey) feed.ForwardedClientTurn = null;
             }
             finally { feed.ForwardGate.Release(); }
-            feed.ClientTurn = false;
-            feed.TurnEnded();
-            feed.TurnGate.Release();
+            try
+            {
+                // Keep the next start behind the numbered end, without holding ForwardGate.
+                await feed.WaitForDeferredEndAsync(turnKey, rpc, HostOf(record));
+            }
+            finally
+            {
+                feed.ClientTurn = false;
+                feed.TurnEnded();
+                feed.TurnGate.Release();
+            }
         }
     }
 

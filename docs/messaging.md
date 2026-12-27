@@ -140,6 +140,13 @@ steers a running subagent at its next step boundary and starts a turn for an idl
   strictly between the insertion and terminal host sequence numbers. Usage,
   a native user echo and whole-message replacements do not count. A step
   outside those bounds in the journal interval cannot prove the message unread.
+  When a numbered terminal arrives during Steer confirmation, the RPC reader
+  defers its processing so it can still receive the steering reply. A matching
+  client or mailbox prompt waits for that already scheduled work before its
+  fallback can mark the end or the next turn can start. After the numbered
+  mark and a successful pass closing all checks, the same live route can
+  release the turn before client output finishes. Otherwise it waits for the
+  handler to finish, never for a future frame or replay handshake.
   During reconnect or session load, catch-up can publish an earlier buffered
   step after a live steering acceptance. Treat that ordering as ambiguous.
   Before requesting replay on a returning host, the mailbox suspends the

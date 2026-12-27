@@ -1697,6 +1697,48 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     readonly Dictionary<long, (string? PromptId, bool Handed)> prompts = []; // under clientsGate: the client prompts in progress, by a number of the feed's own
     long promptCount;
+    internal sealed class DeferredTerminal(HostLink link)
+    {
+        internal HostLink Link => link;
+        internal readonly TaskCompletionSource Settled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    readonly Dictionary<long, DeferredTerminal> deferredEnds = []; // under clientsGate
+
+    // A P7 terminal precedes its request reply. Only join an end already
+    // received for one handed execution, never a future frame or replay.
+    internal DeferredTerminal? RegisterDeferredEnd(string promptId, HostLink link)
+    {
+        lock (clientsGate)
+        {
+            long? match = null;
+            foreach (var (key, prompt) in prompts)
+            {
+                if (!prompt.Handed || prompt.PromptId != promptId) continue;
+                if (match != null) return null;
+                match = key;
+            }
+            if (match is not { } turn || deferredEnds.ContainsKey(turn)) return null;
+            var terminal = new DeferredTerminal(link);
+            deferredEnds.Add(turn, terminal);
+            return terminal;
+        }
+    }
+
+    internal async Task WaitForDeferredEndAsync(long key, JsonRpcConnection rpc, AgentHost host)
+    {
+        DeferredTerminal? end;
+        lock (clientsGate)
+            if (!deferredEnds.TryGetValue(key, out end) || end.Link.Rpc != rpc) return;
+
+        // Only a still-current dispatch can skip the rest of the handler
+        // (including client output). Never wait under clientsGate or ForwardGate.
+        var finished = end.Finished.Task;
+        if (await Task.WhenAny(finished, end.Settled.Task) != finished &&
+            !Retired && WasHanded(key) && ReferenceEquals(host.RouteOf(SessionId), end.Link)) return;
+        await finished;
+    }
 
     /// <summary>
     /// A client's prompt for the session is in progress, from its arrival to its answer, waiting for
@@ -1732,7 +1774,11 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     public void EndPrompt(long key)
     {
         bool removed;
-        lock (clientsGate) removed = prompts.Remove(key);
+        lock (clientsGate)
+        {
+            deferredEnds.Remove(key);
+            removed = prompts.Remove(key);
+        }
         if (removed) { lock (nativeActivityGate) evidencePrompts--; Activity.End(); }
     }
 
