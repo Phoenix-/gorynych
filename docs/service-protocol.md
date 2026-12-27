@@ -2064,6 +2064,10 @@ projection strips the local attempt ID and the private flag before forwarding
 the prompt. Only a response for that RPC with a nonempty `messageId`
 produces the numbered `user_message_chunk`. The update's private prompt ID
 correlates the local turn. The message ID comes directly from the adapter.
+The private projection rejects a simultaneous `idempotencyKey` before
+dispatch. An adapter may answer a retry with a retained ID without
+starting a turn. In that case the retry body cannot be published as a
+new message and there may be no new terminal state to wait for.
 
 Updates can precede the response. The projection holds up to 512 early
 updates and 1 MiB per pending prompt across the root and its children.

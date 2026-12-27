@@ -74,6 +74,10 @@ internal sealed partial class UpstreamV2Connection
         Action<JsonNode?> accept, CancellationToken ct)
     {
         var parameters = request.Params!.AsObject();
+        // A retry can return a retained ID with no new update or idle.
+        // Publishing the request body under that ID could overwrite history.
+        if (parameters.ContainsKey("idempotencyKey"))
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "Expected an unkeyed prompt.");
         var meta = parameters["_meta"]!.AsObject();
         meta.Remove(PromptAcceptance);
         meta.Remove(GorynychProtocol.MetaPromptId);
