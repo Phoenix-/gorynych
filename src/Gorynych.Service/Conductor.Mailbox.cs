@@ -17,6 +17,7 @@ public sealed partial class Conductor
     internal Func<Task>? AfterSteerAuthorityForTests { get; set; }
     internal Func<Task>? AfterSteerClaimForTests { get; set; }
     internal Func<Task>? BeforeSteerForwardForTests { get; set; }
+    internal Func<Task>? BeforeSteerConfirmationForTests { get; set; }
     internal Action? BeforeSteerJournalCallbackForTests { get; set; }
     internal Action<string>? BeforeMailboxTurnGateForTests { get; set; }
     internal Func<Task>? AfterMailboxResponseForTests { get; set; }
@@ -256,9 +257,19 @@ public sealed partial class Conductor
         }));
     }
 
-    void TrySettleSteeredReadChecks(SessionFeed feed, string promptId)
+    void TrySettleSteeredReadChecks(SessionFeed feed, string promptId, TaskCompletionSource? deferredEnd = null)
     {
-        try { SettleSteeredReadChecks(feed, promptId); }
+        try
+        {
+            SettleSteeredReadChecks(feed, promptId);
+            // After a successful pass the turn can advance before fan-out.
+            // Otherwise the handler's finally releases the wait. Replay
+            // itself may require EndMarkGate and must never be awaited here.
+            if (deferredEnd != null && !feed.HasSteeringInFlight &&
+                !mailbox.PendingSteerReadChecks().Any(row => (string?)row["recipient"] == feed.SessionId &&
+                    (string?)row["readCheck"]?["promptId"] == promptId))
+                deferredEnd.TrySetResult();
+        }
         catch (Exception e) when (e is not OutOfMemoryException)
         { ServiceLog.Warn($"{feed.SessionId}: steered mail read check could not be saved: {e.Message}"); }
     }
@@ -644,7 +655,11 @@ public sealed partial class Conductor
                     if (result.Outcome == InsertOutcome.Injected || result.Outcome == InsertOutcome.StartedNewTurn)
                     {
                         if (!recorded) mailbox.MarkSteerBatchDelivered(batch, recipient);
-                        else mailbox.ConfirmSteerReadCheck(recipient, id);
+                        else
+                        {
+                            if (BeforeSteerConfirmationForTests is { } before) await before();
+                            mailbox.ConfirmSteerReadCheck(recipient, id);
+                        }
                         completed = true;
                     }
                     else if (recorded)
@@ -1114,7 +1129,15 @@ public sealed partial class Conductor
                 }
             }
             JsonNode? result;
-            try { result = await response; if (AfterMailboxResponseForTests is { } barrier) await barrier(); }
+            try
+            {
+                try { result = await response; }
+                finally
+                {
+                    if (key is { } turn) await feed.WaitForDeferredEndAsync(turn, rpc, HostOf(use.Record));
+                }
+                if (AfterMailboxResponseForTests is { } barrier) await barrier();
+            }
             catch (JsonRpcException error)
             {
                 if (error.Code == JsonRpcException.RequestCancelled && error.Message == UpstreamV2Connection.UninsertedMailboxReason(recipient))
