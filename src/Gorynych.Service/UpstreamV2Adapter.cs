@@ -649,7 +649,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         }
         if (steering is not null) await DrainSteeringAsync(steering);
         // Replay and completion promises must run after the v1 projections are queued on the wire.
-        session.ObserveBoundary(update);
+        // Measure the original idle frame without serializing its JSON again under the session lock.
+        session.ObserveBoundary(update, UpdateMetadata.Text(update["state"]) == "idle" ? upstream.NotificationFrameBytes : 0);
     }
 
     Task SendUpdateAsync(string sessionId, JsonObject update, string? capturePromptId = null)
