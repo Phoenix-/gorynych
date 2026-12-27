@@ -330,6 +330,7 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `gorynych/notice` | `_meta` of a `user_message_chunk` with `gorynych/origin: "notice"` | what the service's entry says: `historyRewritten` |
 | `gorynych/replayFrom` | an adapter's `agentCapabilities._meta`; `session/resume` params `_meta`, service → adapter and client → service | in capabilities, `true`: the adapter replays its own history after a mark. On a resume, where to replay from: `{"type": "gorynych/after", "mark": "<mark>"}` or `{"type": "start"}` ([History made outside Gorynych](#history-made-outside-gorynych)); from a client, the mark is a journal position ([The resumable link](#the-resumable-link)) |
 | `gorynych/link` | the service's `agentCapabilities._meta`; a client's `initialize` params `_meta` | the version of the resumable link, `1`. From the service: it takes everything in [The resumable link](#the-resumable-link). From a client: it is on the link, so it may come back for its sessions, drafts too |
+| `gorynych/promptReceipt` | ACP v2 `capabilities._meta` on a connection offering `gorynych/link` | `true` offers the bridge a read-only lookup of keyed prompt receipts |
 | `steering` | the service's `initialize` result `_meta`, top level; an adapter's `initialize` result `_meta`, top level | the shared v1 steering extension's capability, `{"supported": true}` ([steering.md](steering.md#the-protocol)); not inside `agentCapabilities._meta`, and not a probe |
 | `gorynych/steering` | `session/new`, `session/load` and `session/resume` result `_meta` | `true` when this session's agent steers, else `false`; read when the session opens |
 | `_session/steering` | method, client → service and service → adapter, `{sessionId, prompt, _meta?: {steering?: {idleBehavior?: "promptRequired"}}}` | the shared v1 extension; results are `injected`, `promptRequired` or `startedNewTurn` ([steering.md](steering.md#the-protocol)) |
@@ -378,6 +379,7 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `_gorynych/stop` | method, `{agents?: [name], all?: bool, wait?: bool, timeoutSeconds?: number}` | enters maintenance for the adapters atomically, enumerates running and queued turns, approvals/forms, opinions, reports, spawns, loads and native work, waits up to the timeout with `wait`, unloads idle sessions and stops their hosts; `{stopped: true, all, agents, unloadedSessions, hosts, serviceExits, waitedSeconds}` or `{stopped: false, blockers: [{sessionId, agent, title, reasons}], waitedSeconds, reason}`; a refusal leaves every adapter usable and cancels nothing. With `all` the service exits after the answer |
 | `_gorynych/start` | method, `{agents?: [name], all?: bool}` | clears a management stop so those adapters are available again (`all` also clears the stopped-all marker); `{started: true, all, agents}`. Availability only: an adapter starts at its next use |
 | `_gorynych/shutdown` | method | asks the service to exit |
+| `_gorynych/prompt_receipt` | method, `{sessionId, idempotencyKey}` → `{messageId}` or `{}` | [The resumable link](#the-resumable-link) can ask for a confirmed insertion on an open v2 session |
 | `_gorynych/restart` | method, `{wait?, timeoutSeconds?, force?}` → `{restarted: true, processId, waitedSeconds, cancelledTurns}` or `{restarted: false, processId, waitedSeconds, running: [{sessionId, agent, title}]}`; with hosts always `{restarted: true, processId, waitedSeconds, cancelledTurns: 0, turnsInHosts}` | asks the service to exit for an update without breaking its clients' work; without hosts, called off when turns outlast the wait, unless `force` ([The resumable link](#the-resumable-link)); with hosts, it waits for no turn ([Adapter hosts](#adapter-hosts)) |
 | `_gorynych/restarting` | notification to clients, `{restart}` | the service has begun restart number `restart`: a client on the link holds its new prompts |
 | `_gorynych/restart_aborted` | notification to clients, `{restart}` | that restart is called off and new turns start again: a client on the link sends this service what it held |
@@ -1789,7 +1791,28 @@ there were positions gets them when it is read back, once. `_gorynych/read` leav
 
 ## The resumable link
 
-A client keeps its sessions through a dropped connection or a restart of the service when both
+**ACP v2 prompt recovery.** The bridge offers `gorynych/link` on initialize.
+It consumes the private `gorynych/promptReceipt` flag before returning the
+capabilities to its client. Following a broken pipe it resumes the session
+from the start. If both services offered the flag and the original write was
+less than two minutes ago, it can send `_gorynych/prompt_receipt` with the
+session ID and the original key. A second break can repeat the lookup.
+The request has no prompt blocks. It neither reserves a key nor refreshes
+the receipt or launches work.
+
+A confirmed service insertion (`Handed`, including the old positive handoff
+bit, or `Cancelled` after insertion) within the 24-hour receipt window
+returns the original ID. This says nothing about model execution. An absent,
+pending or stale receipt gives an empty result. Missing proof, a failed lookup
+or an incompatible service leaves the client with an uncertain outcome.
+These rules include failures during a write and while flushing queued input.
+Only unsent prompts or explicit restart refusals before admission are safe
+to send automatically. A fresh client request with the same key still follows
+[ACP v2 prompt semantics](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle).
+Older bridge binaries may resubmit after a broken pipe. Update the bridge
+as well as the service to get this protection.
+
+**ACP v1.** A client keeps its sessions through a dropped connection or a restart of the service when both
 ends speak the resumable link, version 1 (`gorynych/link` in the service's
 `agentCapabilities._meta`). The stdio bridge does, for Zed and any other plain client (below).
 Neither ACP nor MCP redelivers what was sent while a connection was down
