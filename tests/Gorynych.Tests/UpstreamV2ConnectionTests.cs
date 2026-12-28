@@ -537,6 +537,104 @@ public sealed class UpstreamV2ConnectionTests
     }
 
     [TestMethod]
+    [DataRow("claude-acp", "one", "cancelled")]
+    [DataRow("claude-acp", "two", "end_turn")]
+    [DataRow("codex-acp", "one", "cancelled")]
+    [DataRow("codex-acp", "two", "end_turn")]
+    public async Task LatePromptResponseSelectsItsOwnForeground(string name, string acknowledged, string reason)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = limit.Token;
+        var updates = new ConcurrentQueue<NativeSessionUpdate>();
+        var bindings = new ConcurrentQueue<NativePromptBinding>();
+        var adapter = new ScriptedAdapter(name, async (agent, request, _) =>
+        {
+            if (request.Method == "initialize")
+                return Object("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}""");
+            if (request.Method == "session/new") return Object("""{"sessionId":"root"}""");
+            Assert.AreEqual("session/prompt", request.Method);
+            Task Emit(JsonObject update) => agent.Rpc.SendNotificationAsync("session/update",
+                new JsonObject { ["sessionId"] = "root", ["update"] = update });
+            foreach (var id in new[] { "one", "two" })
+            {
+                await Emit(Object("""{"sessionUpdate":"state_update","state":"running"}"""));
+                await Emit(new JsonObject
+                {
+                    ["sessionUpdate"] = "user_message_chunk", ["messageId"] = id,
+                    ["content"] = Object("""{"type":"text","text":"same"}"""),
+                });
+                await Emit(new JsonObject
+                {
+                    ["sessionUpdate"] = "state_update", ["state"] = "idle",
+                    ["stopReason"] = id == "one" ? "cancelled" : "end_turn",
+                });
+            }
+            return new JsonObject { ["messageId"] = acknowledged };
+        });
+        await using var instance = UpstreamV2Adapter.Project(await adapter.StartAsync(ct), name,
+            holder: _ => false, observeNative: updates.Enqueue, observeBinding: bindings.Enqueue);
+        await using var rpc = new JsonRpcConnection(instance.Input, instance.Output, "compatibility client");
+        rpc.NotificationHandler = (_, _) => Task.CompletedTask;
+        rpc.Start();
+        await rpc.SendRequestAsync("initialize", Object("""{"protocolVersion":1,"clientInfo":{"name":"test","version":"1"}}"""), ct);
+        await rpc.SendRequestAsync("session/new", new JsonObject(), ct);
+        var reply = await rpc.SendRequestAsync("session/prompt", Object("""
+            {"sessionId":"root","prompt":[{"type":"text","text":"same"}],"_meta":{"gorynych/messageId":"public"}}
+            """), ct);
+        Assert.AreEqual(reason, (string?)reply?["stopReason"]);
+        Assert.AreEqual(1, adapter.Methods.Count(m => m == "session/prompt"));
+        var binding = bindings.Single();
+        Assert.AreEqual("public", binding.ServiceMessageId);
+        Assert.AreEqual(acknowledged, binding.NativeMessageId);
+        var inputs = updates.Where(u => (string?)u.Update["sessionUpdate"] == "user_message_chunk").ToArray();
+        Assert.HasCount(2, inputs);
+        Assert.AreNotEqual(inputs[0].ForegroundInterval, inputs[1].ForegroundInterval);
+        Assert.IsNotNull(binding.ForegroundInterval);
+        Assert.AreEqual(inputs.Single(u => (string?)u.Update["messageId"] == acknowledged).ForegroundInterval, binding.ForegroundInterval);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task EarlyEchoBudgetCannotBindAnUntrackedIdToLaterWork(bool largeTerminal)
+    {
+        var session = new UpstreamV2Session();
+        var turn = session.BeginPrompt(servicePromptId: "service");
+        var count = largeTerminal ? 1 : 64;
+        for (var i = 0; i < count; i++) turn.ObserveInsertion($"input-{i}", true, null);
+        session.ObserveBoundary(Object("""{"sessionUpdate":"state_update","state":"idle"}"""), largeTerminal ? 1 << 20 : 128);
+        turn.ObserveInsertion("extra", true, null);
+        session.ObserveBoundary(Object("""{"sessionUpdate":"state_update","state":"running"}"""));
+        session.Accept(turn, "extra", null);
+        Assert.IsNull(turn.ConfirmedRunningPrompt);
+        Assert.AreEqual("extra", turn.NativeMessageId);
+        Assert.IsTrue(turn.Idle.Task.IsFaulted);
+        var failure = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => turn.Idle.Task);
+        Assert.AreEqual(JsonRpcException.InternalError, failure.Code);
+    }
+
+    [TestMethod]
+    public async Task ExtraEchoesCannotAuthorizePeerDeliveryOrEraseAKnownOutcome()
+    {
+        var receipt = new UpstreamV2PeerReceipt("source");
+        var session = new UpstreamV2Session();
+        var turn = session.BeginPrompt("capture", receipt, "service");
+        var first = Guid.NewGuid();
+        turn.ObserveInsertion("first", true, first);
+        var terminal = Object("""{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"}""");
+        session.ObserveBoundary(terminal);
+        for (var i = 0; i < 80; i++) turn.ObserveInsertion($"other-{i}", true, null);
+        Assert.IsFalse(turn.Idle.Task.IsCompleted);
+        Assert.IsNull(turn.NativeMessageId);
+        Assert.IsNull(turn.ConfirmedRunningPrompt);
+        session.Accept(turn, "first", null);
+        Assert.IsFalse(receipt.TryGetAcceptedMessage(out _));
+        Assert.IsNull(turn.CapturePromptId);
+        Assert.AreEqual(first, turn.Interval);
+        Assert.AreSame(terminal, await turn.Idle.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+    }
+
+    [TestMethod]
     public void EarlyForegroundEndRequiresAnAcknowledgedContinuousPrompt()
     {
         var session = new UpstreamV2Session();
@@ -649,6 +747,12 @@ public sealed class UpstreamV2ConnectionTests
     [DataRow("running begin old-idle ack running idle", "end_turn")]
     [DataRow("running begin running old-idle ack running idle", "end_turn")]
     [DataRow("begin old-user running old-idle ack running idle", "end_turn")]
+    [DataRow("begin user running old-user idle ack", "end_turn")]
+    [DataRow("begin user-chunk running idle old-user ack", "end_turn")]
+    [DataRow("begin running user cancelled old-user running old-idle ack", "cancelled")]
+    [DataRow("begin user running old-user user-chunk idle ack", "end_turn")]
+    [DataRow("begin user running idle old-user running user-chunk old-idle ack", "end_turn")]
+    [DataRow("begin old-user running old-idle user requires_action ack cancelled", "cancelled")]
     public async Task PromptCompletionFollowsInsertionAndForegroundOrder(string scenario, string expected)
     {
         var session = new UpstreamV2Session();

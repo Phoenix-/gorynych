@@ -190,7 +190,13 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      Permissions from declared native subagents go to the owning v1 session. Git patches
      without full before-and-after files appear as patch text, and terminal frames are
      published as output arrives. A v2 prompt's acknowledgement supplies the native
-     message ID. The v1 prompt response uses the idle state after foreground work began.
+     message ID. The [ACP v2 prompt lifecycle](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+     allows user updates and even `idle` to arrive before that reply. The compatibility
+     link keeps the observed foreground for each early user ID until the response
+     selects one. Several inputs can share one foreground. Only the matching
+     response identifies the submission, even when two inputs have identical text.
+     The v1 prompt returns the selected foreground's stop reason. This leaves
+     client-facing acceptance and key ownership unchanged.
      Held submissions are tracked as awaiting acknowledgement until the upstream
      exposes them. If cancellation refuses a mailbox prompt before insertion with
      `-32800`, its correlated mailbox entries fail definitively with a notice to the sender.

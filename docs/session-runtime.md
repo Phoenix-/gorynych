@@ -204,6 +204,21 @@ local observation, never a cross-host execution identity.
 after the corresponding idle, including when the acknowledgement arrives last.
 It cannot establish consumption or recover a missing result.
 
+[UpstreamV2Session](../src/Gorynych.Service/UpstreamV2Session.cs) keeps
+early user IDs only for the outstanding compatibility prompt. Repeated
+chunks share one entry. Different IDs observed before the response
+invalidate the peer receipt. Each ID retains its first observed foreground
+even if another foreground finishes before the response. A missing echo
+uses the current or next foreground as before.
+
+The exchange tracks up to 64 distinct IDs. A 1 MiB budget counts their
+UTF-8 bytes and the original idle frames already retained when adding
+another ID. It always keeps the current result. On overflow, a response
+for a tracked ID still resolves. For an untracked ID the compatibility
+request reports that insertion succeeded but the outcome is unknown.
+The adapter receives no retry. These limits apply only to early evidence
+within this request. They do not change the journal or replay policy.
+
 [RuntimeSpawnLinks](../src/Gorynych.Service/RuntimeSpawnLinks.cs) checks a
 bounded single-connection view against committed relationships. It accepts a
 completed, explicitly named Gorynych spawn with an unambiguous result and

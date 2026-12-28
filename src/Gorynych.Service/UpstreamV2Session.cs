@@ -26,43 +26,62 @@ internal sealed class UpstreamV2Session
     // running or requires_action state without a second foreground notification.
     internal sealed class PromptExchange(string? capturePromptId, UpstreamV2PeerReceipt? receipt, string? servicePromptId = null)
     {
-        enum Phase { Pending, Bound, Running, Done }
+        // A response can arrive after several user updates and even after idle.
+        // Echoes in the same foreground share its outcome. Only the response
+        // selects the native ID for this request.
+        sealed class Foreground(bool active, Guid? interval)
+        {
+            public bool Running = active;
+            public Guid? Interval = active ? interval : null;
+            public JsonObject? Terminal;
+        }
 
-        Phase phase;
-        string? boundMessageId;
-        JsonObject? terminalState;
+        Foreground? current;
+        Dictionary<string, Foreground>? echoes;
+        const int MaxEchoes = 64;
+        int remainingBytes = 1 << 20;
+        bool overflow, lostContinuity;
+
         public readonly TaskCompletionSource<JsonObject> Idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public string? NativeMessageId { get; private set; }
-        public Guid? Interval { get; private set; }
-        // An early user echo can still be rebound by the producer's response.
-        // Only a confirmed prompt in this running interval can end early.
-        bool lostContinuity;
-        public string? ConfirmedRunningPrompt => !lostContinuity && phase == Phase.Running &&
+        public Guid? Interval => current?.Interval;
+        public string? ConfirmedRunningPrompt => !lostContinuity && current is { Running: true, Terminal: null } &&
             NativeMessageId is not null ? servicePromptId : null;
-        public bool HasObservedInsertion => boundMessageId is not null;
-        bool IsBound => phase is Phase.Bound or Phase.Running;
+        public bool HasObservedInsertion => current is not null || overflow;
+        bool IsBound => current is { Terminal: null };
         public string? CapturePromptId => IsBound ? capturePromptId : null;
 
         public void ObserveInsertion(string messageId, bool foregroundActive, Guid? interval)
         {
-            if (NativeMessageId is null) Bind(messageId, foregroundActive, interval);
+            if (NativeMessageId is not null || overflow || echoes?.ContainsKey(messageId) == true) return;
+            if (current is not null) receipt?.Invalidate();
+            echoes ??= new(StringComparer.Ordinal);
+            var idBytes = Encoding.UTF8.GetByteCount(messageId);
+            if (echoes.Count >= MaxEchoes || idBytes > remainingBytes)
+            {
+                overflow = true;
+                return;
+            }
+            remainingBytes -= idBytes;
+            if (current is not { Terminal: null }) current = new(foregroundActive, interval);
+            echoes.Add(messageId, current);
         }
 
         public void Accept(string messageId, bool foregroundActive, Guid? interval)
         {
-            Bind(messageId, foregroundActive, interval);
             NativeMessageId = messageId;
-            CompleteIfReady();
-        }
-
-        void Bind(string messageId, bool foregroundActive, Guid? interval)
-        {
-            if (boundMessageId == messageId) return;
-            if (boundMessageId is not null) receipt?.Invalidate();
-            phase = foregroundActive ? Phase.Running : Phase.Bound;
-            Interval = foregroundActive ? interval : null;
-            boundMessageId = messageId;
-            terminalState = null;
+            var seen = echoes?.GetValueOrDefault(messageId);
+            echoes = null;
+            if (seen is null && current is not null) receipt?.Invalidate();
+            if (seen is null && overflow)
+            {
+                current = null;
+                Idle.TrySetException(new JsonRpcException(JsonRpcException.InternalError,
+                    "The prompt was inserted, but its foreground could not be identified."));
+                return;
+            }
+            current = seen ?? new(foregroundActive, interval);
+            if (current.Terminal is { } terminal) Idle.TrySetResult(terminal);
         }
 
         public void ObserveTool(string? child, JsonObject row)
@@ -70,30 +89,27 @@ internal sealed class UpstreamV2Session
             if (IsBound) receipt?.ObserveTool(child, row);
         }
 
-        public void ObserveForeground(string? state, JsonObject row, Guid? interval)
+        public void ObserveForeground(string? state, JsonObject row, Guid? interval, int frameBytes)
         {
-            switch (phase, state)
+            if (current is not { Terminal: null } work) return;
+            switch (work.Running, state)
             {
-                case (Phase.Bound, "running" or "requires_action"):
-                    phase = Phase.Running;
-                    Interval = interval;
+                case (false, "running" or "requires_action"):
+                    work.Running = true;
+                    work.Interval = interval;
                     break;
-                case (Phase.Running, "unknown"):
+                case (true, "unknown"):
                     lostContinuity = true;
-                    Interval = null;
+                    work.Interval = null;
                     break;
-                case (Phase.Running, "idle"):
-                    phase = Phase.Done;
-                    terminalState = row;
-                    CompleteIfReady();
+                case (true, "idle"):
+                    work.Terminal = row;
+                    // The single current result is always needed. Limit additional
+                    // observations using the size of the original idle frame.
+                    remainingBytes -= frameBytes;
+                    if (NativeMessageId is not null) Idle.TrySetResult(row);
                     break;
             }
-        }
-
-        void CompleteIfReady()
-        {
-            if (NativeMessageId is not null && terminalState is not null)
-                Idle.TrySetResult(terminalState);
         }
     }
 
@@ -327,7 +343,7 @@ internal sealed class UpstreamV2Session
 
     // Called after the projected notifications are written. A response and the end state may
     // arrive in either order; both are needed before returning the blocking v1 prompt result.
-    public void ObserveBoundary(JsonObject row)
+    public void ObserveBoundary(JsonObject row, int frameBytes = 0)
     {
         lock (gate)
         {
@@ -340,7 +356,7 @@ internal sealed class UpstreamV2Session
                 case "state_update" when replay is null || replay.Task.IsCompleted:
                     var state = UpdateMetadata.Text(row["state"]);
                     foregroundActive = state is "running" or "requires_action";
-                    prompt?.ObserveForeground(state, row, observedInterval);
+                    prompt?.ObserveForeground(state, row, observedInterval, frameBytes);
                     break;
             }
         }
