@@ -558,6 +558,12 @@ public static class GorynychProtocol
     /// </summary>
     public const string CapLink = "gorynych/link";
 
+    /// <summary>In v2 capabilities._meta on the bridge connection. The service can look up a keyed prompt without submitting it.</summary>
+    public const string CapPromptReceipt = "gorynych/promptReceipt";
+
+    /// <summary>Bridge-only lookup by sessionId and idempotencyKey. Only a confirmed insertion returns a messageId.</summary>
+    public const string MethodPromptReceipt = "_gorynych/prompt_receipt";
+
     /// <summary>The version of the resumable link this build speaks.</summary>
     public const int LinkVersion = 1;
 

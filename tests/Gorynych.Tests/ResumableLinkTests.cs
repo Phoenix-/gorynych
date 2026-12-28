@@ -128,7 +128,7 @@ public sealed class ResumableLinkTests
     [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
-    public async Task V2BridgeResumesAndRetriesOnlyKeyedPromptsWhoseAckWasLost(bool keyed)
+    public async Task V2BridgeResumesAndLooksUpOnlyKeyedPromptsWhoseAckWasLost(bool keyed)
     {
         using var limit = new CancellationTokenSource(Wait);
         var ct = limit.Token;

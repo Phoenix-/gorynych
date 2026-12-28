@@ -288,6 +288,15 @@ internal sealed class ClientConnection
             throw new JsonRpcException(JsonRpcException.MethodNotFound, "Use session/resume with replayFrom.");
         switch (request.Method)
         {
+            case GorynychProtocol.MethodPromptReceipt when IsV2Bridge:
+                var active = RequireSession(request);
+                if (!held.ContainsKey(active) || IsClosingV2(active))
+                    throw new JsonRpcException(-32002, "Session is not active on this connection.");
+                var key = PromptKey(request) ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "idempotencyKey is required.");
+                return conductor.LookupPromptReceipt(active, key) is { } inserted
+                    ? new JsonObject { ["messageId"] = inserted }
+                    : new JsonObject();
+            case GorynychProtocol.MethodPromptReceipt:
             case AcpMethods.Agent.Authenticate:
             case AcpMethods.Agent.Logout:
                 throw new JsonRpcException(JsonRpcException.MethodNotFound, $"Method not found: {request.Method}");
@@ -432,10 +441,7 @@ internal sealed class ClientConnection
                     throw new JsonRpcException(-32002, "Session is not active on this connection.");
                 if (request.Params?["prompt"] is not JsonArray { Count: > 0 })
                     throw new JsonRpcException(JsonRpcException.InvalidParams, "session/prompt needs a nonempty prompt.");
-                var key = UpdateMetadata.Text(request.Params?["idempotencyKey"]);
-                if (request.Params?["idempotencyKey"] is not null &&
-                    (key is null || key.Length == 0 || key.EnumerateRunes().Count() > 255))
-                    throw new JsonRpcException(JsonRpcException.InvalidParams, "idempotencyKey must be a nonempty string of up to 255 characters.");
+                var key = PromptKey(request);
                 var prompt = V2ClientProjection.SessionRequest(request.Params);
                 prompt.Remove("idempotencyKey");
                 return await conductor.PromptV2Async(this, request with { Params = prompt }, sessionId, key, ct);
@@ -503,6 +509,7 @@ internal sealed class ClientConnection
         var extensions = capabilities.Meta!;
         extensions.Remove(GorynychProtocol.CapLink);
         extensions[GorynychProtocol.MetaSteeringEcho] = true;
+        if (IsV2Bridge) extensions[GorynychProtocol.CapPromptReceipt] = true;
         V2ClientProjection.CleanMeta(legacy);
 
         // List, resume (including replay) and close are part of the v2 session baseline.
@@ -635,6 +642,15 @@ internal sealed class ClientConnection
                     ServiceLog.Warn($"{Rpc.Name}: {method} not sent: {e.Message}");
             }
         }
+    }
+
+    static string? PromptKey(JsonRpcRequest request)
+    {
+        if (request.Params?["idempotencyKey"] is not { } value) return null;
+        var key = UpdateMetadata.Text(value);
+        if (key is null || key.Length == 0 || key.EnumerateRunes().Count() > 255)
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "idempotencyKey must be a nonempty string of up to 255 characters.");
+        return key;
     }
 
     static string RequireSession(JsonRpcRequest request) =>

@@ -298,9 +298,12 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      v2 native route confirms it stopped the work. Otherwise the client gets an
      error and stays attached.
      On pipe reconnect the bridge synchronizes retained history with standard v2
-     resume, then retries unacknowledged keyed prompts within two minutes of their
-     first send. It reports uncertainty for a close or configuration change with a lost response and for
-     prompt requests it cannot safely retry. The bridge reuses a v2 answer only
+     resume. A missing [ACP v2 prompt key](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+     can start a fresh turn. Within two minutes of the first write the bridge can
+     [look up the service receipt](service-protocol.md#the-resumable-link) for
+     an unacknowledged keyed prompt. An ambiguous write never authorizes a
+     second submission. A lost response to an unkeyed prompt, close or
+     configuration change remains uncertain. The bridge reuses a v2 answer only
      when the request parameters match. Fallback form fields carry distinct
      approval IDs.
      The service stores a bounded receipt next to the journal. It writes the
@@ -309,7 +312,7 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      but before dispatch, it confirms insertion with the same message ID and ends
      the turn as cancelled without dispatching it. An outstanding pending
      receipt reports uncertainty on retry. Receipts outlive trim for at least
-     24 hours after the latest lookup and are kept longer while their messages are
+     24 hours after the last explicit submission and are kept longer while their messages are
      retained. A receipt contains a key digest and a fresh message ID. The raw key
      is private.
      Use `gorynych-test` with `--acp-v2`, `--idempotency-key` and `--insert-only` to check a

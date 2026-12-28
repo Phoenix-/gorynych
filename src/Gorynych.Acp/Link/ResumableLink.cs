@@ -40,9 +40,9 @@ public sealed class ResumableLinkOptions
 /// <item>the sessions the client has open (<c>session/new</c>, <c>load</c>, <c>resume</c>, <c>close</c>) and the
 /// position of the last update of each (<c>gorynych/position</c>), resumed after it
 /// (<c>session/resume</c> with <c>gorynych/replayFrom</c>);</item>
-/// <item>the requests on their way: the ones that may run twice go again, a <c>session/prompt</c> stays open
-/// until its turn ends, a load or resume goes again from where its replay got to, and anything else ends
-/// with an error that says what happened;</item>
+/// <item>the requests on their way. A v1 prompt stays open until its turn ends. A v2 prompt
+/// with a lost answer can be settled from a confirmed receipt. A load or resume goes again
+/// from where its replay got to;</item>
 /// <item>the agent's questions (approvals, forms): one the agent that comes back asks again is joined to the
 /// one the client has, which so appears once, and an answer the client gave meanwhile goes to it.</item>
 /// </list>
@@ -88,6 +88,7 @@ public sealed class ResumableLink
     readonly Dictionary<string, JsonArray> v2ObservedBackground = new(StringComparer.Ordinal);
     bool acceptedV2;
     bool v2SteeringEcho;
+    bool v2PromptReceipts;
     readonly Dictionary<long, Upstream> upstream = [];
     readonly List<Upstream> again = [];
     readonly Dictionary<string, JsonObject> live = new(StringComparer.Ordinal);
@@ -504,6 +505,8 @@ public sealed class ResumableLink
                 case AcpMethods.Agent.Initialize:
                     acceptedV2 = Number(result["protocolVersion"]) == V2.AcpMethods.ProtocolVersion;
                     v2SteeringEcho = acceptedV2 && V2Capability(result, GorynychProtocol.MetaSteeringEcho);
+                    v2PromptReceipts = acceptedV2 && V2Capability(result, GorynychProtocol.CapPromptReceipt);
+                    if (v2PromptReceipts) result["capabilities"]!["_meta"]!.AsObject().Remove(GorynychProtocol.CapPromptReceipt);
                     resumable = acceptedV2
                         ? result["capabilities"]?["session"] is JsonObject
                         : result["agentCapabilities"]?["_meta"]?[GorynychProtocol.CapLink] is JsonValue v && v.TryGetValue<int>(out var version) && version >= 1;
@@ -794,23 +797,26 @@ public sealed class ResumableLink
 
     enum Policy { Fail, Again, Reopen, Hold }
 
-    // Under state. Only a v2 prompt that already supplied a key can be retried
-    // without accidentally inserting a second message.
+    // Under state. A forgotten key can start new work. Only a receipt lookup
+    // may settle an ambiguous v2 prompt, even inside the reconnect window.
     Policy ReconnectPolicy(Upstream request)
     {
-        if (UnsafeV2Retry(request)) return Policy.Fail;
-        if (acceptedV2 && request.Method == AcpMethods.Agent.SessionPrompt) return Policy.Again;
+        if (acceptedV2)
+        {
+            if (request.Method is AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionSetConfigOption)
+                return Policy.Fail;
+            if (request.Method == AcpMethods.Agent.SessionPrompt &&
+                (!v2PromptReceipts || Text(request.Message["params"]?["idempotencyKey"]) is not { Length: > 0 } ||
+                 KeyedRetryExpired(request))) return Policy.Fail;
+        }
         return PolicyOf(request.Method);
     }
 
-    bool UnsafeV2Retry(Upstream request) => acceptedV2 &&
-        (request.Method is AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionSetConfigOption ||
-            request.Method == AcpMethods.Agent.SessionPrompt &&
-            (Text(request.Message["params"]?["idempotencyKey"]) is not { Length: > 0 } || KeyedRetryExpired(request)));
-
-    // A write can fail after reaching the service. Keep the steer on that
-    // connection so LostAsync can resolve it from its echo.
-    bool SettleV2WriteLoss(Upstream request) => UnsafeV2Retry(request) || (acceptedV2 && request.Steering);
+    // A write can fail after reaching the service. Leave it on the lost
+    // generation for settlement instead of adding it back to the outbox.
+    bool SettleV2WriteLoss(Upstream request) => acceptedV2 &&
+        (request.Steering || request.Method is AcpMethods.Agent.SessionPrompt or AcpMethods.Agent.SessionClose
+            or AcpMethods.Agent.SessionSetConfigOption);
 
     bool KeyedRetryExpired(Upstream request) => acceptedV2 && request.Method == AcpMethods.Agent.SessionPrompt &&
         request.FirstSentAt is { } sent && options.Time.GetElapsedTime(sent) >= KeyedV2RetryWindow;
@@ -915,6 +921,7 @@ public sealed class ResumableLink
         if (v2)
         {
             await SettleV2SteersAsync();
+            await SettleV2PromptsAsync(connection, V2Capability(answer, GorynychProtocol.CapPromptReceipt));
             if (V2Capability(answer, GorynychProtocol.MetaSessionsChanged))
                 await ToClientAsync(Notification(GorynychProtocol.MethodSessionsChanged, new JsonObject { ["change"] = "refresh" }));
             return sessions.Count;
@@ -932,6 +939,38 @@ public sealed class ResumableLink
 
     static bool V2Capability(JsonNode result, string name) =>
         result["capabilities"]?["_meta"]?[name] is JsonValue value && value.TryGetValue<bool>(out var supported) && supported;
+
+    async Task SettleV2PromptsAsync(Connection connection, bool supported)
+    {
+        List<Upstream> held;
+        lock (state)
+        {
+            v2PromptReceipts = supported;
+            held = upstream.Values.Where(r => r.Held && r.Method == AcpMethods.Agent.SessionPrompt).ToList();
+        }
+        foreach (var request in held)
+        {
+            bool active;
+            lock (state) active = request.SessionId is { } id && live.ContainsKey(id);
+            string? inserted = null;
+            if (supported && active && !KeyedRetryExpired(request))
+            {
+                try
+                {
+                    var receipt = await RequestAsync(connection, GorynychProtocol.MethodPromptReceipt, new JsonObject
+                    {
+                        ["sessionId"] = request.SessionId,
+                        ["idempotencyKey"] = Text(request.Message["params"]?["idempotencyKey"]),
+                    });
+                    inserted = Text(receipt["messageId"]);
+                }
+                catch (JsonRpcException) { } // no proof of acceptance
+            }
+            lock (state) Forget(request);
+            if (string.IsNullOrWhiteSpace(inserted)) await ReportUncertainAsync(request);
+            else await AnswerAsync(request, ("result", new JsonObject { ["messageId"] = inserted }));
+        }
+    }
 
     async Task SettleV2SteersAsync()
     {

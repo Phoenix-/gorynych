@@ -17,6 +17,22 @@ public sealed partial class SessionJournal
         public bool Accepted => State is PromptReceiptState.Handed or PromptReceiptState.Cancelled;
     }
 
+    // Recovery must never create a reservation, extend its lifetime or submit the message.
+    internal string? LookupPromptReceipt(string key, DateTimeOffset now)
+    {
+        lock (gate)
+        {
+            using var held = JournalLock();
+            if (ReadPromptReceipts()[key] is not JsonObject row ||
+                row["updatedAt"] is not JsonValue stamp || !stamp.TryGetValue<long>(out var updated) ||
+                now - DateTimeOffset.FromUnixTimeMilliseconds(updated) > PromptReceiptRetention ||
+                row.ContainsKey("state") && UpdateMetadata.Text(row["state"]) is null)
+                return null;
+            var id = UpdateMetadata.Text(row["messageId"]);
+            return !string.IsNullOrWhiteSpace(id) && new PromptReceipt(id, ReceiptState(row), Existing: true).Accepted ? id : null;
+        }
+    }
+
     /// <summary>Reserves a fresh message ID or reports the state of a prior reservation.</summary>
     internal PromptReceipt ReservePromptReceipt(string key, DateTimeOffset now)
     {

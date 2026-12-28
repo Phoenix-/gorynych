@@ -360,7 +360,7 @@ Keep the current paths distinct when interpreting tests.
 
 | Entry | Current guarantee | Missing proof |
 |---|---|---|
-| ACP v2 keyed prompt | ClientConnection consumes the key and Conductor.PromptV2Async uses a service receipt. A pending result can remain uncertain | Native insertion on the other side of a lost handoff |
+| ACP v2 keyed prompt | ClientConnection consumes the key and Conductor.PromptV2Async uses a service receipt. A bridge reconnect can only look up a confirmed receipt. Pending stays uncertain | Native insertion on the other side of a lost handoff |
 | Client steering extension | SteeringAsync creates a new message ID and respects prompt-required behavior. An uncertain reply is surfaced | A stable cross-host insert-only retry contract. An extra field on this RPC does not enable the prompt receipt path |
 | Mailbox steering | Coordination supplies a stable message reference and records handoff | Keyed native deduplication across changed hosts |
 | [Internal insert-only operation](../src/Gorynych.Service/Conductor.Runtime.cs) | Reserves a session-scoped `steer:` receipt before dispatch on an existing route. Records `Handed` only after an injected result and local publication. Pending returns unknown | No public keyed steering negotiation or producer reconciliation yet |

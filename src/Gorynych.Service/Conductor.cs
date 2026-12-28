@@ -1748,6 +1748,14 @@ public sealed partial class Conductor : IAsyncDisposable
         }
     }
 
+    static string PromptKeyDigest(string key) =>
+        Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(key)));
+
+    internal string? LookupPromptReceipt(string sessionId, string key) =>
+        feeds.TryGetValue(sessionId, out var feed) && !feed.Retired
+            ? feed.Journal.LookupPromptReceipt(PromptKeyDigest(key), options.Time.GetUtcNow())
+            : null;
+
     /// <summary>The live side of a session; for one deleted in this run, a retired feed that keeps nothing.</summary>
     internal SessionFeed Feed(string sessionId)
     {
@@ -3926,8 +3934,7 @@ public sealed partial class Conductor : IAsyncDisposable
             return new JsonObject { ["messageId"] = insertion.MessageId };
         }
 
-        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(idempotencyKey));
-        var key = Convert.ToHexStringLower(hash);
+        var key = PromptKeyDigest(idempotencyKey);
         var feed = Feed(sessionId);
         var messageId = await feed.InsertKeyedPromptAsync(key, async token =>
         {
