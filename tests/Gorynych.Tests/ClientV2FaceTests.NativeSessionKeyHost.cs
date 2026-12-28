@@ -44,6 +44,13 @@ public sealed partial class ClientV2FaceTests
         lab.Answer = (_, _) => Task.FromResult<JsonNode?>(new JsonObject { ["messageId"] = "same" });
         Assert.AreEqual("same", await NativeKeySend(creator, "same-key", ct));
         var stale = writes.Single();
+        // Replaying the captured frame through the public ACP connection
+        // must not strip its private envelope and issue a new permission.
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
+            creator.Rpc.SendRequestAsync("session/prompt", stale.DeepClone(), ct));
+        Assert.AreEqual(JsonRpcException.InvalidParams, error.Code);
+        Assert.AreEqual(1, writes.Count);
+        Assert.AreEqual(1, lab.Calls.Count);
         async Task Replay()
         {
             var n = lab.Calls.Count;
