@@ -204,7 +204,7 @@ public sealed partial class ClientV2FaceTests
             await lab.CheckHostAsync(direct, 1, ct);
             Check(ordinary);
             Check(direct);
-            var position = ordinary.Rows.Count;
+            var position = ordinary.Routed.Count;
             await lab.StopAsync(true);
             await LinkHarness.Until(() => NativeMessages(ordinary.Rows.Skip(position)).SequenceEqual(expected),
                 "implicit bridge replay", 45000).WaitAsync(ct);

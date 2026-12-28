@@ -15,7 +15,11 @@ offered upstream v2 adapter (`claude-acp` or `codex-acp`), adapter hosts,
 `--no-peers` and AHP off. The selector is private to the test command line.
 It is absent from settings, default launches and remembered arguments.
 A test bridge carries its selection when it has to restart its service.
-Each test uses a new random pipe and creates its own data directory.
+Each test uses a new random pipe and creates its own data directory. The
+mode belongs to the service on that pipe. Arguments passed to a bridge
+select how it starts a missing service. They cannot change the permissions
+of an already running service. Keep the pipe and directory exclusive to
+the experiment and pass the same selection to all launchers.
 
 | Selector | Read | Input |
 | --- | --- | --- |
@@ -124,6 +128,32 @@ the service directory, including logs and database files. No journal or
 prompt receipt was created. This check covers the selected strings on disk
 after shutdown. The test harness keeps its own separate recordings.
 
+### Existing recordings across the process boundary
+
+[Recorded process tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessRecorded.cs)
+run the same service, host and clients with a scripted adapter. The adapter
+reads an existing recording in place. The tests compare the session address,
+order and JSON of every published history update through the marker for
+each address. The reference omits private cursor updates, strips action
+capabilities and treats the child's current state separately from its
+historical declaration. For complete histories the second reader joins
+after the first opens. Both use a single upstream resume. These checks do
+not send prompts.
+
+| Recording | Input bytes | Stdio / direct updates | Result |
+| --- | ---: | ---: | --- |
+| Claude with a child | 4,705 | 18 / 18 | 8 root and 2 child history updates, two markers |
+| Codex with a child | 6,605 | 26 / 24 | 12 root and 3 child history updates, two markers |
+| Long Claude history with tools | 9,225,783 | 7,257 / 7,257 | 7,254 history updates, one marker, two current updates |
+| Long Codex root export | 41,121,703 | 0 / 0 | Four children declared, only the root marker present |
+
+For the Codex tree, four root `session_info_update` notifications became
+two for the joining reader. Applying those patches produced identical
+current attributes. Usage, state and child links also matched. The long
+Codex export is an incomplete fixture. Both clients tried opening it and
+both failed before the first update. This says nothing about whether the
+original Codex session has the missing child history.
+
 ## Reproduction
 
 Run `dotnet test --project tests/Gorynych.Tests -c Release --filter FullyQualifiedName~NativeProcess`.
@@ -140,6 +170,12 @@ configuration or authentication are involved.
   `GORYNYCH_NATIVE_PROCESS_COLD` to the evidence directory's 32-digit
   hexadecimal name under the temporary `gorynych-tests` directory and filter
   to `NativeProcessColdReadLive`. This test issues no prompts.
+* For offline process checks, use `GORYNYCH_RECORDED_CLAUDE_TREE` and
+  `GORYNYCH_RECORDED_CODEX_TREE` for directories containing `wire-1.jsonl`
+  and `source-1.jsonl`. Use `GORYNYCH_BENCH_CLAUDE` and `GORYNYCH_BENCH_CODEX`
+  for the two long recordings with `session-id` and `resume.jsonl` described
+  in [the integration notes](native-session-integration.md#two-clients-on-long-recordings).
+  Leave `GORYNYCH_LIVE` unset for this run.
 * To use an isolated publish, set `GORYNYCH_TEST_NATIVE_EXE` to that service
   executable. The client and server must both use this build.
 

@@ -19,6 +19,7 @@ public sealed partial class ClientV2FaceTests
         internal readonly string Data = Directory.CreateDirectory(Path.Combine(home, "service")).FullName;
         internal readonly string Workspace = cwd ?? Directory.CreateDirectory(Path.Combine(home, "workspace")).FullName;
         internal readonly string Root = root;
+        internal string? Recording { get; init; }
         readonly string exe = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_EXE") ?? BridgeTests.ServiceExe();
         Process? service;
         Task<string>? stderr;
@@ -77,6 +78,7 @@ public sealed partial class ClientV2FaceTests
                 if (!File.Exists(tool)) File.WriteAllText(tool, "");
                 info.Environment["PATH"] = home + Path.PathSeparator + info.Environment["PATH"];
                 info.Environment["GORYNYCH_TEST_NATIVE_FIXTURE"] = home;
+                info.Environment["GORYNYCH_TEST_NATIVE_RECORDING"] = Recording;
             }
             return info;
         }
@@ -224,7 +226,8 @@ public sealed partial class ClientV2FaceTests
         readonly Process? process;
         readonly Task<string>? errors;
         internal readonly JsonRpcConnection Rpc;
-        internal readonly ConcurrentQueue<JsonObject> Rows = new();
+        internal readonly ConcurrentQueue<(string Address, JsonObject Update)> Routed = new();
+        internal IEnumerable<JsonObject> Rows => Routed.Select(r => r.Update);
         internal ProcessReader(Process? process, JsonRpcConnection rpc)
         {
             this.process = process;
@@ -232,7 +235,8 @@ public sealed partial class ClientV2FaceTests
             Rpc = rpc;
             Rpc.NotificationHandler = (method, p) =>
             {
-                if (method == "session/update" && p?["update"] is JsonObject row) Rows.Enqueue(row);
+                if (method == "session/update" && p?["update"] is JsonObject row)
+                    Routed.Enqueue(((string?)p["sessionId"] ?? "", row));
                 return Task.CompletedTask;
             };
             Rpc.Start();
