@@ -134,6 +134,8 @@ public sealed class AdapterHost
     readonly Dictionary<string, NativeReport> nativeReports = new(StringComparer.Ordinal);
     readonly Queue<Kept> buffer = new();
     long bufferedBytes;
+    // Private to this host lifetime. Never store journal rows here.
+    readonly Dictionary<string, (long Through, string Digest)> unloaded = new(StringComparer.Ordinal);
     readonly Dictionary<string, long> dropped = new(StringComparer.Ordinal); // per session, the newest update the buffer let go
     long seq;
     long nextToAgent;
@@ -500,6 +502,7 @@ public sealed class AdapterHost
                 initializing = false;
                 break;
             case AcpMethods.Agent.SessionNew when Text(result?["sessionId"]) is { } created:
+                unloaded.Remove(created);
                 live.Add(created);
                 Configuration(created).Capture(result);
                 break;
@@ -513,6 +516,7 @@ public sealed class AdapterHost
                         ["tasks"] = airSnapshot,
                     };
                 }
+                unloaded.Remove(opened);
                 live.Add(opened);
                 Configuration(opened).Capture(result);
                 break;
@@ -531,7 +535,9 @@ public sealed class AdapterHost
                 Configuration(modelSession).SetCurrent("models", "currentModelId", JsonValue.Create(request.ModelId));
                 break;
             case AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete when request.SessionId is { } closed:
-                live.Remove(closed);
+                unloaded.Remove(closed);
+                if (live.Remove(closed) && request.Unload is { } saved && response.ContainsKey("result") &&
+                    response["error"] is null) unloaded[closed] = saved;
                 subagents.Forget(closed);
                 configurations.Remove(closed);
                 airTasks?.Forget(closed);
@@ -1438,6 +1444,15 @@ public sealed class AdapterHost
         long key = 0;
         var @params = message["params"] as JsonObject;
         var sessionId = observationSession ?? Text(@params?["sessionId"]);
+        (long, string)? unload = null;
+        if (method == AcpMethods.Agent.SessionClose && @params?["_meta"] is JsonObject close &&
+            close.Remove(GorynychProtocol.MetaHost, out var stamp))
+        {
+            if (close.Count == 0) @params.Remove("_meta");
+            if (stamp is JsonObject saved && saved["through"] is JsonValue at &&
+                at.TryGetValue<long>(out var through) && through > 0 &&
+                Text(saved["sha256"]) is { Length: 64 } digest) unload = (through, digest);
+        }
         var reportId = method == AcpMethods.Agent.SessionPrompt ? Text(@params?["_meta"]?[GorynychProtocol.MetaReportId]) : null;
         ReportCapture? capture = null;
         PeerTurnIdentity? peerRoute = null;
@@ -1507,6 +1522,7 @@ public sealed class AdapterHost
                 forwarded[key] = new Forwarded
                 {
                 Connection = connection, ConductorId = id.DeepClone(), Method = method, SessionId = sessionId, IdleAdmission = idleAdmission,
+                Unload = unload,
                 ClaudeObservationAdmission = observationAdmission,
                 ClaudeObservationEpoch = observationCapabilityEpoch ?? connection.ClaudeObservationEpoch, PeerRoute = peerRoute, PromptId = observationPrompt ?? Text(@params?["_meta"]?[GorynychProtocol.MetaPromptId]), ReportId = reportId, Capture = capture, RequireBoundCapture = requireBoundCapture,
                 NoteStatusReport = noteStatusReport, NoteAttempt = noteAttempt, NoteDigest = noteDigest,
@@ -1784,6 +1800,12 @@ public sealed class AdapterHost
     internal JsonObject Report()
     {
         lock (state)
+        {
+            var buffered = buffer.Select(b => b.SessionId).ToHashSet(StringComparer.Ordinal);
+            var checks = new JsonObject();
+            foreach (var (id, saved) in unloaded)
+                if (!buffered.Contains(id) && dropped.GetValueOrDefault(id) == saved.Through)
+                    checks[id] = new JsonObject { ["through"] = saved.Through, ["sha256"] = saved.Digest };
             return new JsonObject
             {
                 ["sessions"] = new JsonArray(live.Select(s => (JsonNode)s).ToArray()),
@@ -1794,14 +1816,16 @@ public sealed class AdapterHost
                         ["_meta"] = new JsonObject { [GorynychProtocol.MetaReportId] = f.Value.ReportId,
                             [GorynychProtocol.MetaHostTurnKind] = f.Value.TurnKind,
                             [GorynychProtocol.MetaReportDelivery] = f.Value.Delivery?.DeepClone() } }).ToArray()),
-                // Replay compares every dropped sequence with the conductor's cursor.
-                // A closed session may have lost its last buffered frame but still need that comparison.
-                ["buffered"] = new JsonArray(buffer.Select(b => b.SessionId).Union(dropped.Keys, StringComparer.Ordinal)
-                    .Select(s => (JsonNode)s).ToArray()),
+                ["buffered"] = new JsonArray(buffered.Select(s => (JsonNode)s).ToArray()),
                 ["requests"] = asked.Count,
-                ["_meta"] = new JsonObject { [GorynychProtocol.CapHostReportNote] = new JsonObject { ["failure"] = noteReceiptFailure } },
+                ["_meta"] = new JsonObject
+                {
+                    [GorynychProtocol.CapHostReportNote] = new JsonObject { ["failure"] = noteReceiptFailure },
+                    [GorynychProtocol.MetaHost] = new JsonObject { ["unloaded"] = checks },
+                },
                 ["seq"] = seq,
             };
+        }
     }
 
     /// <summary>
@@ -1915,6 +1939,7 @@ public sealed class AdapterHost
         meta[GorynychProtocol.MetaHost] = new JsonObject
         {
             ["hostId"] = options.HostId, ["link"] = GorynychProtocol.HostLinkVersion, ["reattached"] = reattached,
+            ["unloadDigest"] = true,
         };
         if (options.ReportStore is not null) meta[GorynychProtocol.MetaReportCapture] = new JsonObject { ["supported"] = true };
         if (options.Adapter == "claude" && options.ReportStore is not null && options.NativeReportSession is not null) meta["gorynych/nativeTurnReports"] = true;
@@ -2027,6 +2052,7 @@ public sealed class AdapterHost
         public string? SessionId { get; init; }
         public string? PromptId { get; init; }
         public long? IdleAdmission { get; init; }
+        public (long Through, string Digest)? Unload { get; init; }
         public long? ClaudeObservationAdmission { get; init; }
         public long ClaudeObservationEpoch { get; init; }
         public string? ReportId { get; init; }

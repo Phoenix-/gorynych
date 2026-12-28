@@ -606,7 +606,10 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             var inventory = await conductor.ReconcileReportInventoryAsync(hello.HostId);
             inventoryElapsed = System.Diagnostics.Stopwatch.GetElapsedTime(phaseStarted);
             stage = "replay";
-            var after = conductor.HostCursors(hello.HostId, sessions.Concat(Strings(report?["buffered"])).Distinct(StringComparer.Ordinal), inventory);
+            var unloaded = report?["_meta"] is JsonObject meta && meta[GorynychProtocol.MetaHost] is JsonObject state
+                ? state["unloaded"] as JsonObject : null;
+            var after = conductor.HostCursors(hello.HostId, sessions.Concat(Strings(report?["buffered"])).Distinct(StringComparer.Ordinal),
+                inventory, unloaded);
             phaseStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             var pending = reattached ? conductor.ReplyMailbox.BeginSteerReplay(hello.HostId) : null;
             HashSet<string>? coverage = null;
