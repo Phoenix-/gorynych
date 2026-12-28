@@ -67,13 +67,20 @@ internal static class NativeProcessAgent
                 case "session/resume" when ((string?)parameters?["sessionId"] == root):
                     if (!string.IsNullOrEmpty(recording))
                     {
-                        // Read the original fixture in place. A root-only export has
-                        // no RPC envelope. Never fill in missing child markers.
+                        // A root-only export has no RPC envelope. Read the
+                        // recording in place, including the negative case.
                         bool addressed = Path.GetFileName(recording) == "wire-1.jsonl";
+                        var control = Path.Combine(directory, "empty-children.txt");
                         foreach (var saved in File.ReadLines(recording))
                         {
                             var row = JsonNode.Parse(saved)!.AsObject();
-                            if (!addressed) Emit(row);
+                            if (!addressed)
+                            {
+                                if ((string?)row["sessionUpdate"] == "replay_complete" && File.Exists(control))
+                                    foreach (var child in File.ReadLines(control))
+                                        Emit(new JsonObject { ["sessionUpdate"] = "replay_complete" }, child);
+                                Emit(row);
+                            }
                             else if (row.ContainsKey("reply")) Reply([]);
                             else Emit(row["update"]!.DeepClone(), (string)row["sessionId"]!);
                         }

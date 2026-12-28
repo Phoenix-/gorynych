@@ -9,12 +9,14 @@ public sealed partial class ClientV2FaceTests
     // Use the frozen wire and pre-projection copy for trees, and the complete
     // root export for long histories. Nothing in this test calls an agent.
     [TestMethod, DoNotParallelize]
-    [DataRow("claude-acp", "GORYNYCH_RECORDED_CLAUDE_TREE", true)]
-    [DataRow("codex-acp", "GORYNYCH_RECORDED_CODEX_TREE", true)]
-    [DataRow("claude-acp", "GORYNYCH_BENCH_CLAUDE", false)]
-    [DataRow("codex-acp", "GORYNYCH_BENCH_CODEX", false)]
-    public async Task NativeProcessRecordedHistoryChecksEveryAddress(string name, string variable, bool tree)
+    [DataRow("claude-acp", "GORYNYCH_RECORDED_CLAUDE_TREE", "tree")]
+    [DataRow("codex-acp", "GORYNYCH_RECORDED_CODEX_TREE", "tree")]
+    [DataRow("claude-acp", "GORYNYCH_BENCH_CLAUDE", "root")]
+    [DataRow("codex-acp", "GORYNYCH_BENCH_CODEX", "missing")]
+    [DataRow("codex-acp", "GORYNYCH_BENCH_CODEX", "empty-child-control")]
+    public async Task NativeProcessRecordedHistoryChecksEveryAddress(string name, string variable, string shape)
     {
+        bool tree = shape == "tree";
         if (Environment.GetEnvironmentVariable(variable) is not { Length: > 0 } path)
         {
             Assert.Inconclusive("Requires an offline recording in " + variable);
@@ -58,12 +60,25 @@ public sealed partial class ClientV2FaceTests
             CollectionAssert.AreEquivalent(declared.Append(root).ToArray(), marked.ToArray());
         }
         else Assert.IsGreaterThan(4096, expected[root].Count);
-        bool incomplete = !declared.IsSubsetOf(marked);
-        Assert.AreEqual(!tree && name == "codex-acp", incomplete);
-
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         var ct = limit.Token;
         var home = TestDirs.New();
+        if (shape == "empty-child-control")
+        {
+            // Same root bytes as the rejected export. Only the scripted
+            // upstream supplies four explicitly empty child histories.
+            Assert.HasCount(4, declared);
+            var children = declared.Order(StringComparer.Ordinal).ToArray();
+            File.WriteAllLines(Path.Combine(home, "empty-children.txt"), children);
+            order.InsertRange(order.Count - 1, children);
+            foreach (var child in children)
+            {
+                Assert.IsTrue(marked.Add(child));
+                expected.Add(child, [new JsonObject { ["sessionUpdate"] = "replay_complete" }]);
+            }
+        }
+        bool incomplete = !declared.IsSubsetOf(marked);
+        Assert.AreEqual(shape == "missing", incomplete);
         File.WriteAllText(Path.Combine(home, "root.txt"), root);
         await using var lab = new ProcessLab(name, home, root) { Recording = recording };
         await lab.StartAsync("read", ct);
@@ -101,7 +116,8 @@ public sealed partial class ClientV2FaceTests
                     {
                         var output = reader.Routed.Where(r => r.Address == id).Select(r => r.Update).ToArray();
                         var marker = updates.FindIndex(Marker);
-                        Assert.IsGreaterThan(0, marker);
+                        if (shape == "empty-child-control" && id != root) Assert.AreEqual(0, marker);
+                        else Assert.IsGreaterThan(0, marker);
                         Assert.AreEqual(1, output.Count(Marker));
                         Assert.AreEqual(marker, Array.FindIndex(output, Marker));
                         for (int i = 0; i <= marker; i++)
@@ -117,7 +133,7 @@ public sealed partial class ClientV2FaceTests
                     }
                 }
             }
-            Console.WriteLine($"NATIVE_PROCESS {name} tree={tree} bytes={new FileInfo(recording).Length} " +
+            Console.WriteLine($"NATIVE_PROCESS {name} shape={shape} bytes={new FileInfo(recording).Length} " +
                 $"rows={ordinary.Routed.Count}/{direct.Routed.Count} declared={declared.Count} " +
                 $"markers={marked.Count} elapsedMs={Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} evidence={home}");
             await lab.CheckHostAsync(direct, 1, ct);

@@ -128,6 +128,13 @@ the service directory, including logs and database files. No journal or
 prompt receipt was created. This check covers the selected strings on disk
 after shutdown. The test harness keeps its own separate recordings.
 
+In the two read-only captures, each message header carried `content: []`
+before its text chunk. The stdio client saw eight message events, then the
+same eight on automatic reattachment, with one public replay marker in
+total. Replacing the content by ID before appending each chunk left four
+messages. The win-x64 Native AOT service reproduced this with the installed
+adapters and a clean data directory for each session.
+
 ### Existing recordings across the process boundary
 
 [Recorded process tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessRecorded.cs)
@@ -146,13 +153,22 @@ not send prompts.
 | Codex with a child | 6,605 | 26 / 24 | 12 root and 3 child history updates, two markers |
 | Long Claude history with tools | 9,225,783 | 7,257 / 7,257 | 7,254 history updates, one marker, two current updates |
 | Long Codex root export | 41,121,703 | 0 / 0 | Four children declared, only the root marker present |
+| Same Codex export with a synthetic control | 41,121,703 | 16,453 / 16,450 | 16,442 history updates and five markers |
 
 For the Codex tree, four root `session_info_update` notifications became
 two for the joining reader. Applying those patches produced identical
 current attributes. Usage, state and child links also matched. The long
 Codex export is an incomplete fixture. Both clients tried opening it and
-both failed before the first update. This says nothing about whether the
-original Codex session has the missing child history.
+both failed before the first update.
+
+In the paired control, the scripted adapter supplied just four extra
+markers for explicitly empty child histories before the root marker. The
+root file stayed unchanged. Both readers then received every root history
+patch in order. The joining reader got two combined session information
+updates and the current state. The first client saw four such updates,
+a transient notice and the state. This isolates the missing replay markers
+from the size of the input. It cannot establish the contents of the actual
+child histories. The service never adds these four markers.
 
 ## Reproduction
 
