@@ -56,7 +56,7 @@ internal sealed partial class SessionFeed
             stream = native ?? throw Conductor.NativeHistoryUnavailable();
             reader = stream.Readers.GetValueOrDefault(client) ?? throw Conductor.NativeHistoryUnavailable();
         }
-        await stream.RefreshAsync(ct).WaitAsync(ct);
+        await stream.RefreshAsync(ct);
         while (true)
         {
             Task changed;
@@ -205,19 +205,38 @@ internal sealed partial class SessionFeed
 
         internal async Task RefreshAsync(CancellationToken ct, bool initial = false)
         {
+            var pull = PullAsync(ct, initial);
+            if (initial || ct == lifetime.Token)
+            {
+                await pull;
+                return;
+            }
+            // Once the host has started paging, the shared cursor can
+            // advance independently of this particular client's interest.
+            try { await pull.WaitAsync(ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                _ = pull.ContinueWith(t => { _ = t.Exception; }, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                throw;
+            }
+        }
+
+        async Task PullAsync(CancellationToken ct, bool initial)
+        {
             await reading.WaitAsync(ct);
             try
             {
                 if (!OnRoute()) throw Conductor.NativeHistoryUnavailable();
-                // A joining client can cancel its own replay. A shared
-                // pull already in progress must finish for the other readers.
-                using var stop = initial ? CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, ct) : null;
+                using var stop = initial ? CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, ct)
+                    : CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 var rows = new List<NativeTranscript.Frame>();
                 long? through = null;
                 var cursor = next;
                 do
                 {
-                    var (batch, end) = await NativeHostRead.PageAsync(Link, cursor, through, stop?.Token ?? lifetime.Token);
+                    stop.CancelAfter(SendTimeout);
+                    var (batch, end) = await NativeHostRead.PageAsync(Link, cursor, through, stop.Token);
                     through = end;
                     foreach (var item in batch.Updates)
                         if (transcript.Project(item) is { } frame) rows.Add(frame);
