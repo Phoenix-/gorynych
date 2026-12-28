@@ -142,8 +142,12 @@ public sealed partial class ClientV2FaceTests
         Assert.HasCount(incomplete ? 2 : 1, lab.Calls("session/resume"));
         Assert.IsEmpty(lab.Calls("session/prompt"));
         Assert.IsEmpty(lab.Calls("session/new"));
-        lab.CheckDisk(expected.Values.SelectMany(rows => rows).Select(row => (string?)row["messageId"])
-            .OfType<string>().Where(id => id.Length > 10).Distinct().Take(8).ToArray());
+        // Include late messages and tool calls on every address. Short IDs can
+        // also occur in ordinary process logs or SQLite metadata.
+        var sentinels = expected.Values.SelectMany(rows => rows)
+            .SelectMany(row => new[] { (string?)row["messageId"], (string?)row["toolCallId"] })
+            .OfType<string>().Where(id => id.Length > 10).Distinct(StringComparer.Ordinal).ToArray();
+        lab.CheckDisk(sentinels);
 
         static bool Marker(JsonObject row) => (string?)row["sessionUpdate"] == "replay_complete";
 

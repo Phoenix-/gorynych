@@ -183,14 +183,15 @@ public sealed partial class ClientV2FaceTests
             Assert.IsFalse(remembered.Any(a => a.StartsWith("--native-test-", StringComparison.Ordinal) || a == Root));
             using (var db = StorageDatabase.OpenReadOnly(database))
                 Assert.AreEqual(1L, StorageDatabase.Scalar(db, "SELECT count(*) FROM sessions"));
+            var patterns = sentinels.SelectMany(text =>
+                new[] { Encoding.UTF8.GetBytes(text), Encoding.Unicode.GetBytes(text) }).ToArray();
             foreach (var file in Directory.EnumerateFiles(Data, "*", SearchOption.AllDirectories))
             {
-                Assert.IsFalse(file.EndsWith(".jsonl", StringComparison.Ordinal) ||
-                    file.Contains(SessionJournal.FileNameFor(Root), StringComparison.Ordinal), file);
+                // Check journals and their sidecars even for child sessions.
+                Assert.IsFalse(Path.GetFileName(file).Contains(".jsonl", StringComparison.OrdinalIgnoreCase), file);
                 var bytes = File.ReadAllBytes(file);
-                foreach (var sentinel in sentinels)
-                    Assert.IsTrue(bytes.AsSpan().IndexOf(Encoding.UTF8.GetBytes(sentinel)) < 0 &&
-                        bytes.AsSpan().IndexOf(Encoding.Unicode.GetBytes(sentinel)) < 0, $"Found transcript in {file}");
+                foreach (var pattern in patterns)
+                    if (bytes.AsSpan().IndexOf(pattern) >= 0) Assert.Fail($"Found transcript in {file}");
             }
         }
 

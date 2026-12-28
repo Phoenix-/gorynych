@@ -172,6 +172,24 @@ a transient notice and the state. This isolates the missing replay markers
 from the size of the input. It cannot establish the contents of the actual
 child histories. The service never adds these four markers.
 
+### Service storage after shutdown
+
+Each recording started with an empty service directory. On Windows x64,
+all five databases ended at 217,088 bytes each with one catalog row. The
+sum of file lengths per directory, including logs, was about 249 KiB.
+These are measurements of one fresh service per case. They exclude the
+adapter's own files and the test recordings. They say nothing about peak
+memory or disk growth across many sessions.
+
+The process test scans every service file for message and tool call IDs
+longer than ten characters in UTF-8 and UTF-16LE. It also checks for
+journals and their sidecars at any address. A separate check on the five
+recordings included shorter IDs and the first and last 64 characters of
+each message or thought text block at least that long. The long Claude
+recording had 964 message IDs and 1,272 tool call IDs. The long Codex
+recording had 1,762 and 4,764 respectively. There were no matches. This
+checks those byte sequences in the files left after shutdown.
+
 ## Reproduction
 
 Run `dotnet test --project tests/Gorynych.Tests -c Release --filter FullyQualifiedName~NativeProcess`.
