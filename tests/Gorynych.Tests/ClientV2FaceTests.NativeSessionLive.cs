@@ -69,12 +69,12 @@ public sealed partial class ClientV2FaceTests
                 var source = adapter.Native.Where(n => n.SessionId == root).Select(n => n.Update).ToArray();
                 var expected = new[] { ("user_message", text), ("agent_message", word),
                     ("user_message", text), ("agent_message", word) };
-                var native = Messages(source);
+                var native = NativeMessages(source);
                 CollectionAssert.AreEqual(expected, native.Select(m => (m.Kind, m.Text)).ToArray());
                 CollectionAssert.AreEqual(ids, native.Where(m => m.Kind == "user_message").Select(m => m.Id).ToArray());
                 foreach (var reader in new[] { first, second })
                 {
-                    CollectionAssert.AreEqual(native, Messages(reader.Rows));
+                    CollectionAssert.AreEqual(native, NativeMessages(reader.Rows));
                     Assert.AreEqual(reader == first && pass == 0 ? 0 : 1,
                         reader.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete"));
                 }
@@ -124,26 +124,26 @@ public sealed partial class ClientV2FaceTests
                 }
             }
         }
+    }
 
-        // Independent text reduction. Headers replace content, chunks append.
-        static (string Kind, string Id, string Text)[] Messages(IEnumerable<JsonObject> rows)
+    // Independent text reduction. Headers replace content, chunks append.
+    static (string Kind, string Id, string Text)[] NativeMessages(IEnumerable<JsonObject> rows)
+    {
+        var messages = new Dictionary<(string Kind, string Id), string>();
+        foreach (var row in rows)
         {
-            var messages = new Dictionary<(string Kind, string Id), string>();
-            foreach (var row in rows)
+            var kind = (string)row["sessionUpdate"]!;
+            if (kind is not ("user_message" or "agent_message" or "user_message_chunk" or "agent_message_chunk")) continue;
+            var id = (string)row["messageId"]!;
+            if (kind.EndsWith("_chunk", StringComparison.Ordinal))
             {
-                var kind = (string)row["sessionUpdate"]!;
-                if (kind is not ("user_message" or "agent_message" or "user_message_chunk" or "agent_message_chunk")) continue;
-                var id = (string)row["messageId"]!;
-                if (kind.EndsWith("_chunk", StringComparison.Ordinal))
-                {
-                    var key = (kind[..^6], id);
-                    messages[key] = messages.GetValueOrDefault(key, "") + (string)row["content"]!["text"]!;
-                }
-                else if (row.TryGetPropertyValue("content", out var body))
-                    messages[(kind, id)] = body is JsonArray blocks
-                        ? string.Concat(blocks.Select(block => (string)block!["text"]!)) : "";
+                var key = (kind[..^6], id);
+                messages[key] = messages.GetValueOrDefault(key, "") + (string)row["content"]!["text"]!;
             }
-            return messages.Select(kv => (kv.Key.Kind, kv.Key.Id, kv.Value.Trim())).ToArray();
+            else if (row.TryGetPropertyValue("content", out var body))
+                messages[(kind, id)] = body is JsonArray blocks
+                    ? string.Concat(blocks.Select(block => (string)block!["text"]!)) : "";
         }
+        return messages.Select(kv => (kv.Key.Kind, kv.Key.Id, kv.Value.Trim())).ToArray();
     }
 }
