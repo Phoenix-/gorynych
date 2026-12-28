@@ -188,11 +188,15 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod, DoNotParallelize]
-    [DataRow("codex-acp", false)]
-    [DataRow("codex-acp", true)]
-    [DataRow("claude-acp", false)]
-    [DataRow("claude-acp", true)]
-    public async Task NativeProcessInFlightPromptIsNotResent(string name, bool acknowledged)
+    [DataRow("codex-acp", false, false)]
+    [DataRow("codex-acp", true, false)]
+    [DataRow("claude-acp", false, false)]
+    [DataRow("claude-acp", true, false)]
+    [DataRow("codex-acp", false, true)]
+    [DataRow("codex-acp", true, true)]
+    [DataRow("claude-acp", false, true)]
+    [DataRow("claude-acp", true, true)]
+    public async Task NativeProcessInFlightPromptIsNotResent(string name, bool acknowledged, bool crash)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(90));
         var ct = limit.Token;
@@ -217,7 +221,8 @@ public sealed partial class ClientV2FaceTests
                 await LinkHarness.Until(() => File.Exists(Path.Combine(home, "paused")), "adapter pause", 20000).WaitAsync(ct);
                 if (acknowledged) id = (string?)(await prompt)?["messageId"];
                 else Assert.IsFalse(prompt.IsCompleted);
-                await lab.StopAsync(restart: true);
+                if (crash) await lab.CrashServiceAsync();
+                else await lab.StopAsync(restart: true);
             }
             finally { File.WriteAllText(Path.Combine(home, "release"), ""); }
             if (!acknowledged) await Assert.ThrowsExactlyAsync<JsonRpcException>(() => prompt);
@@ -335,5 +340,73 @@ public sealed partial class ClientV2FaceTests
 
         Task Rejected(ProcessReader reader) => Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
             reader.Rpc.SendRequestAsync("session/prompt", Keyed(root, key, text), ct));
+    }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task NativeProcessLostKeyReplyGrantsNoRetryAfterServiceCrash(string name)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var ct = limit.Token;
+        var home = TestDirs.New();
+        var root = Guid.NewGuid().ToString();
+        var history = Path.Combine(home, "source.jsonl");
+        File.WriteAllText(Path.Combine(home, "root.txt"), root);
+        File.WriteAllText(Path.Combine(home, "before-reply"), "");
+        File.WriteAllText(history, "");
+        const string key = "ambiguous-key-207", text = "keyed input before service crash";
+        Console.WriteLine($"{name} evidence={home}");
+        await using var lab = new ProcessLab(name, home, root);
+        await lab.StartAsync("new-keys", ct);
+        await using (var creator = await lab.ClientAsync("new-keys", false, ct))
+        {
+            var result = await creator.Rpc.SendRequestAsync("session/new", new JsonObject
+            {
+                ["cwd"] = lab.Workspace, ["mcpServers"] = new JsonArray(),
+            }, ct);
+            Assert.AreEqual(root, (string?)result?["sessionId"]);
+            await LinkHarness.Until(() => creator.Rows.Any(r => (string?)r["state"] == "idle"),
+                "early state after creation", 15000).WaitAsync(ct);
+            await lab.CheckHostAsync(creator, 1, ct);
+            var prompt = creator.Rpc.SendRequestAsync("session/prompt", Keyed(root, key, text), ct);
+            try
+            {
+                await LinkHarness.Until(() => File.Exists(Path.Combine(home, "paused")), "adapter pause", 20000).WaitAsync(ct);
+                Assert.IsFalse(prompt.IsCompleted);
+                await lab.CrashServiceAsync();
+                await Assert.ThrowsExactlyAsync<IOException>(() => prompt);
+            }
+            finally { File.WriteAllText(Path.Combine(home, "release"), ""); }
+        }
+
+        // A surviving adapter knows the key. Neither a new creator profile
+        // nor a successful native replay transfers that right to the service.
+        foreach (var mode in new[] { "new-keys", "continue" })
+        {
+            await lab.StartAsync(mode, ct);
+            await using (var reader = await lab.ClientAsync(mode, false, ct))
+            {
+                await lab.CheckHostAsync(reader, 1, ct);
+                if (mode == "new-keys") await Assert.ThrowsExactlyAsync<JsonRpcException>(() => reader.Resume(root, ct));
+                else
+                {
+                    await reader.Resume(root, ct);
+                    var rows = NativeMessages(File.ReadLines(history).Select(l => JsonNode.Parse(l)!.AsObject()));
+                    Assert.HasCount(2, rows);
+                    Assert.AreEqual(text, rows[0].Text);
+                    CollectionAssert.AreEqual(rows, NativeMessages(reader.Rows));
+                }
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
+                    reader.Rpc.SendRequestAsync("session/prompt", Keyed(root, key, text), ct));
+            }
+            await lab.StopAsync(restart: mode == "new-keys");
+            lab.CheckDisk(text, key);
+        }
+        Assert.HasCount(1, lab.Calls("session/new"));
+        Assert.HasCount(1, lab.Calls("session/resume"));
+        var only = lab.Calls("session/prompt").Single();
+        Assert.AreEqual(key, (string?)only["params"]!["idempotencyKey"]);
+        Assert.IsNull(only["params"]!["_meta"]);
     }
 }

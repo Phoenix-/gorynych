@@ -113,6 +113,22 @@ public sealed partial class ClientV2FaceTests
             else await LinkHarness.Until(() => !HostNames.IsHeld(Pipe, name, slot, Data), "isolated host exited", 20000);
         }
 
+        // Stop only the service process that this fixture started and
+        // identified over its own pipe. Leave its adapter host running.
+        internal async Task CrashServiceAsync()
+        {
+            Assert.IsNull(entry, "Only the scripted adapter may use abrupt termination.");
+            Assert.IsNotNull(slot);
+            Assert.IsNotNull(service);
+            Assert.IsFalse(service.HasExited);
+            service.Kill();
+            await service.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            service.Dispose();
+            service = null;
+            detached = true;
+            Assert.IsTrue(HostNames.IsHeld(Pipe, name, slot, Data));
+        }
+
         internal async Task StopReattachedAsync()
         {
             Assert.IsTrue(detached);
@@ -178,7 +194,20 @@ public sealed partial class ClientV2FaceTests
 
         public async ValueTask DisposeAsync()
         {
-            if (detached) await AcpBridge.ShutdownAsync(Pipe);
+            if (detached && await AcpBridge.ShutdownAsync(Pipe) != 0 && entry is null &&
+                slot is not null && HostNames.IsHeld(Pipe, name, slot, Data))
+            {
+                // A failed assertion can leave only the isolated host.
+                // Reattach a read-only service so it can shut the host down.
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+                try
+                {
+                    await StartAsync("read", timeout.Token);
+                    await using var control = await ClientAsync("read", false, timeout.Token);
+                    await CheckHostAsync(control, hosts.Count, timeout.Token);
+                }
+                catch (Exception e) { Console.WriteLine($"Cleanup reattachment failed: {e.Message}"); }
+            }
             if (service is not { } running) return;
             try
             {

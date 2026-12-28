@@ -81,12 +81,21 @@ The adapter host and service share no in-process objects in these tests.
 The process tests for keys use the fixtures.
 
 The process fixture also pauses a call after the adapter has emitted the
-input, on either side of the response. A service restart before the response
-leaves the caller with an error. When the client has already received the ID,
-the next replay returns that ID. In both orders, each adapter fixture received
-one call and the second reader saw the same two messages as the original
-bridge. A history without a replay marker on a fresh opening fails before
-sending any frames or enabling input.
+input, on either side of the response. The test requests a graceful service
+restart or kills only its own service process. The host survives in each
+case. A stop before the response leaves the caller with an error. When the
+client has already received the ID, the next replay returns that ID. In both
+orders, each fixture received one call and the second reader saw the same
+two messages as the original bridge. A history without a replay marker on
+a fresh opening fails before sending any frames or enabling input.
+
+A separate crash test interrupts a direct keyed submission after insertion
+in the fixture but before its reply. The creator loses the connection.
+The first replacement service starts with `new-keys`. It cannot open the old
+root. A second replacement explicitly selects the root with `continue` and
+recovers both messages. Both attempts to resubmit the key fail locally. The
+adapter records one original request, one resume and no duplicate. These
+checks cover service loss while the adapter still holds the key in memory.
 
 The [live test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessLive.cs)
 creates a dedicated session directly on the adapter with one short exchange.
