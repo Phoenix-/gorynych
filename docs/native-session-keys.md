@@ -25,7 +25,8 @@ deployment switch or client extension.
   becomes a reader after writing the successful creation response. A direct
   ACP v2 client must have an active subscription on that same live opening.
   A second client may join it. Losing the last reader revokes the grant at
-  the host as well. A valid cursor alone cannot reactivate it. A subsequent [resume from the beginning](https://agentclientprotocol.com/protocol/v2/session-setup)
+  the host as well. A valid cursor alone cannot reactivate it. A subsequent
+  [resume from the beginning](https://agentclientprotocol.com/protocol/v2/session-setup)
   cannot restore it, even on the same host RPC with a matching transcript.
 * Accept one plain text block. Keep commands, steering, the resumable bridge
   and requests with extra payload outside this experiment. The ordinary v2
@@ -44,7 +45,9 @@ the adapter write gate. Both checks are local and never consume a page.
 
 [The upstream connection](../src/Gorynych.Service/UpstreamV2Connection.NativeKeys.cs)
 orders prompt writes ahead of a following `session/cancel`. Pending requests
-may overlap. The adapter receives the session ID, the text block and the
+may overlap. A request withdrawal follows the specific RPC that the client
+cancelled. The adapter decides the shared outcome for pending attempts
+with that key. The adapter receives the session ID, the text block and the
 case-sensitive key. Its response supplies the public `messageId`. A retained
 retry may complete with just that ID. It needs no new idle event. The host
 does not synthesize a turn end for such a response.
@@ -62,8 +65,8 @@ satisfy this check for a retained ID. This covers an acknowledgment that
 arrives before the first running state. The existing close deadline applies
 if the adapter never supplies the expected evidence. The transient set of
 acknowledged IDs and in-flight submissions has the same row limit as the
-shared transcript. A distinct ID counts once against its own 64 MiB UTF-8
-budget. The opening fails if the adapter exhausts that budget.
+shared transcript. All distinct IDs together have a separate 64 MiB UTF-8
+limit. Exceeding it invalidates the opening.
 
 ## Reproduction
 
@@ -93,7 +96,7 @@ session and requests two short replies.
 | First cold read | 0 | 1 | 4 |
 | Second cold read | 0 | 1 | 4 |
 
-Both installed adapters produced this result in isolation. Codex used
+Both installed adapters produced this result twice in isolation. Codex used
 `2.17.0-gorynych.1` and Claude used `0.119.2-gorynych.2`. Two different keys
 with the same text produced distinct user IDs. The other reader retried the
 first submission. The test intercepted the second acknowledgment on its

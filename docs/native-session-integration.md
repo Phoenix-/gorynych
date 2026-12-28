@@ -25,15 +25,15 @@ have a dedicated `NativeIngress`. The client connects over ACP v2.
 | --- | --- |
 | `NativeHistoryRootForTests` | One-shot replay of an idle root. |
 | That root and `FollowNativeHistoryForTests` | Shared replay and live text. New input is disabled. |
-| That shared existing root and `ReplayNativeWorkForTests` | Also replay tools, terminals, compactions, images and declared child sessions. Still read-only. |
+| That shared existing root and `ReplayNativeWorkForTests` | Replay tools, terminals, compactions, images and declared child sessions. Still read-only. |
+| That work reader and `NativeContinueAdapterForTests` matching the catalog entry | An active direct v2 subscriber can send one unkeyed text block to the root. |
 | `NativeNewAdapterForTests` and `FollowNativeHistoryForTests` | One creation in an isolated conductor. Plain unkeyed text input is allowed on the created opening. |
+| That creation with `NativePromptKeysForTests` | [Delegate keys to the adapter](native-session-keys.md) on the same live opening and dedicated in-process host. |
 
-The separate [prompt key experiment](native-session-keys.md) additionally
-requires the dedicated in-process host's own `NativePromptKeysForTests`
-source. It is limited to the opening created by `session/new`.
-
-The two selectors are mutually exclusive for creation. A later opening, even
-on the same RPC, cannot inherit permission from a previous `session/new`.
+Use a separate conductor for creation. A later opening, even on the same
+RPC, cannot inherit permission from a previous `session/new`. Knowing the
+ID while creation is in progress grants no access. Wait for the creator's
+successful response and activation before joining.
 No setting is written to a real service or an agent.
 
 ## From opening to live output
@@ -127,10 +127,36 @@ before conversion and suppresses their independent compatibility projections
 for this opening. Otherwise the conductor could mistake a projected child
 for a top-level conversation and create a separate journal.
 
-A new child announced only after replay, a nonempty background list, a request
-requiring interaction, or an unknown reference is outside this test path.
-No child gets a separate subscription or input rights. No overlay can supply
-a missing child marker, answer or state.
+The [child replay rule](https://agentclientprotocol.com/protocol/v2/subagents)
+depends on the individual reader's response. A child announced after the
+parent marker but before the adapter's resume response still needs a real
+marker from the adapter. Classify that boundary on the ordered RPC reader.
+After that response a new child starts live. Connected clients see its
+announcement and live updates without another replay. A reader joining
+later sees the association before the child's history, one marker for that
+history and current state after the appropriate parent or child marker.
+If the child first appears in the live part of an in-progress client resume,
+that client gets an empty child replay before the child's live rows.
+No child gets a separate subscription or input rights. An overlay cannot
+supply an absent upstream history, answer or state.
+
+The [background validator](../src/Gorynych.Service/NativeTranscript.Background.cs)
+accepts [background lists](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+during a running foreground. Check the addresses of terminals, tool calls
+and direct children against earlier declarations in that session. Preserve
+opaque work items. Removal can mean a move into the foreground. It supplies
+no terminal exit or tool result.
+
+A live parent can list a child before sending its state mirror. When
+replaying to another reader the current mirror must precede the snapshot
+that lists that child. A previous idle with an explicit empty background
+cannot describe new work. A terminal can also finish just before the list
+is updated. In these windows refuse a new snapshot before its first frame
+and keep the existing streams running. When a nonempty list arrives while
+a reader writes its initial replay, deliver that list and the remaining
+suffix as live after the response. A missing list following a nonempty one
+cannot establish quiescence. Detached work past foreground idle, interactive
+requests and unknown addresses remain outside this path.
 
 ## New sessions and input
 
@@ -142,7 +168,27 @@ interval or another route fails the opening. The first client receives no
 replay marker for creation. Activate only after the successful response.
 A joining reader needs an actual current state before its resume can succeed.
 
-For one ordinary text block, the host reuses its adapter insertion response
+An existing session can also accept a plain text prompt when the test
+explicitly selects that root and adapter. The caller must be an active reader
+on that opening. Capture the reader before waiting for a turn. Closing and
+resuming on the same RPC changes the reader and invalidates a queued request.
+Refresh the existing stream after acquiring the turn and recheck the reader,
+route and cancellation when writing the request to the host.
+
+The [private host page](../src/Gorynych.Service/Hosts/NativeHostRead.Follow.cs)
+advertises `guardPrompt: true` inside `_meta["gorynych/nativeRead"]`. Older
+hosts can still serve history. To authorize a write the conductor sends the
+root, connection and position of the validated read under that same private
+key. The [host projection](../src/Gorynych.Service/UpstreamV2Connection.Prompt.cs)
+removes the key and checks the retained interval at the adapter RPC write
+gate. No network or storage calls run in the check. A lost interval, a new
+connection, a forget or another opening of this root prevents dispatch even
+when the change notification is delayed. Retained live updates and unrelated
+sessions can advance the position. The check consumes no page or notification.
+A frame already admitted can finish. This guard applies to both creation and
+continuation in the experiment.
+
+For one unkeyed text block, the host reuses its adapter insertion response
 path. An ephemeral attempt token associates the numbered host response with
 the pending request. It is stripped before the adapter call and never names
 a message. Check the original client subscription and route at dispatch.
@@ -177,7 +223,7 @@ an acknowledged user input. Report what the adapter can return.
 Run the offline controls from the repository root with
 
 ```powershell
-dotnet test --project tests/Gorynych.Tests -c Release --filter "FullyQualifiedName~NativeFollow|FullyQualifiedName~ClientV2FaceTests.NativeSession|FullyQualifiedName~ClientV2FaceTests.NativeHistory"
+dotnet test --project tests/Gorynych.Tests -c Release --filter "FullyQualifiedName~NativeFollow|FullyQualifiedName~ClientV2FaceTests.NativeSession|FullyQualifiedName~ClientV2FaceTests.NativeHistory|FullyQualifiedName~NativeContinuation"
 ```
 
 [Host range tests](../tests/Gorynych.Tests/NativeFollowTests.cs) include
@@ -224,6 +270,77 @@ host reference, ordinary database bookkeeping, no transcript journal and
 no prompt receipt files. A separate Codex attempt with a model absent
 from the local model list produced no stored assistant answer. The test
 checks the actual terminal reason before it checks the binding at idle.
+
+### Continuing an external conversation
+
+The [external tool test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeContinuationLive.cs)
+starts with a direct ACP v2 client outside the conductor. That client creates
+a disposable session, sends a plain question and waits for the answer.
+Only then does the test place a new random word in a file under the temporary
+working directory. Start a fresh service with the session ID, adapter and
+working directory. Two clients open the same history. The second asks the
+agent to read that file and report the word. Start another service and host
+with the same address and no transcript. Two clients read the result.
+
+Run one adapter at a time with `GORYNYCH_LIVE=1`, the entry variable above
+and `GORYNYCH_LIVE_NATIVE_CONTINUATION` set to the exact adapter name
+(`claude-acp` or `codex-acp`). Each run creates a new native test session and
+makes two model requests. The second question does not contain the word.
+No permission request is approved by the fixture. The input, both ACP
+clients and the adapter's own updates are checked on each opening.
+
+| External session | Messages per reader, live / cold | Tool updates per reader, live / cold | Service prompts, live / cold |
+| --- | ---: | ---: | ---: |
+| Claude ACP, Haiku | 4 / 4 | 3 / 2 | 1 / 0 |
+| Codex ACP, gpt-5.6-luna with low reasoning effort | 5 / 5 | 2 / 2 | 1 / 0 |
+
+Each service opened the adapter once. The order, roles, IDs and text of all
+messages survived the clean reopen in these two samples. The completed
+read kept its ID, status, content and output. Claude combined patches on
+replay. Codex already reported completion on the first replay patch and
+also supplied `rawInput`. The clients matched the adapter on each visit.
+Neither service wrote a journal or prompt receipt. Point
+`GORYNYCH_RECORDED_CLAUDE_CONTINUATION` or
+`GORYNYCH_RECORDED_CODEX_CONTINUATION` at the corresponding evidence
+directory to repeat the comparison offline.
+
+[Admission tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeContinuationAdmission.cs)
+hold the creator's response during preparation and writing. A second client
+must fail to open before the response, then succeed without an extra resume.
+Other controls delay the change notification and move the native stream
+after the last page or after forwarding to the host. A forget, same-ID
+reopen or eviction must cause zero upstream prompts. Retained traffic and
+changes to a different root each allow one. Missing, disabled and mistyped
+host support keep the reader usable and prevent sending.
+
+[Existing-session controls](../tests/Gorynych.Tests/ClientV2FaceTests.NativeContinuation.cs)
+send identical text from both clients, on either side of the upstream echo.
+They also hold an input across close and reopen on the same pair of RPCs,
+and compare the old journal and receipt file byte for byte.
+
+### Live child traffic from recordings
+
+The [recorded turn test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeContinuationRecorded.cs)
+uses earlier isolated model runs with a real built-in child. Set
+`GORYNYCH_RECORDED_CLAUDE_TURN` or `GORYNYCH_RECORDED_CODEX_TURN` to a
+directory with `manifest.json`, `wire-0.jsonl` and `source-0.jsonl`.
+Only the preceding empty resume is synthetic. Play the original addresses,
+patches and prompt reply boundary through an in-process adapter host.
+Check every live frame against the independently captured pre-projection
+stream, allowing removal of unsupported controls. A third client joins
+afterwards and checks the routed history. This does not start a child.
+
+| Recording | Live frames on each of two clients | Frames on the joining client | Prompt requests to the scripted adapter |
+| --- | ---: | ---: | ---: |
+| Claude ACP | 23 | 18 | 1 |
+| Codex ACP | 54 | 45 | 1 |
+
+[Tree cases](../tests/Gorynych.Tests/ClientV2FaceTests.NativeContinuationTree.cs)
+place a nested child before, during and after a client's replay. The
+[background cases](../tests/Gorynych.Tests/ClientV2FaceTests.NativeContinuationBackground.cs)
+also reuse a previously idle child in another turn, check the gap between a
+terminal outcome and list removal, and reject a malformed reference. No
+client can address a child as a new root.
 
 ### Two clients on long recordings
 
@@ -319,5 +436,5 @@ The live probes cover clean completed turns on short sessions. The experiment do
 establish survival of an abrupt stop, complete coverage of a native archive,
 support for arbitrary content, per-key ownership after migration, or a
 seamless transition across a lost live cursor. The pilot remains off.
-The next integration decision concerns the content and operations a selected
-pilot session can safely support.
+Before a pilot, exercise permissions and detached work over the full session
+lifecycle and verify the owner of every submission kind on the chosen route.
