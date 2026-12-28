@@ -132,13 +132,10 @@ if (DataFolder.Refusal(dataDirectory) is { } refused)
     return CommandLine.UsageExitCode;
 }
 ServiceOptions options;
-NativeProcessExperiment? experiment;
 System.Text.Json.Nodes.JsonObject settingsSnapshot;
 try
 {
     options = ServiceSettings.Load(dataDirectory, line, out settingsSnapshot);
-    experiment = NativeProcessExperiment.Read(line, options);
-    if (experiment is not null) options = options with { NativeIngressAdapterForTests = experiment.Adapter };
 }
 catch (Exception e) when (e is InvalidDataException or UsageException)
 {
@@ -154,6 +151,16 @@ catch (Exception e) when (e is InvalidDataException or UsageException)
     Console.Error.WriteLine($"gorynych: {e.Message}");
     return CommandLine.UsageExitCode;
 }
+// Report an invalid test selection on stderr only. Creating logs before
+// claiming an empty directory would make the next launch refuse it.
+NativeProcessExperiment? experiment;
+try { experiment = NativeProcessExperiment.Read(line, options); }
+catch (UsageException e)
+{
+    Console.Error.WriteLine($"gorynych: {e.Message}");
+    return CommandLine.UsageExitCode;
+}
+if (experiment is not null) options = options with { NativeIngressAdapterForTests = experiment.Adapter };
 Directory.CreateDirectory(dataDirectory);
 DataFolder.Claim(dataDirectory);
 ServiceLog.Init(Path.Combine(dataDirectory, "logs"), console: options.Console);

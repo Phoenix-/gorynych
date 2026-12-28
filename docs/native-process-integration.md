@@ -19,7 +19,9 @@ Each test uses a new random pipe and creates its own data directory. The
 mode belongs to the service on that pipe. Arguments passed to a bridge
 select how it starts a missing service. They cannot change the permissions
 of an already running service. Keep the pipe and directory exclusive to
-the experiment and pass the same selection to all launchers.
+the experiment and pass the same selection to all launchers. A rejected
+mode or root selection reports the error on stderr and leaves a new
+directory empty so a corrected launch can use it.
 
 | Selector | Read | Input |
 | --- | --- | --- |

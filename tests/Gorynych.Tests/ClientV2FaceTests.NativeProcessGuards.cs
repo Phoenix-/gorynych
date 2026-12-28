@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Nodes;
 using Gorynych.Acp.Hosting;
@@ -54,6 +55,36 @@ public sealed partial class ClientV2FaceTests
         Assert.IsTrue(TestIsolation.Allows(host) && host.Flag("--native-test-ingress"));
         Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(["serve", .. isolated, "--native-test-ingress"]));
         Assert.ThrowsExactly<UsageException>(() => CommandLine.Parse(["host", "--adapter", "claude-acp", .. follow]));
+    }
+
+    [TestMethod, DoNotParallelize]
+    public async Task NativeProcessInvalidSelectionLeavesTheDataDirectoryReusable()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var home = TestDirs.New();
+        var root = Guid.NewGuid().ToString();
+        File.WriteAllText(Path.Combine(home, "root.txt"), root);
+        await using var lab = new ProcessLab("codex-acp", home, root);
+        var invalid = lab.Command("serve", "new-keys");
+        invalid.ArgumentList.Add("--native-test-root");
+        invalid.ArgumentList.Add(root);
+        using (var attempt = Process.Start(invalid)!)
+        {
+            var error = attempt.StandardError.ReadToEndAsync();
+            try { await attempt.WaitForExitAsync(limit.Token); }
+            finally { if (!attempt.HasExited) attempt.Kill(); }
+            Assert.AreEqual(CommandLine.UsageExitCode, attempt.ExitCode);
+            StringAssert.Contains(await error, "--native-test-root");
+        }
+        // Even a log file would make the next start refuse an unclaimed folder.
+        Assert.IsEmpty(Directory.EnumerateFileSystemEntries(lab.Data));
+        await lab.StartAsync("read", limit.Token);
+        await using (var reader = await lab.ClientAsync("read", false, limit.Token))
+            await lab.ListAsync(reader, limit.Token);
+        await lab.StopAsync(false);
+        Assert.IsEmpty(lab.Calls("session/new"));
+        Assert.IsEmpty(lab.Calls("session/prompt"));
+        lab.CheckDisk("same question");
     }
 
     [TestMethod, DoNotParallelize]
