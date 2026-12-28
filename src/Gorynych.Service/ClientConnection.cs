@@ -215,6 +215,17 @@ internal sealed class ClientConnection
         _ => true,
     };
 
+    // Restrict the isolated process to the selected root, even before a
+    // client initializes or when an old catalog survives a service restart.
+    bool NativeRequestAllowed(JsonRpcRequest request) => request.Method switch
+    {
+        GorynychProtocol.MethodStatus or GorynychProtocol.MethodRestart or GorynychProtocol.MethodShutdown => true,
+        AcpMethods.Agent.SessionList or AcpMethods.Agent.SessionNew => IsV2,
+        AcpMethods.Agent.SessionResume or AcpMethods.Agent.SessionPrompt or AcpMethods.Agent.SessionClose =>
+            IsV2 && conductor.SelectedNativeRoot(RequireSession(request)),
+        _ => false,
+    };
+
     async Task<JsonNode?> HandleAsync(JsonRpcRequest request, CancellationToken ct)
     {
         if (request.Method == AcpMethods.Agent.Initialize)
@@ -223,6 +234,7 @@ internal sealed class ClientConnection
             {
                 var init = request.ParamsAs<InitializeRequest>();
                 var meta = init.Meta;
+                if (conductor.NativeProcessForTests && meta?["gorynych/peer"] is not null) throw Conductor.NativeHistoryUnavailable();
                 var chooseV2 = conductor.AcpV2Enabled && init.ProtocolVersion >= Gorynych.Acp.V2.AcpMethods.ProtocolVersion &&
                     meta?["gorynych/peer"] is null;
                 if (chooseV2 && request.Params?["info"] is not JsonObject)
@@ -270,6 +282,7 @@ internal sealed class ClientConnection
             }
             return IsV2 ? InitializeV2() : AcpJson.ToNode(Initialize());
         }
+        if (conductor.NativeProcessForTests && !NativeRequestAllowed(request)) throw Conductor.NativeHistoryUnavailable();
         if (PeerMachine is not null && request.Method == "_gorynych/peer/sessions") return conductor.PeerSessions(request.Params);
         if (PeerMachine is not null && request.Method is "_gorynych/peer/send" or "_gorynych/peer/hold_notice") return await conductor.ReceiveMachineMessageAsync(PeerMachine, request, ct);
         if (PeerMachine is not null && request.Method == GorynychProtocol.MethodStopSession)
@@ -408,6 +421,7 @@ internal sealed class ClientConnection
             GorynychProtocol.MethodCodexProvisionalIdle or GorynychProtocol.MethodHostCodexProvisionalIdle or
             GorynychProtocol.MethodClaudePromptObservation or GorynychProtocol.MethodHostClaudePromptObservation) return;
         if ((string?)@params?["sessionId"] is not { } sid) return;
+        if (conductor.NativeProcessForTests && (!IsV2 || !conductor.SelectedNativeRoot(sid))) return;
         if (conductor.RootOfSubagent(sid) is not null || IsV2 &&
             (!held.ContainsKey(sid) || method != AcpMethods.Agent.SessionCancel)) return;
         if (method == AcpMethods.Agent.SessionCancel)
@@ -508,13 +522,21 @@ internal sealed class ClientConnection
         var capabilities = initialize.AgentCapabilities!;
         var extensions = capabilities.Meta!;
         extensions.Remove(GorynychProtocol.CapLink);
-        extensions[GorynychProtocol.MetaSteeringEcho] = true;
-        if (IsV2Bridge) extensions[GorynychProtocol.CapPromptReceipt] = true;
+        if (conductor.NativeProcessForTests)
+        {
+            extensions.Clear();
+            legacy["_meta"]?.AsObject().Remove(GorynychProtocol.MetaSteering);
+        }
+        else
+        {
+            extensions[GorynychProtocol.MetaSteeringEcho] = true;
+            if (IsV2Bridge) extensions[GorynychProtocol.CapPromptReceipt] = true;
+        }
         V2ClientProjection.CleanMeta(legacy);
 
         // List, resume (including replay) and close are part of the v2 session baseline.
         var prompt = capabilities.PromptCapabilities;
-        var session = new V2.SessionCapabilities
+        var session = conductor.NativeProcessForTests ? new V2.SessionCapabilities() : new V2.SessionCapabilities
         {
             Prompt = new V2.PromptCapabilities
             {

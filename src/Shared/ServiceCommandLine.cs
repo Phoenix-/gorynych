@@ -119,6 +119,7 @@ internal sealed class CommandLine
                 break;
         }
         option.Description = description;
+        if (name.StartsWith("--native-test-", StringComparison.Ordinal)) option.Hidden = true;
         option.Validators.Add(r =>
         {
             if (name != "--env" && r.IdentifierTokenCount > 1) r.AddError($"{name} may be specified once");
@@ -178,7 +179,9 @@ internal sealed class CommandLine
             registry.Add(command, symbols);
         }
         var serviceFlags = ServiceFlags.Concat(["--console"]).ToArray();
-        Declare(root, ServiceValues, serviceFlags);
+        // Isolated process fixtures only. Keep these out of settings, saved options and tasks.
+        var launchValues = ServiceValues.Concat(["--native-test-mode", "--native-test-root"]);
+        Declare(root, launchValues, serviceFlags);
         Command Add(Command parent, string name, IEnumerable<string> values, IEnumerable<string> flags, bool positional = false)
         {
             var command = new Command(name) { Description = name switch { "serve" => "Run the service", "acp" => "Run the ACP bridge", "peer" => "Connect or manage machine peers", "status" => "Show service status", "doctor" => "Diagnose the installation", "setup" => "Configure the installation", "host" => "Run an adapter host", _ => name + " service resources" } };
@@ -186,8 +189,8 @@ internal sealed class CommandLine
             Declare(command, values, flags, positional);
             return command;
         }
-        Add(root, "serve", ServiceValues, serviceFlags);
-        Add(root, "acp", ServiceValues.Append("--agent"), ServiceFlags);
+        Add(root, "serve", launchValues, serviceFlags);
+        Add(root, "acp", launchValues.Append("--agent"), ServiceFlags);
         var peer = Add(root, "peer", ServiceValues, ServiceFlags);
         Add(peer, "add", ["--data", "--env"], [], true);
         Add(peer, "remove", ["--data"], [], true);
@@ -200,7 +203,7 @@ internal sealed class CommandLine
         Add(root, "start", ["--pipe", "--data", "--agent"], ["--all"]);
         Add(root, "update", ["--pipe", "--data", "--install"], ["--dry-run"], true);
         Add(root, "restart", ["--pipe", "--timeout"], ["--no-wait", "--force"]);
-        Add(root, "host", Definitions.Where(d => d.Host && d.Kind == OptionKind.Value).Select(d => d.Name), Definitions.Where(d => d.Host && d.Kind != OptionKind.Value).Select(d => d.Name));
+        Add(root, "host", Definitions.Where(d => d.Host && d.Kind == OptionKind.Value).Select(d => d.Name), Definitions.Where(d => d.Host && d.Kind != OptionKind.Value).Select(d => d.Name).Append("--native-test-ingress"));
         Add(root, "peers", ["--pipe", "--token", "--channel-url", "--agents"], ["--peer-turn-replies"]);
         var ahp = Add(root, "ahp", [], []);
         Add(ahp, "address", ["--pipe"], []);

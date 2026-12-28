@@ -41,7 +41,8 @@ catch (UsageException e)
     Console.Error.Write(e.Help ?? CommandLine.Usage);
     return CommandLine.UsageExitCode;
 }
-if (testIsolation && !TestIsolation.Allows(line))
+if ((testIsolation || line.Flag("--native-test-mode") || line.Flag("--native-test-root") || line.Flag("--native-test-ingress")) &&
+    !TestIsolation.Allows(line))
 {
     Console.Error.WriteLine("Gorynych test isolation requires an explicit non-default --pipe and --data where supported.");
     return 2;
@@ -83,7 +84,14 @@ switch (line.Command)
     // The stdio entry point for external ACP clients (Zed); starts the service when needed.
     case "acp":
         var bridgeOptions = ServiceSettings.FromCommandLine(line);
-        return await AcpBridge.RunAsync(line.Value("--agent")!, bridgeOptions.Pipe ?? GorynychProtocol.DefaultPipeName, bridgeOptions.Arguments("--pipe"));
+        var launch = bridgeOptions.Arguments("--pipe");
+        try { NativeProcessExperiment.Read(line, bridgeOptions)?.ForwardToService(launch); }
+        catch (UsageException e)
+        {
+            Console.Error.WriteLine($"gorynych acp: {e.Message}");
+            return CommandLine.UsageExitCode;
+        }
+        return await AcpBridge.RunAsync(line.Value("--agent")!, bridgeOptions.Pipe ?? GorynychProtocol.DefaultPipeName, launch);
     // The Windows logon task that starts the service in this user's session (docs/external-clients.md).
     case "task":
         return TaskCommand(line);
@@ -124,10 +132,13 @@ if (DataFolder.Refusal(dataDirectory) is { } refused)
     return CommandLine.UsageExitCode;
 }
 ServiceOptions options;
+NativeProcessExperiment? experiment;
 System.Text.Json.Nodes.JsonObject settingsSnapshot;
 try
 {
     options = ServiceSettings.Load(dataDirectory, line, out settingsSnapshot);
+    experiment = NativeProcessExperiment.Read(line, options);
+    if (experiment is not null) options = options with { NativeIngressAdapterForTests = experiment.Adapter };
 }
 catch (Exception e) when (e is InvalidDataException or UsageException)
 {
@@ -237,6 +248,7 @@ if (!OperatingSystem.IsWindows())
 }
 
 var adapters = Adapters(options, dataDirectory);
+if (experiment is not null) adapters.RemoveAll(a => a.Name != experiment.Adapter);
 foreach (var identity in adapters.OfType<IGenerationIdentity>()) { identity.RefreshGenerationIdentity(); identity.RefreshGenerationIdentity(); }
 SessionStore sessions;
 ReportStore reports;
@@ -298,7 +310,13 @@ await using var conductor = new Conductor(new ConductorOptions
     ReportStoreFactory = () => reports,
     SessionCleanExit = () => SessionStorage.WriteCleanMarker(dataDirectory),
     ServiceId = state.ServiceId,
-    DefaultAgent = options.DefaultAgent,
+    DefaultAgent = experiment?.Adapter ?? options.DefaultAgent,
+    NativeProcessForTests = experiment is not null,
+    NativeHistoryRootForTests = experiment?.Root,
+    FollowNativeHistoryForTests = experiment is not null,
+    ReplayNativeWorkForTests = experiment is not null,
+    NativeNewAdapterForTests = experiment is { Root: null } ? experiment.Adapter : null,
+    NativeContinueAdapterForTests = experiment is { Continue: true } ? experiment.Adapter : null,
     OfferedAgents = options.Agents,
     PeerTurnReplies = options.PeerTurnReplies,
     JournalShadow = options.JournalShadow,
@@ -390,8 +408,8 @@ static List<IAgentAdapter> Adapters(ServiceOptions options, string dataDirectory
     }),
     new KimiAdapter(new KimiAdapterOptions { Log = ServiceLog.Info }),
     new CodexAdapter(new CodexAdapterOptions { Log = ServiceLog.Info, ClientVersion = AgentHost.Version, AutoTitle = true, HostedIdleEvidence = hosted, HostedPeerTerminal = hosted && options.PeerTurnReplies }),
-    UpstreamAcpAdapter(options, dataDirectory, "claude-acp"),
-    UpstreamAcpAdapter(options, dataDirectory, "codex-acp"),
+    UpstreamAcpAdapter(options, dataDirectory, "claude-acp", hosted),
+    UpstreamAcpAdapter(options, dataDirectory, "codex-acp", hosted),
     new OmpAdapter(new OmpAdapterOptions { DataDirectory = Path.Combine(dataDirectory, "omp"), Executable = options.OmpExecutable, Instructions = options.NoPeers ? null : PeersServer.SystemPrompt, Log = ServiceLog.Info }),
     new DshAdapter(new DshAdapterOptions
     {
@@ -401,11 +419,16 @@ static List<IAgentAdapter> Adapters(ServiceOptions options, string dataDirectory
     }),
 ];
 
-static IAgentAdapter UpstreamAcpAdapter(ServiceOptions options, string dataDirectory, string name)
+static IAgentAdapter UpstreamAcpAdapter(ServiceOptions options, string dataDirectory, string name, bool hosted)
 {
     var adapter = new UpstreamAdapter(name, options.UpstreamExecutable(name),
         Path.Combine(dataDirectory, name), ServiceLog.Info, AdapterBundle.Current);
-    return new UpstreamV2Adapter(adapter, preferV2: options.UpstreamAcpV2.Contains(name));
+    return new UpstreamV2Adapter(adapter, preferV2: options.UpstreamAcpV2.Contains(name))
+    {
+        // Only the child host owns this connection and its retained window.
+        Ingress = hosted && options.NativeIngressAdapterForTests == name
+            ? new NativeIngress(NativeIngress.FollowMaxRows, NativeIngress.FollowMaxBytes) : null,
+    };
 }
 
 static Gorynych.Service.Hosts.HostGeneration? Generation(ServiceOptions options, string adapter, string build, IEnumerable<IAgentAdapter> adapters)
@@ -425,6 +448,15 @@ static async Task<int> HostCommand(CommandLine line)
 {
     var options = ServiceSettings.FromCommandLine(line);
     var adapterName = line.Value("--adapter")!;
+    if (line.Flag("--native-test-ingress"))
+    {
+        if (adapterName is not ("claude-acp" or "codex-acp") || !options.UpstreamAcpV2.Contains(adapterName))
+        {
+            Console.Error.WriteLine("Native test ingress requires a hosted upstream ACP v2 adapter.");
+            return CommandLine.UsageExitCode;
+        }
+        options = options with { NativeIngressAdapterForTests = adapterName };
+    }
     var pipe = options.Pipe ?? GorynychProtocol.DefaultPipeName;
     var data = DataDirectory(options);
     var slot = line.Value("--slot") ?? "";
@@ -497,6 +529,7 @@ static async Task<int> HostCommand(CommandLine line)
         return (stream, stream);
     }, new Gorynych.Service.Hosts.AdapterHostOptions { Adapter = adapterName, Token = token, Slot = slot, Generation = generation, Log = ServiceLog.Info,
         Shadow = (adapter as UpstreamV2Adapter)?.Shadow,
+        Ingress = (adapter as UpstreamV2Adapter)?.Ingress,
         ReportStore = ReportStore.ForDataDirectory(data),
         NativeReportSession = id => SessionStorage.ReadForHost(data, id),
         PeerTerminal = options.PeerTurnReplies,

@@ -44,6 +44,7 @@ public sealed class ConductorOptions
     public bool JournalShadow { get; init; }
     internal bool VerifyHostJournalForTests { get; init; }
     // A single, idle catalog root in an isolated reader. No public selector.
+    internal bool NativeProcessForTests { get; init; }
     internal string? NativeHistoryRootForTests { get; init; }
     internal bool FollowNativeHistoryForTests { get; init; }
     internal bool ReplayNativeWorkForTests { get; init; }
@@ -175,6 +176,9 @@ public sealed partial class Conductor : IAsyncDisposable
     readonly ConcurrentDictionary<string, SessionFeed> feeds = new(StringComparer.Ordinal);
     readonly SubagentRouting subagents = new();
     internal bool AcpV2Enabled => options.AcpV2;
+    internal bool NativeProcessForTests => options.NativeProcessForTests;
+    internal bool SelectedNativeRoot(string sessionId) =>
+        (options.NativeHistoryRootForTests ?? nativeNewRoot) == sessionId;
     internal long PromptCancelEpoch(string sessionId) =>
         feeds.TryGetValue(sessionId, out var feed) ? feed.PromptCancelEpoch : 0;
 
@@ -2566,12 +2570,19 @@ public sealed partial class Conductor : IAsyncDisposable
                         new ListSessionsRequest { Cwd = request.Cwd, Cursor = cursor }, ct);
                     foreach (var s in r.Sessions)
                     {
+                        if (NativeProcessForTests && !SelectedNativeRoot(s.SessionId)) continue;
                         if (removed.ContainsKey(s.SessionId) || store.Get(s.SessionId) is { Listed: false }) continue;
                         var record = store.Update(s.SessionId, host.Name, rec =>
                         {
                             var discovered = rec.Cwd.Length == 0;
                             rec.Cwd = FolderPath.Normalize(s.Cwd);
-                            if (s.Title is { Length: > 0 } t && rec.TitleSource != SpawnTitle) { rec.Title = t; rec.TitleSource = "agent"; }
+                            // A native title may be an entire prompt. Describe can return
+                            // it from this page without putting the body in the catalog.
+                            if (!NativeProcessForTests && s.Title is { Length: > 0 } t && rec.TitleSource != SpawnTitle)
+                            {
+                                rec.Title = t;
+                                rec.TitleSource = "agent";
+                            }
                             if (ParseTime(s.UpdatedAt) is { } at && (discovered || at > rec.UpdatedAt)) rec.UpdatedAt = at;
                             // An agent that says no time: the oldest one, not the moment the service first
                             // saw the session, which would make every old session look new; a turn the
@@ -2580,6 +2591,7 @@ public sealed partial class Conductor : IAsyncDisposable
                         });
                         if (record is { Listed: true } && (includeArchived || !record.Archived)) found[s.SessionId] = Describe(record, s);
                     }
+                    if (NativeProcessForTests && found.Count != 0) break;
                     cursor = r.NextCursor;
                     if (cursor is null) { asked.Add(host.Name); break; }
                 }
@@ -2591,6 +2603,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         foreach (var r in store.All())
         {
+            if (NativeProcessForTests && !SelectedNativeRoot(r.SessionId)) continue;
             if (found.ContainsKey(r.SessionId) || !r.Listed || (r.Archived && !includeArchived)) continue;
             // A scoped client sees its whole native family: a session another member owns (a child
             // spawned on codex, seen from codex-acp) is the same native session, and opening it here
@@ -2675,6 +2688,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var host = Agent((string?)request.Meta?[GorynychProtocol.MetaAgent] ?? client.AgentScope);
         using var operation = RegisterAgentOperation(host.Name);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
+        if (NativeProcessForTests && options.NativeNewAdapterForTests != host.Name) throw NativeHistoryUnavailable();
         if (options.NativeNewAdapterForTests == host.Name && options.FollowNativeHistoryForTests)
         {
             if (!client.IsV2 || client.IsV2Bridge || initialAttributes is not null ||
@@ -4015,14 +4029,15 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             if (!client.IsV2Bridge && idempotencyKey is not null && options.NativePromptKeysForTests is { } owner)
                 return await SendNativeKeyAsync(selected, client, request, idempotencyKey, owner, ct);
-            if (idempotencyKey is not null || client.IsV2Bridge)
-                throw new JsonRpcException(JsonRpcException.InvalidParams, "Native input requires a direct unkeyed prompt.");
+            if (idempotencyKey is not null || client.IsV2Bridge && !NativeProcessForTests)
+                throw new JsonRpcException(JsonRpcException.InvalidParams, "Native input requires an unkeyed prompt on an allowed connection.");
             var insertion = new SessionFeed.V2Insertion();
             var turn = SendNativePromptAsync(selected, client, request, insertion, ct);
             await AwaitV2InsertionAsync(client, turn, insertion);
             return new JsonObject { ["messageId"] = insertion.MessageId };
         }
 
+        if (NativeProcessForTests) throw NativeHistoryUnavailable();
         if (idempotencyKey is null)
         {
             var insertion = new SessionFeed.V2Insertion();
@@ -5267,6 +5282,7 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             var record = await FindAsync(sessionId, ct);
             if (feed.Retired) throw NotFound(sessionId);
+            if (NativeProcessForTests && !feed.NativeHistoryOnly) throw NativeHistoryUnavailable();
             if (feed.NativeHistoryOnly && (!nativeStart || requestedAgent is not null && requestedAgent != record.Agent))
                 throw new JsonRpcException(JsonRpcException.InvalidParams, "This reader requires ACP v2 replay from the start.");
             using (timing?.Measure(OpenPhase.Queue))

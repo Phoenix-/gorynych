@@ -14,6 +14,9 @@ if (Environment.GetEnvironmentVariable("GORYNYCH_TEST_ENV_REPORT") is { } enviro
     File.WriteAllText(environmentReport,
         Environment.GetEnvironmentVariable("GORYNYCH_TEST_REQUIRE_ISOLATION") ?? "absent");
 
+if (Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_FIXTURE") is { Length: > 0 } fixture)
+    return await NativeProcessAgent.RunAsync(fixture, args);
+
 // `claude -p --json-schema ...`: the isolated title request (Title.cs).
 if (args.Contains("--json-schema")) return await FakeTitle.RunAsync(args);
 // `claude -p` in stream-json mode: the headless transport (Headless.cs).

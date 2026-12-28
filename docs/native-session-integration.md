@@ -35,6 +35,9 @@ RPC, cannot inherit permission from a previous `session/new`. Knowing the
 ID while creation is in progress grants no access. Wait for the creator's
 successful response and activation before joining.
 No setting is written to a real service or an agent.
+The [isolated process test](native-process-integration.md) exercises the
+bridge, service and adapter host as separate executables. It also checks
+the catalog and the absence of a local transcript after reopening.
 
 ## From opening to live output
 

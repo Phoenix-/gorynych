@@ -1,0 +1,116 @@
+# Native sessions across processes (#207)
+
+[Native session integration](native-session-integration.md) now has an isolated
+executable test. A plain [ACP v2 client](https://agentclientprotocol.com/protocol/v2/session-setup)
+starts the stdio bridge. A second client connects directly to the service pipe.
+Both use `session/resume` with `replayFrom: { "type": "start" }`. The service,
+adapter host and upstream adapter run as separate processes. The tests never
+start or stop the installed service.
+
+## Activation and ownership
+
+The [test selector](../src/Gorynych.Service/NativeProcessExperiment.cs) needs
+an explicit non-default pipe, a separate non-default data directory, one
+offered upstream v2 adapter (`claude-acp` or `codex-acp`), adapter hosts,
+`--no-peers` and AHP off. The selector is private to the test command line.
+It is absent from settings, default launches and remembered arguments.
+A test bridge carries its selection when it has to restart its service.
+Each test uses a new random pipe and creates its own data directory.
+
+| Selector | Read | Input |
+| --- | --- | --- |
+| `--native-test-mode read --native-test-root ID` | One explicit root | None |
+| `--native-test-mode continue --native-test-root ID` | Same as read | One plain text block per unkeyed prompt on an active v2 subscription |
+| `--native-test-mode new` | One direct v2 creation and its readers | Unkeyed text on the created opening |
+
+The test profile refuses other roots, v1 session calls, Steer, configuration
+changes and deletion. The bridge never advertises service receipt recovery
+on this route. A request carrying a key cannot fall through to a service
+reservation. The ordinary service outside this profile keeps its own rules.
+
+The selected host generation includes `--native-test-ingress`. Only its
+adapter host allocates a bounded `NativeIngress` shared with the upstream
+connection before projection. Both limits use the follow reader's existing
+65,536 row and 64 MiB budgets. The service receives private host pages and
+holds the active opening in memory. A new service must obtain its own replay
+from the adapter even when the host survived. A second concurrent reader can
+share that replay. A successful response to an unkeyed prompt carries the ID
+returned by the adapter. The bridge never resends an ambiguous unkeyed call.
+
+Discovery uses `session/list` scoped to the test workspace. Stop paging when
+the selected root is found and discard other records before updating SQLite.
+The catalog keeps the location of that root. Return the native title from
+the page without caching it. Claude can use the entire first prompt as the
+title. A trace from before this change had the text in `sessions.record_json`
+under `title` even with no journal. The test leaves old journals and receipts
+as they are. Changing readers requires no conversion of native transcripts.
+
+## Evidence
+
+[Process tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcess.cs)
+and [guard tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessGuards.cs)
+use a separate [ACP process](../tests/Gorynych.FakeClaude/NativeProcessAgent.cs)
+that counts calls. Two equal inputs have different IDs. One explicit continuation
+produces one adapter request across the initial opening, service restart and
+complete shutdown. The host identity and slot survive the first restart. A
+full shutdown releases the slot. The next opening has a new host identity.
+While an ordinary bridge remains connected, an internal resume can deliver
+the same headers again by ID. Its private replay marker stays inside the link.
+The old local journal and accepted receipt remain byte-for-byte unchanged.
+
+The process fixture also pauses a call after the adapter has emitted the
+input, on either side of the response. A service restart before the response
+leaves the caller with an error. When the client has already received the ID,
+the next replay returns that ID. In both orders, each adapter fixture received
+one call and the second reader saw the same two messages as the original
+bridge. A history without a replay marker on a fresh opening fails before
+sending any frames or enabling input.
+
+The [live test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessLive.cs)
+creates a dedicated session directly on the adapter with one short exchange.
+It discovers it through an empty service, sends one continuation from the
+stdio client and opens it twice more, once with the host retained and once
+with a new host. A stdio observer records method names and the selected
+root's traffic outside the service directory. Each client is compared with
+the adapter before reducing headers and chunks by ID. The comparison covers
+message kind, ID, content and replay markers. Status and usage notifications
+can differ between subscriptions.
+
+| Installed adapter | Client messages per completed view | Requests to the adapter through the service | Message and marker events matched per client across all openings |
+| --- | ---: | --- | ---: |
+| Codex ACP 2.17.0-gorynych.1 | 4 | 1 prompt, 3 resumes, 0 creates | 29 |
+| Claude ACP 0.119.2-gorynych.2, Haiku | 4 | 1 prompt, 3 resumes, 0 creates | 25 |
+
+The external seed request is separate from those counts. The first Codex
+trace also recorded 20 list pages before the targeted early stop was added.
+A second, read-only test starts from an empty directory, runs the installed
+entry directly without the observer and keeps the stdio client connected
+during a service restart. Both adapters restored the four IDs and texts
+to the reconnected bridge and a new direct client. With the title change,
+the service database contained one catalog entry and none of the two test
+words or four message IDs. No journal or prompt receipt was created.
+
+## Reproduction
+
+Run `dotnet test --project tests/Gorynych.Tests -c Release --filter FullyQualifiedName~NativeProcess`.
+The live tests require explicit choices. They use the current user's own
+installed packages and native configuration. No changes to the agent's
+configuration or authentication are involved.
+
+* Set `GORYNYCH_LIVE=1`, `GORYNYCH_LIVE_NATIVE_PROCESS` to one adapter and
+  the matching absolute entry in `GORYNYCH_CODEX_DIALOGUE_ENTRY` or
+  `GORYNYCH_CLAUDE_PROCESSING_ENTRY`. Filter to
+  `NativeProcessExternalConversationLive`. This creates a real conversation
+  and requests two short answers. Keep its temporary evidence directory.
+* For subsequent checks use the same entry and `GORYNYCH_LIVE=1`. Set
+  `GORYNYCH_NATIVE_PROCESS_COLD` to the evidence directory's 32-digit
+  hexadecimal name under the temporary `gorynych-tests` directory and filter
+  to `NativeProcessColdReadLive`. This test issues no prompts.
+* To use an isolated publish, set `GORYNYCH_TEST_NATIVE_EXE` to that service
+  executable. The client and server must both use this build.
+
+Only disposable test sessions are covered here. The experiments establish
+the behavior of normal restart and explicit replay for these short exchanges.
+They do not establish crash durability at acknowledgement, recovery of all
+background work, prompt key ownership after reopening, or support for every
+adapter feature. This remains a test profile with no deployment.

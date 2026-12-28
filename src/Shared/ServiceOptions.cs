@@ -52,6 +52,7 @@ internal sealed record ServiceOptions
     internal TimeSpan? UnloadAfter => UnloadAfterMinutes is { } minutes ? TimeSpan.FromMinutes(minutes) : null;
     internal AhpSetting Ahp => AhpSetting.Parse(AhpValue);
     internal IReadOnlySet<string> UpstreamAcpV2 { get; init; } = new HashSet<string>(["codex-acp"], StringComparer.Ordinal);
+    internal string? NativeIngressAdapterForTests { get; init; }
     internal bool RunHosts => Hosts switch
     {
         HostsSetting.On => true,
@@ -117,6 +118,7 @@ internal sealed record ServiceOptions
                 break;
         }
         if (upstreamV2) args.Add("--upstream-acp-v2");
+        if (NativeIngressAdapterForTests == adapter) args.Add("--native-test-ingress");
         return args;
 
         void Add(string name, string? value)

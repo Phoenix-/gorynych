@@ -1,0 +1,289 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json.Nodes;
+using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
+using Gorynych.Service;
+using Gorynych.Service.Hosts;
+
+namespace Gorynych.Tests;
+
+public sealed partial class ClientV2FaceTests
+{
+    // One workspace, one named pipe, and a service directory that starts empty.
+    // The test talks ACP to the executable. It never primes the service catalog.
+    sealed class ProcessLab(string name, string home, string root, string? entry = null, string? cwd = null) : IAsyncDisposable
+    {
+        internal readonly string Pipe = "gyn207-" + Guid.NewGuid().ToString("N");
+        internal readonly string Data = Directory.CreateDirectory(Path.Combine(home, "service")).FullName;
+        internal readonly string Workspace = cwd ?? Directory.CreateDirectory(Path.Combine(home, "workspace")).FullName;
+        internal readonly string Root = root;
+        readonly string exe = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_EXE") ?? BridgeTests.ServiceExe();
+        Process? service;
+        Task<string>? stderr;
+        string? slot;
+        bool detached;
+        readonly HashSet<string> hosts = new(StringComparer.Ordinal);
+
+        internal async Task CheckHostAsync(ProcessReader reader, int expected, CancellationToken ct)
+        {
+            var status = await reader.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+            if (service is not null) Assert.AreEqual(service.Id, (int?)status?["processId"]);
+            var agent = status!["agents"]!.AsArray().Single()!;
+            var host = agent["hosts"]!.AsArray().Single()!;
+            Assert.IsTrue((bool)host["current"]!);
+            Assert.AreNotEqual((int?)status["processId"], (int?)host["processId"]);
+            slot = (string)host["slot"]!;
+            Assert.IsTrue(HostNames.IsHeld(Pipe, name, slot, Data));
+            hosts.Add((string)host["hostId"]!);
+            Assert.HasCount(expected, hosts);
+            Console.WriteLine($"service={status["processId"]} host={host["processId"]} slot={slot}");
+        }
+
+        internal ProcessStartInfo Command(string command, string mode)
+        {
+            string[] args = [command, "--pipe", Pipe, "--data", Data, "--agents", name, "--default-agent", name,
+                "--hosts", "on", "--upstream-acp-v2", name, "--no-peers", "--no-channel",
+                $"--{name}-executable", entry ?? ClaudeHeadlessTests.FakeClaude(), "--native-test-mode", mode];
+            var info = new ProcessStartInfo(exe, args)
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
+                RedirectStandardInput = command == "acp", RedirectStandardOutput = command == "acp",
+            };
+            if (mode is "read" or "continue")
+            {
+                info.ArgumentList.Add("--native-test-root");
+                info.ArgumentList.Add(Root);
+            }
+            if (command == "acp")
+            {
+                info.ArgumentList.Add("--agent");
+                info.ArgumentList.Add(name);
+            }
+            if (entry is null)
+            {
+                // UpstreamAdapter checks for a native executable. This fake never runs it.
+                var tool = Path.Combine(home, TestDirs.Exe(name.Split('-')[0]));
+                if (!File.Exists(tool)) File.WriteAllText(tool, "");
+                info.Environment["PATH"] = home + Path.PathSeparator + info.Environment["PATH"];
+                info.Environment["GORYNYCH_TEST_NATIVE_FIXTURE"] = home;
+            }
+            return info;
+        }
+
+        internal async Task<int> StartAsync(string mode, CancellationToken ct)
+        {
+            Assert.IsNull(service);
+            service = Process.Start(Command("serve", mode))!;
+            detached = false;
+            stderr = service.StandardError.ReadToEndAsync();
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(35));
+            while (!service.HasExited)
+            {
+                await using var ready = await ServicePipe.ConnectAsync(Pipe, TimeSpan.FromMilliseconds(300), timeout.Token);
+                if (ready is not null) return service.Id;
+            }
+            throw new AssertFailedException($"Service quit on startup ({service.ExitCode}): {await stderr}");
+        }
+
+        internal async Task StopAsync(bool restart)
+        {
+            if (service is null) return;
+            var status = restart ? await AcpBridge.RestartAsync(Pipe, true, TimeSpan.FromSeconds(10), false)
+                : await AcpBridge.ShutdownAsync(Pipe);
+            Assert.AreEqual(0, status, "stop");
+            await service.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.AreEqual(0, service.ExitCode, await stderr!);
+            service.Dispose();
+            service = null;
+            detached = restart;
+            if (slot is null) return;
+            if (restart) Assert.IsTrue(HostNames.IsHeld(Pipe, name, slot, Data));
+            else await LinkHarness.Until(() => !HostNames.IsHeld(Pipe, name, slot, Data), "isolated host exited", 20000);
+        }
+
+        internal async Task StopReattachedAsync()
+        {
+            Assert.IsTrue(detached);
+            Assert.AreEqual(0, await AcpBridge.ShutdownAsync(Pipe));
+            detached = false;
+            if (slot is not null)
+                await LinkHarness.Until(() => !HostNames.IsHeld(Pipe, name, slot, Data), "reattached host exited", 20000);
+        }
+
+        internal async Task<ProcessReader> ClientAsync(string mode, bool bridge, CancellationToken ct)
+        {
+            var process = bridge ? Process.Start(Command("acp", mode))! : null;
+            var pipe = bridge ? null : await ServicePipe.ConnectAsync(Pipe, TimeSpan.FromSeconds(15), ct)
+                ?? throw new IOException("No isolated service.");
+            var reader = new ProcessReader(process, new JsonRpcConnection(
+                pipe ?? process!.StandardOutput.BaseStream, pipe ?? process!.StandardInput.BaseStream, "process client"));
+            try
+            {
+                var response = await reader.Rpc.SendRequestAsync("initialize", new JsonObject
+                {
+                    ["protocolVersion"] = 2,
+                    ["info"] = new JsonObject { ["name"] = "plain-client", ["version"] = "1" },
+                    ["capabilities"] = new JsonObject(),
+                }, ct);
+                Assert.AreEqual(2, (int?)response?["protocolVersion"]);
+                return reader;
+            }
+            catch { await reader.DisposeAsync(); throw; }
+        }
+
+        internal async Task ListAsync(ProcessReader reader, CancellationToken ct)
+        {
+            var result = await reader.Rpc.SendRequestAsync("session/list", new JsonObject { ["cwd"] = Workspace }, ct);
+            Assert.AreEqual(1, result?["sessions"]?.AsArray().Count);
+            if (entry is null) Assert.AreEqual("same question", (string?)result!["sessions"]![0]!["title"]);
+            Assert.IsTrue(result?["sessions"]?.AsArray().Any(s => (string?)s?["sessionId"] == Root) == true,
+                "The isolated workspace must be discovered through session/list.");
+        }
+
+        internal JsonObject[] Calls(string method) => TestDirs.FakeInputLines(Path.Combine(home, "calls.jsonl"))
+            .Select(line => JsonNode.Parse(line)!.AsObject()).Where(r => (string?)r["method"] == method).ToArray();
+
+        internal void CheckDisk(params string[] sentinels)
+        {
+            Assert.IsFalse(File.Exists(Path.Combine(Data, "settings.json")));
+            var database = Path.Combine(Data, "gorynych.db");
+            Assert.IsTrue(File.Exists(database));
+            var remembered = RememberedServiceOptions.Read(Data);
+            Assert.IsFalse(remembered.Any(a => a.StartsWith("--native-test-", StringComparison.Ordinal) || a == Root));
+            using (var db = StorageDatabase.OpenReadOnly(database))
+                Assert.AreEqual(1L, StorageDatabase.Scalar(db, "SELECT count(*) FROM sessions"));
+            foreach (var file in Directory.EnumerateFiles(Data, "*", SearchOption.AllDirectories))
+            {
+                Assert.IsFalse(file.EndsWith(".jsonl", StringComparison.Ordinal) ||
+                    file.Contains(SessionJournal.FileNameFor(Root), StringComparison.Ordinal), file);
+                if (!file.StartsWith(database, StringComparison.Ordinal)) continue;
+                var bytes = File.ReadAllBytes(file);
+                foreach (var sentinel in sentinels)
+                    Assert.IsFalse(bytes.AsSpan().IndexOf(Encoding.UTF8.GetBytes(sentinel)) >= 0, $"Found transcript in {file}");
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (detached) await AcpBridge.ShutdownAsync(Pipe);
+            if (service is not { } running) return;
+            try
+            {
+                if (!running.HasExited) await AcpBridge.ShutdownAsync(Pipe);
+                if (!running.WaitForExit(5000)) running.Kill();
+                Console.WriteLine(await stderr!);
+            }
+            finally { running.Dispose(); }
+        }
+    }
+
+    sealed class ProcessReader : IAsyncDisposable
+    {
+        readonly Process? process;
+        readonly Task<string>? errors;
+        internal readonly JsonRpcConnection Rpc;
+        internal readonly ConcurrentQueue<JsonObject> Rows = new();
+        internal ProcessReader(Process? process, JsonRpcConnection rpc)
+        {
+            this.process = process;
+            errors = process?.StandardError.ReadToEndAsync();
+            Rpc = rpc;
+            Rpc.NotificationHandler = (method, p) =>
+            {
+                if (method == "session/update" && p?["update"] is JsonObject row) Rows.Enqueue(row);
+                return Task.CompletedTask;
+            };
+            Rpc.Start();
+        }
+        internal Task Resume(string root, CancellationToken ct) =>
+            Rpc.SendRequestAsync("session/resume", NativeHistoryCase.Request(root), ct);
+        internal Task WaitForTurn(CancellationToken ct) =>
+            LinkHarness.Until(() => Rows.Any(TurnEnd), "completed native turn", 90000).WaitAsync(ct);
+        public async ValueTask DisposeAsync()
+        {
+            await Rpc.DisposeAsync();
+            if (process is null) return;
+            if (!process.WaitForExit(5000)) process.Kill();
+            Console.WriteLine(await errors!);
+            process.Dispose();
+        }
+    }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task NativeProcessExternalConversationSurvivesConductorThenHost(string name)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var ct = limit.Token;
+        var home = TestDirs.New();
+        var root = Guid.NewGuid().ToString();
+        var source = Path.Combine(home, "source.jsonl");
+        File.WriteAllText(Path.Combine(home, "root.txt"), root);
+        File.WriteAllLines(source, [
+            """{"sessionUpdate":"user_message","messageId":"first","content":[{"type":"text","text":"same question"}]}""",
+            """{"sessionUpdate":"agent_message","messageId":"second","content":[{"type":"text","text":"first answer"}]}""",
+        ]);
+        Console.WriteLine($"{name} evidence={home}");
+        await using var lab = new ProcessLab(name, home, root);
+        var services = new HashSet<int>();
+        for (int pass = 0; pass < 3; pass++)
+        {
+            var mode = pass == 0 ? "continue" : "read";
+            services.Add(await lab.StartAsync(mode, ct));
+            await using (var ordinary = await lab.ClientAsync(mode, bridge: true, ct))
+            await using (var direct = await lab.ClientAsync(mode, bridge: false, ct))
+            {
+                if (pass == 0) await lab.ListAsync(ordinary, ct);
+                var readers = new[] { ordinary, direct };
+                await Task.WhenAll(readers.Select(client => client.Resume(root, ct)));
+                await lab.CheckHostAsync(direct, pass == 2 ? 2 : 1, ct);
+                foreach (var reader in readers)
+                {
+                    Assert.AreEqual(1, reader.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete"));
+                    Check(reader);
+                    var keyed = Prompt("wrong", root);
+                    keyed["idempotencyKey"] = "unowned-key";
+                    await Assert.ThrowsExactlyAsync<JsonRpcException>(() => reader.Rpc.SendRequestAsync("session/prompt", keyed, ct));
+                    if (pass > 0) await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
+                        reader.Rpc.SendRequestAsync("session/prompt", Prompt("wrong", root), ct));
+                }
+                if (pass == 0)
+                {
+                    var reply = await ordinary.Rpc.SendRequestAsync("session/prompt", Prompt("same question", root), ct);
+                    await Task.WhenAll(readers.Select(client => client.WaitForTurn(ct)));
+                    foreach (var reader in readers)
+                    {
+                        Check(reader);
+                        var messages = NativeMessages(reader.Rows);
+                        Assert.HasCount(4, messages);
+                        Assert.AreNotEqual(messages[0].Id, messages[2].Id);
+                        Assert.AreEqual((string?)reply?["messageId"], messages[2].Id);
+                    }
+                }
+            }
+            await lab.StopAsync(restart: pass == 0);
+            Assert.HasCount(1, lab.Calls("session/list"));
+            var calls = lab.Calls("session/prompt");
+            Assert.HasCount(1, calls);
+            Assert.IsNull(calls[0]["params"]!["_meta"]);
+            Assert.IsNull(calls[0]["params"]!["idempotencyKey"]);
+            Assert.IsEmpty(lab.Calls("session/new"));
+            var opens = lab.Calls("session/resume");
+            Assert.HasCount(pass + 1, opens);
+            Assert.IsTrue(opens.All(o => (string?)o["params"]!["replayFrom"]!["type"] == "start"));
+            Assert.AreEqual(pass < 2 ? 1 : 2, opens.Select(r => (int)r["pid"]!).Distinct().Count());
+        }
+        Assert.HasCount(3, services);
+        lab.CheckDisk("same question", "first answer", "reply-");
+
+        void Check(ProcessReader reader)
+        {
+            var expected = File.ReadLines(source).Select(l => JsonNode.Parse(l)!.AsObject());
+            CollectionAssert.AreEqual(NativeMessages(expected, false), NativeMessages(reader.Rows, false));
+        }
+    }
+}

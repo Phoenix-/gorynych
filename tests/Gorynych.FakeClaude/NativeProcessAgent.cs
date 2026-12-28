@@ -1,0 +1,106 @@
+using System.Text;
+using System.Text.Json.Nodes;
+
+// An ACP v2 process on the far side of the real adapter host. All evidence is
+// outside the service directory. Nothing here runs in the conductor process.
+internal static class NativeProcessAgent
+{
+    internal static async Task<int> RunAsync(string directory, string[] args)
+    {
+        if (args is ["--version"]) { Console.WriteLine("0.0.1-test"); return 0; }
+        Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
+        var root = File.ReadAllText(Path.Combine(directory, "root.txt"));
+        var cwd = Path.Combine(directory, "workspace");
+        var history = Path.Combine(directory, "source.jsonl");
+        var calls = Path.Combine(directory, "calls.jsonl");
+        async Task Pause(string point)
+        {
+            if (!File.Exists(Path.Combine(directory, point))) return;
+            File.WriteAllText(Path.Combine(directory, "paused"), point);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            while (!File.Exists(Path.Combine(directory, "release"))) await Task.Delay(20, timeout.Token);
+        }
+        while (await Console.In.ReadLineAsync() is { } line)
+        {
+            var frame = JsonNode.Parse(line)!.AsObject();
+            if ((string?)frame["method"] is not { } method) continue;
+            var parameters = frame["params"];
+            File.AppendAllText(calls, new JsonObject
+            {
+                ["pid"] = Environment.ProcessId, ["method"] = method, ["params"] = parameters?.DeepClone(),
+            }.ToJsonString() + "\n");
+            if (frame["id"] is null) continue;
+            void Reply(JsonObject result) => Console.WriteLine(new JsonObject
+            {
+                ["jsonrpc"] = "2.0", ["id"] = frame["id"]!.DeepClone(), ["result"] = result,
+            }.ToJsonString());
+            void Emit(JsonNode update) => Console.WriteLine(new JsonObject
+            {
+                ["jsonrpc"] = "2.0", ["method"] = "session/update",
+                ["params"] = new JsonObject { ["sessionId"] = root, ["update"] = update },
+            }.ToJsonString());
+            void State(string state, string? stop = null)
+            {
+                var row = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state, ["background"] = new JsonArray() };
+                if (stop is not null) row["stopReason"] = stop;
+                Emit(row);
+            }
+            switch (method)
+            {
+                case "initialize":
+                    Reply(JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}""")!.AsObject());
+                    break;
+                case "session/list":
+                    Reply(new JsonObject
+                    {
+                        ["sessions"] = new JsonArray(new JsonObject { ["sessionId"] = "unselected", ["cwd"] = cwd },
+                            new JsonObject { ["sessionId"] = root, ["cwd"] = cwd, ["title"] = "same question" }),
+                        ["nextCursor"] = "unused",
+                    });
+                    break;
+                case "session/new":
+                    State("idle");
+                    Reply(new JsonObject { ["sessionId"] = root });
+                    break;
+                case "session/resume" when ((string?)parameters?["sessionId"] == root):
+                    foreach (var row in File.ReadLines(history)) Emit(JsonNode.Parse(row)!);
+                    if (!File.Exists(Path.Combine(directory, "omit-marker"))) Emit(new JsonObject { ["sessionUpdate"] = "replay_complete" });
+                    State("idle");
+                    Reply([]);
+                    break;
+                case "session/prompt" when ((string?)parameters?["sessionId"] == root):
+                    var id = Guid.NewGuid().ToString("N");
+                    var input = new JsonObject
+                    {
+                        ["sessionUpdate"] = "user_message", ["messageId"] = id, ["content"] = parameters!["prompt"]!.DeepClone(),
+                    };
+                    var answer = new JsonObject
+                    {
+                        ["sessionUpdate"] = "agent_message", ["messageId"] = "answer-" + id,
+                        ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "reply-" + id }),
+                    };
+                    File.AppendAllLines(history, [input.ToJsonString()]);
+                    Emit(input);
+                    State("running");
+                    await Pause("before-reply");
+                    Reply(new JsonObject { ["messageId"] = id });
+                    await Pause("after-reply");
+                    File.AppendAllLines(history, [answer.ToJsonString()]);
+                    Emit(answer);
+                    State("idle", "end_turn");
+                    break;
+                case "session/close":
+                    Reply([]);
+                    break;
+                default:
+                    Console.WriteLine(new JsonObject
+                    {
+                        ["jsonrpc"] = "2.0", ["id"] = frame["id"]!.DeepClone(),
+                        ["error"] = new JsonObject { ["code"] = -32601, ["message"] = method },
+                    }.ToJsonString());
+                    break;
+            }
+        }
+        return 0;
+    }
+}
