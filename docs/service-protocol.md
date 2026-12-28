@@ -2038,9 +2038,10 @@ The rest is on the **host pipe**, `<pipe>.hosts`, made like the service's
 4. The conductor **takes the running turns back**: each holds its session as a turn of its own
    would, so a new prompt waits for it, a client that resumes the session is told it is running
    (`gorynych/turn`, its ID in `gorynych/prompts`), and its end is marked when the host reports it.
-5. `_gorynych/host_replay {after: {"<sessionId>": n}}` gives the host each session's **cursor**,
-   the newest of this host's numbers in the session's journal. The host sends what it kept after
-   each cursor, then a `_gorynych/host_state {sessionStates}` notification with the current
+5. `_gorynych/host_replay {after: {"<sessionId>": n}}` gives the host each session's **cursor**
+   from the journal and overlay (see **Numbers** below). A pending report may force a replay
+   from zero. The host sends what it kept after each cursor, then a
+   `_gorynych/host_state {sessionStates}` notification with the current
    configuration, then the agent's open questions again under new IDs, and answers
    `{replayed, trimmed}`. From then on it sends everything to this conductor. The host retains
    up to 16384 notifications within a 32 MB budget. `trimmed` lists sessions whose last eviction
@@ -2075,10 +2076,11 @@ the agent's own history that a catch-up collects, a repeated title, the list of 
 exit the service also keeps, in the overlay, the newest number it took for each session and host
 (`hostSeen` for the latest host, `otherHostSeen` for earlier ones that may still replay buffered
 updates after a move). Each host uses the newer of its journal and overlay positions.
-Clients never see the numbers. So whatever
-happens between conductors, the journal misses no update and doubles none, and a client resuming
-after its position gets each once. After a crash of the service, which keeps nothing at exit, a
-catch-up's updates may come once more.
+Clients never see the host numbers. Replay across a clean restart assumes that the journal
+and overlay stayed together. A receipt can outlive a [lost or rolled-back journal](host-journal-loss.md)
+and suppress retransmission even when the host still holds the updates. An old client position
+can also name a different boundary in a rebuilt file. After a crash of the service, which keeps
+nothing at exit, a catch-up's updates may come once more.
 
 **The end of a turn.** Before it answers a `session/prompt`, the host reports how it ended:
 `_gorynych/turn_ended {sessionId, turn, promptId?, result | error}`, numbered. The conductor marks
