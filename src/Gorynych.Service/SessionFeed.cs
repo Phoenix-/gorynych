@@ -932,6 +932,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         lock (clientsGate)
         {
             retired = true;
+            native?.StopUnderGate(failed: true);
             clients.Clear();
             attachments.Clear();
             unanswered.Clear();
@@ -1137,7 +1138,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     public string SessionId { get; } = sessionId;
     public SessionJournal Journal { get; } = journal;
-    internal bool NativeHistoryOnly { get; init; }
+    volatile bool nativeHistoryOnly;
+    internal bool NativeHistoryOnly { get => nativeHistoryOnly; init => nativeHistoryOnly = value; }
     public int PendingRequests => Volatile.Read(ref pendingRequests);
 
     public ClientConnection[] Clients()
@@ -1165,6 +1167,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     {
         lock (clientsGate)
         {
+            if (native is not null) DetachNativeUnderGate(client);
             clients.Remove(client);
             if (attachments.Remove(client)) ClientsChanged();
             unanswered.Remove(client);
@@ -1183,6 +1186,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         lock (clientsGate)
         {
             if (generation is not null && attachments.GetValueOrDefault(client) != generation) return false;
+            if (native is not null) DetachNativeUnderGate(client);
             detached = clients.Remove(client);
             if (attachments.Remove(client)) ClientsChanged();
             unanswered.Remove(client);
@@ -2367,8 +2371,14 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     internal async Task DetachV2Async(ClientConnection client, CancellationToken ct)
     {
         await gate.WaitAsync(ct);
-        try { Detach(client, notify: false); }
+        Task drain = Task.CompletedTask;
+        try
+        {
+            if (NativeHistoryOnly) lock (clientsGate) drain = DetachNativeUnderGate(client);
+            Detach(client, notify: false);
+        }
         finally { gate.Release(); }
+        await drain;
     }
 
     async Task<bool> SendV2UpdateAsync(ClientConnection client, JsonObject row, bool history = false, bool snapshot = false,

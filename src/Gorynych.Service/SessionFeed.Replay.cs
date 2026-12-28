@@ -60,6 +60,7 @@ internal sealed partial class SessionFeed
     // A reopening watcher can still answer requests. Its updates are delivered in the tail.
     ClientConnection[] PublishingClients()
     {
+        if (NativeHistoryOnly) return [];
         lock (clientsGate) return clients.Where(c => !c.Rpc.IsClosed && !replayTails.ContainsKey(c)).ToArray();
     }
 

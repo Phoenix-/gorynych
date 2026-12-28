@@ -8,13 +8,13 @@ namespace Gorynych.Service;
 
 public sealed partial class Conductor
 {
-    static JsonRpcException NativeHistoryUnavailable() => new(JsonRpcException.InternalError,
+    internal static JsonRpcException NativeHistoryUnavailable() => new(JsonRpcException.InternalError,
         "A current, complete replay from the adapter is unavailable for this reader.");
 
-    // A one-shot diagnostic on an isolated catalog root. Each explicit reader
-    // asks again, including on an already open host. No writer or subscription.
+    // The test root can be read once or followed. Readers following the
+    // same opening share its source, never their downstream writes.
     async Task<JsonObject> OpenNativeHistoryAsync(ClientConnection client, SessionUse use,
-        SessionOpenTiming timing, CancellationToken ct)
+        SessionOpenTiming timing, Action<Func<Task>> afterAnswer, CancellationToken ct)
     {
         var feed = use.Feed;
         var record = use.Record;
@@ -26,57 +26,65 @@ public sealed partial class Conductor
                 HostPrompts: null or { Count: 0 } } current && current.Agent == record.Agent;
 
         await host.AwaitHostOfAsync(record, ct);
-        List<JsonObject> rows;
-        HostLink link;
-        long epoch;
-        JsonObject opened;
-        // A close and reopen can reuse the very same link. Its in-memory
-        // revocation counter also protects against that intervening close.
-        bool Current() => host.OnCurrentRoute(root, link.Rpc,
-            current => current == link && feed.RouteEvidenceEpoch == epoch, false);
+        bool follow = options.FollowNativeHistoryForTests;
+        SessionFeed.NativeReader? reader = null;
+        (JsonObject Answer, List<JsonObject> Rows, Func<bool> Current)? once = null;
         using (timing.Measure(SessionOpenTiming.Phase.Queue)) await feed.OpenGate.WaitAsync(ct);
         try
         {
-            if (!Ready() || !feed.TurnGate.Wait(0)) throw NativeHistoryUnavailable();
-            try
+            if (follow && feed.JoinNativeAsync(client, ct) is { } join) reader = await join;
+            else
             {
-                epoch = feed.RouteEvidenceEpoch;
-                var on = host.RouteOf(root);
-                var rpc = on?.Rpc ?? await host.OpenTargetAsync(root, ct, timing);
-                try
-                {
-                    if (host.Links.FirstOrDefault(l => l.Rpc == rpc) is not { NativeRead: true } selected ||
-                        !host.CanLoad || !host.ApplyOpenState(root, rpc, () => feed.RouteEvidenceEpoch == epoch))
-                        throw NativeHistoryUnavailable();
-                    link = selected;
-                    var load = new LoadSessionRequest
-                    {
-                        SessionId = root, Cwd = record.Cwd, McpServers = [],
-                        Meta = new() { [NativeHostRead.Key] = true },
-                    };
-                    // The compatibility bridge translates load into a native
-                    // resume from start. The private position never leaves the host link.
-                    opened = await SendOpenRequestAsync(host, rpc, AcpMethods.Agent.SessionLoad,
-                        AcpJson.ToNode(load), ct, null, timing) as JsonObject ?? throw NativeHistoryUnavailable();
-                    var start = TakeNativeHistoryStart(root, opened);
-                    if (!host.ApplyOpenState(root, rpc, () =>
-                        feed.RouteEvidenceEpoch == epoch && host.MarkLiveFromOpen(root, rpc)))
-                        throw NativeHistoryUnavailable();
-                    var batch = await NativeHostRead.ReadAsync(host, root, start, ct);
-                    if (batch is not { Gap: false } || !Current() || !Ready())
-                        throw NativeHistoryUnavailable();
-                    rows = NativeHistoryRows(root, batch.Updates);
-                }
-                finally { if (on is null) host.DoneOpening(rpc); }
+                if (!Ready() || !feed.TurnGate.Wait(0)) throw NativeHistoryUnavailable();
+                try { await OpenAsync(); }
+                finally { feed.TurnGate.Release(); }
             }
-            finally { feed.TurnGate.Release(); }
         }
         finally { feed.OpenGate.Release(); }
 
         // Do not hold an open, turn or routing lock across downstream I/O.
         timing.FirstHistory = "native replay from start";
-        await feed.SendNativeHistoryAsync(client, rows, Current, ct);
-        return opened;
+        if (reader is not null) return await reader.ReplayAsync(afterAnswer, ct);
+        var snapshot = once ?? throw NativeHistoryUnavailable();
+        await feed.SendNativeHistoryAsync(client, snapshot.Rows, snapshot.Current, ct);
+        return snapshot.Answer;
+
+        async Task OpenAsync()
+        {
+            var epoch = feed.RouteEvidenceEpoch;
+            var on = host.RouteOf(root);
+            var rpc = on?.Rpc ?? await host.OpenTargetAsync(root, ct, timing);
+            try
+            {
+                if (host.Links.FirstOrDefault(l => l.Rpc == rpc) is not { NativeRead: true } link ||
+                    !host.CanLoad || !host.ApplyOpenState(root, rpc, () => feed.RouteEvidenceEpoch == epoch))
+                    throw NativeHistoryUnavailable();
+                var load = new LoadSessionRequest
+                {
+                    SessionId = root, Cwd = record.Cwd, McpServers = [],
+                    Meta = new() { [NativeHostRead.Key] = follow ? "follow" : true },
+                };
+                // The bridge translates load into a native resume from start.
+                // The private position never leaves the host link.
+                var opened = await SendOpenRequestAsync(host, rpc, AcpMethods.Agent.SessionLoad,
+                    AcpJson.ToNode(load), ct, null, timing) as JsonObject ?? throw NativeHistoryUnavailable();
+                var start = TakeNativeHistoryStart(root, opened);
+                if (!host.ApplyOpenState(root, rpc, () =>
+                    feed.RouteEvidenceEpoch == epoch && host.MarkLiveFromOpen(root, rpc)) || !Ready())
+                    throw NativeHistoryUnavailable();
+                if (follow)
+                {
+                    reader = await feed.StartNativeAsync(client, link, epoch, start, opened, ct);
+                    return;
+                }
+                bool Current() => host.OnCurrentRoute(root, link.Rpc,
+                    current => current == link && feed.RouteEvidenceEpoch == epoch, false);
+                var batch = await NativeHostRead.ReadAsync(host, root, start, ct);
+                if (batch is not { Gap: false } || !Current() || !Ready()) throw NativeHistoryUnavailable();
+                once = (opened, NativeHistoryRows(root, batch.Updates), Current);
+            }
+            finally { if (on is null) host.DoneOpening(rpc); }
+        }
     }
 
     static NativeIngress.Cursor TakeNativeHistoryStart(string root, JsonObject result)
@@ -97,65 +105,11 @@ public sealed partial class Conductor
     internal static List<JsonObject> NativeHistoryRows(string root, IReadOnlyList<NativeSessionUpdate> updates)
     {
         var result = new List<JsonObject>(updates.Count);
-        // In ACP v2 the same messageId can independently name a thought,
-        // a user message and an answer in the same session.
-        var initialized = new HashSet<(string Kind, string Id)>();
-        bool marked = false, idle = false;
+        var transcript = new NativeTranscript(root, follow: false);
         foreach (var item in updates)
-        {
-            var row = item.Update;
-            var kind = UpdateMetadata.Text(row["sessionUpdate"]);
-            if (item.SessionId != root || item.OwnerSessionId is not null || item.ForegroundInterval is not null ||
-                row["_meta"] is not (null or JsonObject) || SubagentRouting.IsPreview(row))
-                throw NativeHistoryUnavailable();
-            if (item.History)
-            {
-                if (marked) throw NativeHistoryUnavailable();
-                // An asynchronous usage sample from an earlier opening may
-                // arrive here. It cannot describe the replayed transcript.
-                // This reader also exposes no operations on fork cursors.
-                if (kind is "usage_update" or "cursor_update") continue;
-                if (kind is not ("user_message" or "agent_message" or "agent_thought" or
-                    "user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk") ||
-                    UpdateMetadata.Text(row["messageId"]) is not { } id || string.IsNullOrWhiteSpace(id))
-                    throw NativeHistoryUnavailable();
-                if (kind.EndsWith("_chunk", StringComparison.Ordinal))
-                {
-                    if (!initialized.Contains((kind[..^"_chunk".Length], id)) || !TextBlock(row["content"]))
-                        throw NativeHistoryUnavailable();
-                }
-                else if (row.TryGetPropertyValue("content", out var content))
-                {
-                    // Omitted content preserves the entity. An explicit null
-                    // clears it, just as an empty replacement does.
-                    if (content is not null && (content is not JsonArray blocks || !blocks.All(TextBlock)))
-                        throw NativeHistoryUnavailable();
-                    initialized.Add((kind, id));
-                }
-            }
-            else if (!marked)
-            {
-                if (kind != "replay_complete") throw NativeHistoryUnavailable();
-                marked = true;
-            }
-            else if (kind == "state_update")
-            {
-                if (UpdateMetadata.Text(row["state"]) != "idle" || row["background"] is not (null or JsonArray { Count: 0 }))
-                    throw NativeHistoryUnavailable();
-                idle = true;
-            }
-            else if (kind is not ("session_info_update" or "usage_update" or "config_option_update" or "available_commands_update"))
-                throw NativeHistoryUnavailable();
-            var visible = V2ClientProjection.Update(item, history: false) ?? throw NativeHistoryUnavailable();
-            if (visible["_meta"] is JsonObject meta && meta.Remove(NativeHostRead.Key) && meta.Count == 0)
-                visible.Remove("_meta");
-            result.Add(visible);
-        }
-        if (!marked || !idle) throw NativeHistoryUnavailable();
+            if (transcript.Project(item) is { } frame) result.Add(frame.Value);
+        transcript.ValidateOpening();
         return result;
-
-        static bool TextBlock(JsonNode? block) => block is JsonObject obj &&
-            UpdateMetadata.Text(obj["type"]) == "text" && UpdateMetadata.Text(obj["text"]) is not null;
     }
 }
 

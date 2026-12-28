@@ -45,6 +45,7 @@ public sealed class ConductorOptions
     internal bool VerifyHostJournalForTests { get; init; }
     // A single, idle catalog root in an isolated reader. No public selector.
     internal string? NativeHistoryRootForTests { get; init; }
+    internal bool FollowNativeHistoryForTests { get; init; }
     public int JournalMaxEntries { get; init; } = 5000;
     public long JournalMaxBytes { get; init; } = SessionJournal.DefaultMaxJournalBytes;
     internal bool WriteV2JournalRecords { get; init; } = SessionJournal.WriteV2RecordsByDefault;
@@ -1834,6 +1835,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (feed.PendingAdapterPrompt is { } pending && pending.Route.Rpc == source) pending.Revoked = true;
         feed.InvalidateBackgroundEvidence(source);
         feed.InvalidateAssignmentEvidence(source);
+        if (feed.NativeHistoryOnly) feed.RevokeNative(source);
         feed.ClearReattachedOpenRoute(source);
     }
 
@@ -1851,6 +1853,12 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if (method == GorynychProtocol.MethodHostState)
         {
+            if (options.FollowNativeHistoryForTests && @params?["_meta"]?[NativeHostRead.Key] is JsonObject note &&
+                UpdateMetadata.Text(note["changed"]) is { } changed)
+            {
+                if (source is not null && feeds.TryGetValue(changed, out var selected)) selected.WakeNative(source);
+                return;
+            }
             if (@params?["_meta"]?[NativeHostShadow.Key] is JsonObject sample)
             {
                 if (nativeShadow && source is { IsClosed: false } && sourceHostId is not null && nativeReceiver is not null &&
@@ -1949,8 +1957,8 @@ public sealed partial class Conductor : IAsyncDisposable
         var feed = Feed(root ?? sessionId);
         if (method == AcpMethods.Client.SessionUpdate)
         {
-            // The one-shot reader takes the native stream before compatibility
-            // conversion. Projected copies must never reach the old journal.
+            // Native readers take the stream before compatibility conversion.
+            // Projected copies must never reach the old journal.
             if (feed.NativeHistoryOnly) return;
             if (@params!["update"] is not JsonObject update) return;
             if (host.Name == "claude-acp" && UpdateMetadata.Text(update["sessionUpdate"]) is "tool_call" or "tool_call_update")
@@ -3817,7 +3825,7 @@ public sealed partial class Conductor : IAsyncDisposable
         using var use = await UseClientSessionAsync(client, request.SessionId, request.Meta, ct, timing,
             nativeStart: client.IsV2 && after == 0);
         if (use.Feed.NativeHistoryOnly)
-            return await OpenNativeHistoryAsync(client, use, timing, ct);
+            return await OpenNativeHistoryAsync(client, use, timing, afterAnswer, ct);
         return await ResumeUnderUseAsync(client, request, use, after, afterAnswer, ct, timing);
     }
 

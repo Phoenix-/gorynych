@@ -1,0 +1,319 @@
+using System.Text.Json.Nodes;
+using Gorynych.Acp;
+using Gorynych.Acp.JsonRpc;
+using Gorynych.Service.Hosts;
+
+namespace Gorynych.Service;
+
+internal sealed partial class SessionFeed
+{
+    // One explicitly selected v2 root. The host owns the source cursor. Here
+    // we share an ordered, bounded sequence of immutable patches. A slow
+    // reader holds only an index and never delays a peer or a host pull.
+    NativeStream? native; // membership, frames and offsets under clientsGate
+
+    internal void EnableNativeHistory() => nativeHistoryOnly = true;
+
+    internal bool HasNativeSubscription(ClientConnection client, HostLink link)
+    {
+        lock (clientsGate)
+            return native is { } stream && stream.Link == link && stream.CurrentUnderGate &&
+                stream.Readers.TryGetValue(client, out var reader) && reader.Active &&
+                !client.IsClosingV2(SessionId) && !client.Rpc.IsClosed;
+    }
+
+    internal void WakeNative(JsonRpcConnection source)
+    {
+        lock (clientsGate)
+            if (native is { } stream && stream.Link.Rpc == source && stream.Wake.CurrentCount == 0)
+                stream.Wake.Release();
+    }
+
+    internal void RevokeNative(JsonRpcConnection? source = null)
+    {
+        lock (clientsGate)
+            if (native is { } stream && (source is null || stream.Link.Rpc == source))
+                stream.StopUnderGate(failed: true);
+    }
+
+    Task DetachNativeUnderGate(ClientConnection client)
+    {
+        if (native is not { } stream || !stream.Readers.Remove(client, out var reader))
+            return Task.CompletedTask;
+        if (stream.Readers.Count == 0) stream.StopUnderGate(failed: false);
+        else stream.SignalUnderGate();
+        return reader.Active ? reader.Finished.Task : Task.CompletedTask;
+    }
+
+    // Called with OpenGate held. A second reader never opens another
+    // upstream replay while the first reader is still receiving history.
+    internal Task<NativeReader>? JoinNativeAsync(ClientConnection client, CancellationToken ct)
+    {
+        NativeStream? stream;
+        lock (clientsGate) stream = native;
+        return stream is null ? null : RegisterNativeAsync(client, stream, first: false, ct);
+    }
+
+    internal Task<NativeReader> StartNativeAsync(ClientConnection client, HostLink link,
+        long epoch, NativeIngress.Cursor start, JsonObject result, CancellationToken ct) =>
+        RegisterNativeAsync(client, new(this, link, epoch, start, result, created: false), first: true, ct);
+
+    internal async Task AttachNewNativeAsync(ClientConnection client, HostLink link, NativeHostRead.NewStart start,
+        CancellationToken ct, Action<Func<Task>>? afterAnswer = null)
+    {
+        if (start.Link != link || start.Connection == Guid.Empty || start.Position < 0)
+            throw Conductor.NativeHistoryUnavailable();
+        var stream = new NativeStream(this, link, RouteEvidenceEpoch,
+            new(start.Connection, SessionId, start.Position), new() { ["sessionId"] = SessionId }, created: true);
+        var reader = await RegisterNativeAsync(client, stream, first: true, ct);
+        // No replay marker on session/new. Drain from index zero, including
+        // notifications the host observed before we even knew the new ID.
+        if (afterAnswer is null) await reader.ActivateAsync();
+        else afterAnswer(reader.ActivateAsync);
+    }
+
+    async Task<NativeReader> RegisterNativeAsync(ClientConnection client, NativeStream stream, bool first,
+        CancellationToken ct)
+    {
+        var reader = new NativeReader(this, stream, client);
+        if (!NativeHistoryOnly || !client.IsV2 || !stream.OnRoute()) throw Conductor.NativeHistoryUnavailable();
+        lock (clientsGate)
+        {
+            if (retired || client.Rpc.IsClosed || (first ? native is not null : native != stream))
+                throw Conductor.NativeHistoryUnavailable();
+            if (!stream.Readers.TryAdd(client, reader))
+                throw new JsonRpcException(JsonRpcException.InvalidRequest, "This client already follows the session.");
+            native = stream;
+        }
+        try
+        {
+            await stream.RefreshAsync(ct, initial: first);
+            lock (clientsGate)
+            {
+                if (!reader.CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
+                if (!first || !stream.Created)
+                {
+                    reader.Prefix = stream.Frames.ToArray();
+                    reader.LiteralReplay = first;
+                    reader.Next = reader.Prefix.Length;
+                }
+            }
+            if (first) _ = stream.PumpAsync();
+            return reader;
+        }
+        catch
+        {
+            reader.Remove();
+            throw;
+        }
+    }
+
+    internal sealed class NativeStream(SessionFeed feed, HostLink link, long epoch, NativeIngress.Cursor start,
+        JsonObject result, bool created)
+    {
+        readonly SemaphoreSlim reading = new(1, 1);
+        readonly CancellationTokenSource lifetime = new();
+        readonly NativeTranscript transcript = new(feed.SessionId, follow: true, created);
+        NativeIngress.Cursor next = start;
+        internal readonly HostLink Link = link;
+        internal readonly bool Created = created;
+        internal readonly JsonObject Result = result;
+        internal readonly List<NativeTranscript.Frame> Frames = [];
+        internal readonly Dictionary<ClientConnection, NativeReader> Readers = [];
+        internal readonly SemaphoreSlim Wake = new(0, 1);
+        internal TaskCompletionSource Changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal bool CurrentUnderGate => feed.native == this && !feed.retired && !Link.Rpc.IsClosed &&
+            Volatile.Read(ref feed.routeEvidenceEpoch) == epoch;
+
+        // Never acquire the route lock from inside clientsGate.
+        internal bool OnRoute() => Link.NativeRead && Link.NativeOwner is { } host &&
+            host.OnCurrentRoute(feed.SessionId, Link.Rpc, current =>
+                current == Link && feed.RouteEvidenceEpoch == epoch, false);
+
+        internal void SignalUnderGate()
+        {
+            Changed.TrySetResult();
+            Changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        internal void StopUnderGate(bool failed)
+        {
+            if (feed.native != this) return;
+            feed.native = null;
+            _ = lifetime.CancelAsync();
+            SignalUnderGate();
+            if (!failed) return;
+            // No local cursor or synthesized terminal can repair a broken
+            // stream. Fail a pending replay, disconnect an active test link.
+            foreach (var reader in Readers.Values)
+                if (reader.Active && !reader.Client.IsClosingV2(feed.SessionId))
+                    _ = Task.Run(async () => await reader.Client.Rpc.DisposeAsync());
+        }
+
+        internal async Task RefreshAsync(CancellationToken ct, bool initial = false)
+        {
+            await reading.WaitAsync(ct);
+            try
+            {
+                if (!OnRoute()) throw Conductor.NativeHistoryUnavailable();
+                // A joining client can cancel its own replay. A shared
+                // pull already in progress must finish for the other readers.
+                using var stop = initial ? CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, ct) : null;
+                var rows = new List<NativeTranscript.Frame>();
+                long? through = null;
+                var cursor = next;
+                do
+                {
+                    var (batch, end) = await NativeHostRead.PageAsync(Link, cursor, through, stop?.Token ?? lifetime.Token);
+                    through = end;
+                    foreach (var item in batch.Updates)
+                        if (transcript.Project(item) is { } frame) rows.Add(frame);
+                    cursor = batch.Next;
+                } while (cursor.Position < through);
+                transcript.ValidateOpening();
+                if (!OnRoute()) throw Conductor.NativeHistoryUnavailable();
+                lock (feed.clientsGate)
+                {
+                    if (!CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
+                    next = cursor;
+                    if (rows.Count == 0) return;
+                    Frames.AddRange(rows);
+                    SignalUnderGate();
+                }
+            }
+            catch
+            {
+                lock (feed.clientsGate) StopUnderGate(failed: true);
+                throw;
+            }
+            finally { reading.Release(); }
+        }
+
+        internal async Task PumpAsync()
+        {
+            try
+            {
+                while (true)
+                {
+                    await Wake.WaitAsync(lifetime.Token);
+                    await RefreshAsync(lifetime.Token);
+                }
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (Exception)
+            {
+                lock (feed.clientsGate) StopUnderGate(failed: true);
+            }
+        }
+    }
+
+    internal sealed class NativeReader(SessionFeed feed, NativeStream stream, ClientConnection client)
+    {
+        internal readonly ClientConnection Client = client;
+        internal readonly TaskCompletionSource Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal bool Active, LiteralReplay;
+        internal int Next;
+        internal NativeTranscript.Frame[] Prefix = [];
+
+        internal bool CurrentUnderGate => stream.CurrentUnderGate && !Client.Rpc.IsClosed &&
+            stream.Readers.GetValueOrDefault(Client) == this;
+
+        bool Current()
+        {
+            if (!stream.OnRoute()) return false;
+            lock (feed.clientsGate) return CurrentUnderGate;
+        }
+
+        internal void Remove()
+        {
+            lock (feed.clientsGate)
+                if (feed.native == stream && stream.Readers.GetValueOrDefault(Client) == this)
+                    feed.DetachNativeUnderGate(Client);
+        }
+
+        internal async Task<JsonObject> ReplayAsync(Action<Func<Task>> afterAnswer, CancellationToken ct)
+        {
+            try
+            {
+                var history = LiteralReplay ? Prefix.Select(f => f.Value) : NativeTranscript.Snapshot(Prefix);
+                foreach (var row in history) await WriteAsync(row, ct);
+                Prefix = [];
+                // Check for a gap during client I/O, then finish a fixed
+                // suffix. Anything later is already queued by index.
+                await stream.RefreshAsync(ct);
+                int end;
+                lock (feed.clientsGate) end = stream.Frames.Count;
+                while (Next < end)
+                {
+                    JsonObject row;
+                    lock (feed.clientsGate) row = stream.Frames[Next++].Value;
+                    await WriteAsync(row, ct);
+                }
+                ct.ThrowIfCancellationRequested();
+                if (!Current()) throw Conductor.NativeHistoryUnavailable();
+                var result = stream.Result.DeepClone().AsObject();
+                afterAnswer(ActivateAsync);
+                return result;
+            }
+            catch
+            {
+                Remove();
+                throw;
+            }
+        }
+
+        internal Task ActivateAsync()
+        {
+            // AfterResult runs only after the open response is written.
+            // Admission does not wait for any slow downstream writes.
+            if (stream.OnRoute())
+            {
+                lock (feed.clientsGate)
+                    if (CurrentUnderGate)
+                    {
+                        Active = true;
+                        feed.Attach(Client);
+                    }
+            }
+            if (Active) _ = DrainAsync();
+            else _ = Client.Rpc.DisposeAsync();
+            return Task.CompletedTask;
+        }
+
+        async Task WriteAsync(JsonObject row, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!Current() || !await feed.SendPreparedAsync(Client, AcpMethods.Client.SessionUpdate,
+                    feed.Notification(row.DeepClone())))
+                throw new IOException("The native subscription was lost.");
+        }
+
+        async Task DrainAsync()
+        {
+            try
+            {
+                while (true)
+                {
+                    JsonObject? row = null;
+                    Task? changed = null;
+                    lock (feed.clientsGate)
+                    {
+                        if (!CurrentUnderGate) return;
+                        if (Next < stream.Frames.Count) row = stream.Frames[Next++].Value;
+                        else changed = stream.Changed.Task;
+                    }
+                    if (changed is not null) await changed;
+                    else await WriteAsync(row!, CancellationToken.None);
+                }
+            }
+            catch (Exception)
+            {
+                bool close;
+                lock (feed.clientsGate) close = CurrentUnderGate;
+                if (close) await Client.Rpc.DisposeAsync();
+            }
+            finally { Finished.TrySetResult(); }
+        }
+    }
+}

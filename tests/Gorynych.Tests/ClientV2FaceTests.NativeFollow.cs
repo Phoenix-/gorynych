@@ -1,0 +1,223 @@
+using System.Collections.Concurrent;
+using System.Text.Json.Nodes;
+using Gorynych.Acp.JsonRpc;
+using Gorynych.Service;
+using Gorynych.Service.Hosts;
+
+namespace Gorynych.Tests;
+
+public sealed partial class ClientV2FaceTests
+{
+    sealed class FollowLab : IAsyncDisposable
+    {
+        internal readonly string Dir = TestDirs.New();
+        internal readonly NativeHistoryCase Script = new("changes");
+        internal readonly NativeIngress Ingress;
+        internal readonly InProcessHosts Hosts;
+        internal readonly Conductor Service;
+        internal readonly ConcurrentQueue<JsonObject> Observed = new();
+        internal readonly string Journal;
+        internal int Resumes, Sends;
+        internal JsonRpcConnection? Source;
+        internal Func<int, List<JsonObject>> History;
+        internal AgentHost Host => Service.Agent("codex-acp");
+        internal SessionFeed Feed => Service.Feed(Session);
+        internal HostLink Route => Host.RouteOf(Session)!;
+
+        internal FollowLab(int ring = 128)
+        {
+            History = Script.Source;
+            Ingress = new NativeIngress(ring, 128 * 1024);
+            var source = new ScriptedAdapter("codex-acp", async (peer, req, _) =>
+            {
+                if (req.Method == "initialize") return AdapterReceiptInit();
+                if (req.Method == "session/close") return new JsonObject();
+                if (req.Method is "session/prompt" or "_session/steering") Interlocked.Increment(ref Sends);
+                if (req.Method != "session/resume") throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+                Assert.IsNull(req.Params!["_meta"]?[NativeHostRead.Key]);
+                Assert.AreEqual("start", (string?)req.Params?["replayFrom"]?["type"]);
+                Source = peer.Rpc;
+                foreach (var row in History(Interlocked.Increment(ref Resumes))) await EmitAsync(row);
+                return new JsonObject();
+            });
+            var adapter = new V2Upstream(source, observe: item => Observed.Enqueue(item.Update.DeepClone().AsObject()), ingress: Ingress);
+            Hosts = new InProcessHosts(_ => adapter) { Ingress = Ingress };
+            Journal = Path.Combine(Dir, "journal", SessionJournal.FileNameFor(Session));
+            Service = new Conductor(new ConductorOptions
+            {
+                DataDirectory = Dir, ServiceId = "follow", AcpV2 = true, Hosts = Hosts, HostToken = InProcessHosts.Token,
+                NativeHistoryRootForTests = Session, FollowNativeHistoryForTests = true,
+            }, [adapter]);
+            Hosts.Service = Service;
+            Service.Store.Update(Session, adapter.Name, r => { r.Cwd = Dir; r.Draft = false; }, durable: true);
+        }
+
+        internal Task EmitAsync(JsonObject update) => Source!.SendNotificationAsync("session/update", new JsonObject
+        {
+            ["sessionId"] = Session, ["update"] = update.DeepClone(),
+        });
+
+        internal static Task<JsonNode?> Open(V2Wire client, CancellationToken ct) =>
+            client.Rpc.SendRequestAsync("session/resume", NativeHistoryCase.Request(), ct);
+
+        internal static Task Close(V2Wire client, CancellationToken ct) =>
+            client.Rpc.SendRequestAsync("session/close", new JsonObject { ["sessionId"] = Session }, ct);
+
+        internal async Task ActiveAsync(int count, CancellationToken ct) =>
+            await LinkHarness.Until(() => Feed.Clients().Length == count &&
+                Feed.Clients().All(c => Feed.HasNativeSubscription(c, Route)), "current native readers").WaitAsync(ct);
+
+        public async ValueTask DisposeAsync()
+        {
+            await Service.DisposeAsync();
+            Assert.AreEqual(0, Sends);
+        }
+    }
+
+    static JsonObject FollowRow(string json) => JsonNode.Parse(json)!.AsObject();
+
+    [TestMethod]
+    [DataRow("user_message")]
+    [DataRow("replay_complete")]
+    [DataRow("state_update")]
+    public async Task NativeFollowSharesOneOpeningAndHoldsTheLiveSuffixForEachReader(string pauseAt)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = limit.Token;
+        await using var lab = new FollowLab();
+        var original = lab.Script.Source(1);
+        var another = lab.Script.Source(2).GetRange(6, 3);
+        var running = FollowRow("""{"sessionUpdate":"state_update","state":"running","background":[]}""");
+        var extension = FollowRow("""{"sessionUpdate":"agent_message_chunk","messageId":"agent-2","content":{"type":"text","text":" continued"}}""");
+        var wire = new Wire(lab.Service, "paused reader");
+        await using var first = await ConnectAsync(lab.Service, 2, ct, wire: wire);
+        await using var second = await ConnectAsync(lab.Service, 2, ct);
+        var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        wire.AfterWriteToLink(async line =>
+        {
+            if (line.Contains(pauseAt) && sent.TrySetResult()) await release.Task.WaitAsync(ct);
+        });
+        var open = FollowLab.Open(first, ct);
+        Task<JsonRpcException> early;
+        try
+        {
+            await sent.Task.WaitAsync(ct);
+            Assert.IsEmpty(lab.Feed.Clients());
+            // The blocked wire cannot return this error until released.
+            early = Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
+                first.Rpc.SendRequestAsync("session/prompt", new JsonObject { ["sessionId"] = Session, ["prompt"] = new JsonArray() }, ct));
+            await lab.EmitAsync(running);
+            await lab.EmitAsync(extension);
+            await LinkHarness.Until(() => lab.Observed.Count >= original.Count + 2, "native chunk").WaitAsync(ct);
+            var answer = await FollowLab.Open(second, ct);
+            Assert.IsNull(answer?["_meta"]?[NativeHostRead.Key]);
+            await lab.ActiveAsync(1, ct);
+            Assert.AreEqual(1, lab.Resumes);
+            Assert.IsFalse(open.IsCompleted);
+            var expected = new List<JsonObject> { };
+            expected.AddRange(original.Take(6));
+            expected.AddRange([extension, original[6], original[7], running]);
+            NativeHistoryCase.Exact(second, expected);
+            foreach (var row in another) await lab.EmitAsync(row);
+            await lab.EmitAsync(original[^1]);
+            expected.AddRange(another);
+            expected.Add(original[^1]);
+            await LinkHarness.Until(() => second.Rows.Count >= expected.Count, "unblocked reader").WaitAsync(ct);
+            NativeHistoryCase.Exact(second, expected);
+            Assert.IsFalse(open.IsCompleted);
+        }
+        finally { release.TrySetResult(); }
+        await open.WaitAsync(ct);
+        Assert.AreEqual(-32002, (await early.WaitAsync(ct)).Code);
+        await lab.ActiveAsync(2, ct);
+        List<JsonObject> all = [..original, running, extension, ..another, original[^1]];
+        NativeHistoryCase.Exact(first, all);
+
+        await using var third = await ConnectAsync(lab.Service, 2, ct);
+        await FollowLab.Open(third, ct);
+        await lab.ActiveAsync(3, ct);
+        List<JsonObject> latest = [..original.Take(6), extension, ..another, ..original.Skip(6)];
+        NativeHistoryCase.Exact(third, latest);
+        Assert.AreEqual(1, lab.Resumes);
+        var secondCount = second.Rows.Count;
+        await FollowLab.Close(second, ct);
+        await lab.ActiveAsync(2, ct);
+        var final = FollowRow("""{"sessionUpdate":"user_message","messageId":"native-4","content":[{"type":"text","text":"work"}]}""");
+        await lab.EmitAsync(final);
+        await LinkHarness.Until(() => first.Rows.Count > all.Count && third.Rows.Count > latest.Count, "last patch").WaitAsync(ct);
+        NativeHistoryCase.Exact(first, [..all, final]);
+        NativeHistoryCase.Exact(third, [..latest, final]);
+        Assert.AreEqual(secondCount, second.Rows.Count);
+        Assert.IsFalse(File.Exists(lab.Journal));
+        Assert.IsFalse(File.Exists(lab.Journal + ".prompt-receipts.json"));
+        await FollowLab.Close(first, ct);
+        await FollowLab.Close(third, ct);
+        await lab.ActiveAsync(0, ct);
+        Assert.IsFalse(third.Rpc.IsClosed);
+    }
+
+    [TestMethod]
+    [DataRow("reopened")]
+    [DataRow("lost")]
+    [DataRow("orphan")]
+    [DataRow("gap")]
+    [DataRow("duplicate-marker")]
+    public async Task NativeFollowBreaksTheSubscriptionOnLossOfProof(string mode)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new FollowLab();
+        await using var first = await ConnectAsync(lab.Service, 2, ct);
+        await using var second = await ConnectAsync(lab.Service, 2, ct);
+        await FollowLab.Open(first, ct);
+        await FollowLab.Open(second, ct);
+        await lab.ActiveAsync(2, ct);
+        var route = lab.Route;
+        var readers = lab.Feed.Clients();
+        switch (mode)
+        {
+            case "lost": lab.Hosts.WireOf(lab.Hosts["codex-acp"]).Break(); break;
+            case "reopened":
+                lab.Host.MarkClosed(Session, route.Rpc);
+                lab.Host.MarkLive(Session, route.Rpc);
+                Assert.AreSame(route, lab.Route);
+                break;
+            case "orphan":
+                lab.Ingress.Append(new(Session, null, FollowRow("""{"sessionUpdate":"agent_message_chunk","messageId":"no-header","content":{"type":"text","text":"missing"}}""")));
+                break;
+            case "duplicate-marker": lab.Ingress.Append(new(Session, null, new() { ["sessionUpdate"] = "replay_complete" })); break;
+            default: lab.Ingress.Forget(Session); break;
+        }
+        await LinkHarness.Until(() => first.Rpc.IsClosed && second.Rpc.IsClosed, "disconnected readers").WaitAsync(ct);
+        foreach (var reader in readers) Assert.IsFalse(lab.Feed.HasNativeSubscription(reader, route));
+        Assert.AreEqual(1, lab.Resumes);
+        NativeHistoryCase.Exact(first, lab.Script.Source(1));
+        NativeHistoryCase.Exact(second, lab.Script.Source(1));
+        Assert.IsFalse(File.Exists(lab.Journal));
+    }
+
+    [TestMethod]
+    public async Task NativeFollowPagesALongOpeningOnlyOnceAcrossParallelReaders()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var ct = limit.Token;
+        await using var lab = new FollowLab(ring: 4);
+        var history = lab.Script.Source(1);
+        history.InsertRange(0, Enumerable.Range(0, 5000).Select(i => new JsonObject
+        {
+            ["sessionUpdate"] = "agent_message", ["messageId"] = "m-" + i,
+            ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = new string('x', 1800) }),
+        }));
+        lab.History = _ => history;
+        await using var a = await ConnectAsync(lab.Service, 2, ct);
+        await using var b = await ConnectAsync(lab.Service, 2, ct);
+        await Task.WhenAll(FollowLab.Open(a, ct), FollowLab.Open(b, ct)).WaitAsync(ct);
+        await lab.ActiveAsync(2, ct);
+        Assert.AreEqual(1, lab.Resumes);
+        Assert.IsTrue(lab.Ingress.Read(Session).Gap);
+        NativeHistoryCase.Exact(a, history);
+        NativeHistoryCase.Exact(b, history);
+        Assert.IsFalse(File.Exists(lab.Journal));
+    }
+}
