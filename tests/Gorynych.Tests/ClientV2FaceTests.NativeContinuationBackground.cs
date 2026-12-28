@@ -167,4 +167,64 @@ public sealed partial class ClientV2FaceTests
         }
         Assert.ThrowsExactly<JsonRpcException>(() => Project(list));
     }
+
+    [TestMethod]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task NativeContinuationReturnsToAReplayedChildWithoutRevivingItsIdleMirror(string name)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(name, existing: name);
+        var idle = FollowRow("""{"sessionUpdate":"subagent_update","sessionId":"nested-worker","state":{"state":"idle","background":[]}}""");
+        lab.History = async () =>
+        {
+            await lab.Emit(DeclareWorker());
+            await lab.Emit(FollowRow("""{"sessionUpdate":"tool_call_update","toolCallId":"prior","content":[{"type":"session","sessionId":"nested-worker"}],"status":"completed"}"""));
+            await lab.Emit(FollowRow("""{"sessionUpdate":"agent_message","messageId":"then","content":[{"type":"text","text":"old"}]}"""), WorkerId);
+            await lab.Emit(new JsonObject { ["sessionUpdate"] = "replay_complete" }, WorkerId);
+            await lab.Emit(FollowRow("""{"sessionUpdate":"state_update","state":"idle","background":[]}"""), WorkerId);
+        };
+        await using var a = await lab.Connect(ct);
+        await using var b = await lab.Connect(ct);
+        await FollowLab.Open(a, ct);
+        await lab.Active(1, ct);
+        await lab.Emit(idle);
+        await LinkHarness.Until(() => a.Rows.Any(r => JsonNode.DeepEquals(r, idle)), "old idle mirror").WaitAsync(ct);
+        lab.Answer = async (_, _) =>
+        {
+            await lab.State("running");
+            await lab.Message("user_message", "input", "continue");
+            await lab.Emit(BusyChild());
+            return new JsonObject { ["messageId"] = "input" };
+        };
+        var accepted = await a.Rpc.SendRequestAsync("session/prompt", Prompt("continue"), ct);
+        Assert.AreEqual("input", (string?)accepted?["messageId"]);
+        await LinkHarness.Until(() => a.Rows.Any(r => JsonNode.DeepEquals(r, BusyChild())), "child active again").WaitAsync(ct);
+        // An old mirror of a quiet child cannot describe the listed work.
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => FollowLab.Open(b, ct));
+        Assert.IsEmpty(b.Rows);
+        await lab.Emit(ChildMirror());
+        await lab.Emit(FollowRow("""{"sessionUpdate":"state_update","state":"running","background":[]}"""), WorkerId);
+        await lab.Emit(FollowRow("""{"sessionUpdate":"agent_message_chunk","messageId":"now","content":{"type":"text","text":"new"}}"""), WorkerId);
+        await LinkHarness.Until(() => a.Rows.Any(r => (string?)r["messageId"] == "now"), "returning child").WaitAsync(ct);
+        await FollowLab.Open(b, ct);
+        await lab.Active(2, ct);
+        await lab.Emit(FollowRow("""{"sessionUpdate":"state_update","state":"idle","background":[]}"""), WorkerId);
+        await lab.Emit(idle.DeepClone().AsObject());
+        await lab.State("idle");
+        foreach (var reader in new[] { a, b })
+        {
+            await LinkHarness.Until(() => reader.RoutedRows.Any(r => r.SessionId == Session &&
+                (string?)r.Update["stopReason"] == "end_turn"), "root terminal").WaitAsync(ct);
+            var child = reader.RoutedRows.Where(r => r.SessionId == WorkerId).Select(r => r.Update).ToArray();
+            Assert.AreEqual(1, child.Count(r => (string?)r["sessionUpdate"] == "replay_complete"));
+            CollectionAssert.AreEqual(new[] { "old", "new" }, NativeMessages(child).Select(m => m.Text).ToArray());
+            Assert.AreEqual(1, reader.Rows.Count(r => (string?)r["toolCallId"] == "prior"));
+            Assert.AreEqual(1, reader.Rows.Count(r => (string?)r["messageId"] == "input"));
+        }
+        Assert.AreEqual(1, lab.Resumes);
+        Assert.AreEqual(1, lab.Calls.Count);
+        lab.NoJournal();
+    }
 }

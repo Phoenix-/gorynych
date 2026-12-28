@@ -9,7 +9,7 @@ internal sealed partial class NativeTranscript
     // background. Preserve its lists verbatim. This experiment does not own
     // detached work that survives the foreground or synthesize its outcome.
     readonly HashSet<(string, Entity)> declaredWork = [], finishedWork = [];
-    readonly HashSet<string> mirrored = new(StringComparer.Ordinal);
+    readonly HashSet<string> backgroundMirrors = new(StringComparer.Ordinal);
     readonly Dictionary<(string Session, bool Mirror), IReadOnlyList<BackgroundWorkReference>> background = [];
 
     void ObserveWork(string session, Entity entity, JsonObject row)
@@ -25,12 +25,17 @@ internal sealed partial class NativeTranscript
         if (!row.TryGetPropertyValue("state", out var state)) return;
         if (state is null)
         {
-            mirrored.Remove(child);
+            backgroundMirrors.Remove(child);
             background.Remove((child, true));
             return;
         }
-        CheckState(child, state as JsonObject ?? throw Conductor.NativeHistoryUnavailable(), mirror: true);
-        mirrored.Add(child);
+        if (state is not JsonObject snapshot) throw Conductor.NativeHistoryUnavailable();
+        CheckState(child, snapshot, mirror: true);
+        // Keep a quiet child's association, but its last idle cannot
+        // describe a subsequent background interval for the same ID.
+        if (UpdateMetadata.Text(snapshot["state"]) == "idle" && snapshot["background"] is JsonArray { Count: 0 })
+            backgroundMirrors.Remove(child);
+        else backgroundMirrors.Add(child);
     }
 
     void CheckState(string session, JsonObject row, bool mirror = false)
@@ -58,7 +63,7 @@ internal sealed partial class NativeTranscript
     {
         var id = item.ReferenceId!;
         if (item.Type == "subagent")
-            return parents.GetValueOrDefault(id) == session && (!replay || mirrored.Contains(id));
+            return parents.GetValueOrDefault(id) == session && (!replay || backgroundMirrors.Contains(id));
         if (item.Type is not ("terminal" or "tool_call")) return true; // Opaque work still counts.
         var key = (session, new Entity(item.Type == "terminal" ? "terminal_update" : "tool_call_update", id));
         return declaredWork.Contains(key) && !finishedWork.Contains(key);
