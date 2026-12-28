@@ -45,6 +45,56 @@ internal sealed partial class SessionFeed
         return reader.Active ? reader.Finished.Task : Task.CompletedTask;
     }
 
+    // session/close must follow the actual foreground terminal on this
+    // reader's wire. Only this reader pauses. A failed close resumes it.
+    internal async Task<IDisposable> QuiesceNativeAsync(ClientConnection client, CancellationToken ct)
+    {
+        NativeStream stream;
+        NativeReader reader;
+        lock (clientsGate)
+        {
+            stream = native ?? throw Conductor.NativeHistoryUnavailable();
+            reader = stream.Readers.GetValueOrDefault(client) ?? throw Conductor.NativeHistoryUnavailable();
+        }
+        await stream.RefreshAsync(ct).WaitAsync(ct);
+        while (true)
+        {
+            Task changed;
+            lock (clientsGate)
+            {
+                if (!reader.CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
+                if (stream.Running != true && reader.Next == stream.Frames.Count)
+                {
+                    reader.Paused = true;
+                    return new NativeClose(this, stream, reader);
+                }
+                changed = stream.Changed.Task;
+            }
+            await changed.WaitAsync(ct);
+        }
+    }
+
+    sealed class NativeClose(SessionFeed feed, NativeStream stream, NativeReader reader) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (feed.clientsGate)
+            {
+                if (reader.CurrentUnderGate)
+                {
+                    reader.Paused = false;
+                    stream.SignalUnderGate();
+                    return;
+                }
+                // A successful close has already detached this client. A
+                // failed close can also remove the route (the host is pinned).
+                // Never leave an attached client with no stream to wake it.
+                if (!feed.clients.Contains(reader.Client)) return;
+            }
+            _ = reader.Client.Rpc.DisposeAsync();
+        }
+    }
+
     // Called with OpenGate held. A second reader never opens another
     // upstream replay while the first reader is still receiving history.
     internal Task<NativeReader>? JoinNativeAsync(ClientConnection client, CancellationToken ct)
@@ -90,7 +140,8 @@ internal sealed partial class SessionFeed
             await stream.RefreshAsync(ct, initial: first);
             lock (clientsGate)
             {
-                if (!reader.CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
+                if (!reader.CurrentUnderGate || !first && stream.Running is null)
+                    throw Conductor.NativeHistoryUnavailable();
                 if (!first || !stream.Created)
                 {
                     reader.Prefix = stream.Frames.ToArray();
@@ -117,6 +168,7 @@ internal sealed partial class SessionFeed
         NativeIngress.Cursor next = start;
         internal readonly HostLink Link = link;
         internal readonly bool Created = created;
+        internal bool? Running;
         internal readonly JsonObject Result = result;
         internal readonly List<NativeTranscript.Frame> Frames = [];
         internal readonly Dictionary<ClientConnection, NativeReader> Readers = [];
@@ -147,7 +199,7 @@ internal sealed partial class SessionFeed
             // No local cursor or synthesized terminal can repair a broken
             // stream. Fail a pending replay, disconnect an active test link.
             foreach (var reader in Readers.Values)
-                if (reader.Active && !reader.Client.IsClosingV2(feed.SessionId))
+                if (reader.Active && !reader.Paused)
                     _ = Task.Run(async () => await reader.Client.Rpc.DisposeAsync());
         }
 
@@ -179,6 +231,8 @@ internal sealed partial class SessionFeed
                     next = cursor;
                     if (rows.Count == 0) return;
                     Frames.AddRange(rows);
+                    if (rows.LastOrDefault(f => f.Kind == "state_update") is { } state)
+                        Running = UpdateMetadata.Text(state.Value["state"]) == "running";
                     SignalUnderGate();
                 }
             }
@@ -212,7 +266,7 @@ internal sealed partial class SessionFeed
     {
         internal readonly ClientConnection Client = client;
         internal readonly TaskCompletionSource Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal bool Active, LiteralReplay;
+        internal bool Active, LiteralReplay, Paused;
         internal int Next;
         internal NativeTranscript.Frame[] Prefix = [];
 
@@ -300,11 +354,20 @@ internal sealed partial class SessionFeed
                     lock (feed.clientsGate)
                     {
                         if (!CurrentUnderGate) return;
-                        if (Next < stream.Frames.Count) row = stream.Frames[Next++].Value;
+                        if (!Paused && Next < stream.Frames.Count) row = stream.Frames[Next].Value;
                         else changed = stream.Changed.Task;
                     }
-                    if (changed is not null) await changed;
-                    else await WriteAsync(row!, CancellationToken.None);
+                    if (changed is not null)
+                    {
+                        await changed;
+                        continue;
+                    }
+                    await WriteAsync(row!, CancellationToken.None);
+                    lock (feed.clientsGate)
+                    {
+                        Next++;
+                        if (Client.IsClosingV2(feed.SessionId)) stream.SignalUnderGate();
+                    }
                 }
             }
             catch (Exception)

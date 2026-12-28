@@ -14,10 +14,12 @@ public sealed partial class ClientV2FaceTests
         internal readonly NativeHistoryCase Script = new("changes");
         internal readonly NativeIngress Ingress;
         internal readonly InProcessHosts Hosts;
-        internal readonly Conductor Service;
+        readonly V2Upstream adapter;
+        internal Conductor Service { get; private set; }
         internal readonly ConcurrentQueue<JsonObject> Observed = new();
         internal readonly string Journal;
         internal int Resumes, Sends;
+        internal volatile bool FailClose;
         internal JsonRpcConnection? Source;
         internal Func<int, List<JsonObject>> History;
         internal AgentHost Host => Service.Agent("codex-acp");
@@ -31,7 +33,11 @@ public sealed partial class ClientV2FaceTests
             var source = new ScriptedAdapter("codex-acp", async (peer, req, _) =>
             {
                 if (req.Method == "initialize") return AdapterReceiptInit();
-                if (req.Method == "session/close") return new JsonObject();
+                if (req.Method == "session/close")
+                {
+                    if (FailClose) throw new JsonRpcException(JsonRpcException.InternalError, "simulated close failure");
+                    return new JsonObject();
+                }
                 if (req.Method is "session/prompt" or "_session/steering") Interlocked.Increment(ref Sends);
                 if (req.Method != "session/resume") throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
                 Assert.IsNull(req.Params!["_meta"]?[NativeHostRead.Key]);
@@ -40,16 +46,33 @@ public sealed partial class ClientV2FaceTests
                 foreach (var row in History(Interlocked.Increment(ref Resumes))) await EmitAsync(row);
                 return new JsonObject();
             });
-            var adapter = new V2Upstream(source, observe: item => Observed.Enqueue(item.Update.DeepClone().AsObject()), ingress: Ingress);
+            adapter = new V2Upstream(source, observe: item => Observed.Enqueue(item.Update.DeepClone().AsObject()), ingress: Ingress);
             Hosts = new InProcessHosts(_ => adapter) { Ingress = Ingress };
             Journal = Path.Combine(Dir, "journal", SessionJournal.FileNameFor(Session));
-            Service = new Conductor(new ConductorOptions
+            Service = Start();
+            Service.Store.Update(Session, adapter.Name, r => { r.Cwd = Dir; r.Draft = false; }, durable: true);
+        }
+
+        Conductor Start()
+        {
+            var service = new Conductor(new ConductorOptions
             {
                 DataDirectory = Dir, ServiceId = "follow", AcpV2 = true, Hosts = Hosts, HostToken = InProcessHosts.Token,
-                NativeHistoryRootForTests = Session, FollowNativeHistoryForTests = true,
+                NativeHistoryRootForTests = Session, FollowNativeHistoryForTests = true, CleanupQuietPeriod = TimeSpan.Zero,
             }, [adapter]);
-            Hosts.Service = Service;
-            Service.Store.Update(Session, adapter.Name, r => { r.Cwd = Dir; r.Draft = false; }, durable: true);
+            Hosts.Service = service;
+            return service;
+        }
+
+        internal async Task RestartAsync(List<JsonObject> offline, CancellationToken ct)
+        {
+            await HostTests.RestartAsync(Service);
+            await HostTests.GoneAsync(Service, null, Hosts);
+            var expected = Observed.Count + offline.Count;
+            foreach (var row in offline) await EmitAsync(row);
+            await LinkHarness.Until(() => Observed.Count >= expected, "host retained offline input").WaitAsync(ct);
+            Service = Start();
+            await LinkHarness.Until(() => Host.IsLive(Session), "session reattached").WaitAsync(ct);
         }
 
         internal Task EmitAsync(JsonObject update) => Source!.SendNotificationAsync("session/update", new JsonObject

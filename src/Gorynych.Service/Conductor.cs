@@ -5127,11 +5127,17 @@ public sealed partial class Conductor : IAsyncDisposable
         await client.WithdrawV2RequestsAsync(sessionId);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, cleanupStop.Token);
         deadline.CancelAfter(MoveCloseTimeout);
-        try { await feed.WaitForV2IdleAsync(client, deadline.Token); }
+        IDisposable? paused = null;
+        try
+        {
+            if (feed.NativeHistoryOnly) paused = await feed.QuiesceNativeAsync(client, deadline.Token);
+            else await feed.WaitForV2IdleAsync(client, deadline.Token);
+        }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && !cleanupStop.IsCancellationRequested)
         {
             throw new JsonRpcException(JsonRpcException.InternalError, "The agent did not finish cancelling the session before close timed out.");
         }
+        using var nativeClose = paused;
         await feed.LifeGate.WaitAsync(ct);
         try
         {
