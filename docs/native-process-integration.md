@@ -58,6 +58,9 @@ full shutdown releases the slot. The next opening has a new host identity.
 While an ordinary bridge remains connected, an internal resume can deliver
 the same headers again by ID. Its private replay marker stays inside the link.
 The old local journal and accepted receipt remain byte-for-byte unchanged.
+A v1 client on the same pipe cannot list, load or submit a prompt during
+an active v2 conversation. Neither v2 client can request a service receipt
+or send a Steer on that conversation. These checks run after a restart.
 
 A second service started with `new` or `new-keys` has no selected root yet.
 The surviving host can replay a buffered compatibility copy of the previous
@@ -106,8 +109,11 @@ A second, read-only test starts from an empty directory, runs the installed
 entry directly without the observer and keeps the stdio client connected
 during a service restart. Both adapters restored the four IDs and texts
 to the reconnected bridge and a new direct client. With the title change,
-the service database contained one catalog entry and none of the two test
-words or four message IDs. No journal or prompt receipt was created.
+the service database contained one catalog entry. A search for the two
+test words and four message IDs in UTF-8 and UTF-16LE found no matches in
+the service directory, including logs and database files. No journal or
+prompt receipt was created. This check covers the selected strings on disk
+after shutdown. The test harness keeps its own separate recordings.
 
 ## Reproduction
 

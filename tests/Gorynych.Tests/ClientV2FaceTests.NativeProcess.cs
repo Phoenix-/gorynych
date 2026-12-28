@@ -138,6 +138,7 @@ public sealed partial class ClientV2FaceTests
                     ["capabilities"] = new JsonObject(),
                 }, ct);
                 Assert.AreEqual(2, (int?)response?["protocolVersion"]);
+                Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.CapPromptReceipt]);
                 return reader;
             }
             catch { await reader.DisposeAsync(); throw; }
@@ -168,10 +169,10 @@ public sealed partial class ClientV2FaceTests
             {
                 Assert.IsFalse(file.EndsWith(".jsonl", StringComparison.Ordinal) ||
                     file.Contains(SessionJournal.FileNameFor(Root), StringComparison.Ordinal), file);
-                if (!file.StartsWith(database, StringComparison.Ordinal)) continue;
                 var bytes = File.ReadAllBytes(file);
                 foreach (var sentinel in sentinels)
-                    Assert.IsFalse(bytes.AsSpan().IndexOf(Encoding.UTF8.GetBytes(sentinel)) >= 0, $"Found transcript in {file}");
+                    Assert.IsTrue(bytes.AsSpan().IndexOf(Encoding.UTF8.GetBytes(sentinel)) < 0 &&
+                        bytes.AsSpan().IndexOf(Encoding.Unicode.GetBytes(sentinel)) < 0, $"Found transcript in {file}");
             }
         }
 

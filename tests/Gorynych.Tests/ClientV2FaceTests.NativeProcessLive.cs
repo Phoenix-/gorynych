@@ -141,7 +141,7 @@ public sealed partial class ClientV2FaceTests
                 (string?)JsonNode.Parse(File.ReadAllLines(Path.Combine(home, "acks.jsonl")).Single())!["messageId"]);
         }
         CheckNativeProcessTrace(home);
-        lab.CheckDisk(first, second, initial, complete![2].Id, complete[3].Id);
+        lab.CheckDisk(first, second, initial, complete![1].Id, complete[2].Id, complete[3].Id);
     }
 
     // Compare the wire events before reducing by ID. The final message list

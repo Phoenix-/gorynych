@@ -102,6 +102,25 @@ public sealed partial class ClientV2FaceTests
             await lab.CheckHostAsync(other, 1, ct);
             await Rejected(reader);
             await Rejected(other);
+            // The replacement service must not consult the compatibility
+            // journal for a parallel v1 client, even while the root is live.
+            await using (var pipe = await ServicePipe.ConnectAsync(lab.Pipe, TimeSpan.FromSeconds(10), ct)
+                ?? throw new IOException("No isolated service."))
+            await using (var legacy = new ProcessReader(null, new JsonRpcConnection(pipe, pipe, "legacy process client")))
+            {
+                var response = await legacy.Rpc.SendRequestAsync("initialize", new JsonObject
+                {
+                    ["protocolVersion"] = 1, ["clientCapabilities"] = new JsonObject(),
+                    ["clientInfo"] = new JsonObject { ["name"] = "compatibility-test", ["version"] = "1" },
+                }, ct);
+                Assert.AreEqual(1, (int?)response?["protocolVersion"]);
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => legacy.Rpc.SendRequestAsync("session/list",
+                    new JsonObject { ["cwd"] = lab.Workspace }, ct));
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => legacy.Rpc.SendRequestAsync("session/load",
+                    new JsonObject { ["sessionId"] = root, ["cwd"] = lab.Workspace, ["mcpServers"] = new JsonArray() }, ct));
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => legacy.Rpc.SendRequestAsync("session/prompt", Prompt("wrong", root), ct));
+                Assert.IsEmpty(legacy.Rows);
+            }
             var prompt = Prompt("a real continuation", root);
             var reply = await reader.Rpc.SendRequestAsync("session/prompt", prompt, ct);
             await Task.WhenAll(reader.WaitForTurn(ct), other.WaitForTurn(ct));
@@ -114,8 +133,11 @@ public sealed partial class ClientV2FaceTests
         }
         await lab.StopReattachedAsync();
         Assert.HasCount(2, lab.Calls("session/resume"));
+        Assert.HasCount(1, lab.Calls("session/list"));
         Assert.HasCount(1, lab.Calls("session/prompt"));
-        Assert.IsEmpty(lab.Calls("_session/steering"));
+        Assert.IsEmpty(lab.Calls("session/load"));
+        Assert.IsEmpty(lab.Calls(GorynychProtocol.MethodPromptReceipt));
+        Assert.IsEmpty(lab.Calls(GorynychProtocol.MethodSteering));
         CollectionAssert.AreEqual(old, File.ReadAllBytes(journal));
         CollectionAssert.AreEqual(accepted, File.ReadAllBytes(sidecar));
 
@@ -124,6 +146,10 @@ public sealed partial class ClientV2FaceTests
             foreach (var k in new[] { key, "new-key" })
                 await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
                     client.Rpc.SendRequestAsync("session/prompt", Keyed(root, k, "wrong"), ct));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(
+                GorynychProtocol.MethodPromptReceipt, new JsonObject { ["sessionId"] = root, ["idempotencyKey"] = key }, ct));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync(
+                GorynychProtocol.MethodSteering, Prompt("wrong", root), ct));
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Resume("unselected", ct));
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync("session/new",
                 new JsonObject { ["cwd"] = lab.Workspace, ["mcpServers"] = new JsonArray() }, ct));
@@ -143,7 +169,7 @@ public sealed partial class ClientV2FaceTests
         File.WriteAllText(Path.Combine(home, "root.txt"), root);
         File.WriteAllText(Path.Combine(home, "omit-marker"), "");
         File.WriteAllLines(Path.Combine(home, "source.jsonl"), [
-            """{"sessionUpdate":"user_message","messageId":"incomplete","content":[{"type":"text","text":"partial"}]}""",
+            """{"sessionUpdate":"user_message","messageId":"incomplete","content":[{"type":"text","text":"partial test history"}]}""",
         ]);
         await using var lab = new ProcessLab(name, home, root);
         await lab.StartAsync("continue", ct);
@@ -153,12 +179,12 @@ public sealed partial class ClientV2FaceTests
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => ordinary.Resume(root, ct));
             Assert.IsEmpty(ordinary.Rows);
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
-                ordinary.Rpc.SendRequestAsync("session/prompt", Prompt("wrong", root), ct));
+                ordinary.Rpc.SendRequestAsync("session/prompt", Prompt("unopened test input", root), ct));
         }
         await lab.StopAsync(false);
         Assert.HasCount(1, lab.Calls("session/resume"));
         Assert.IsEmpty(lab.Calls("session/prompt"));
-        lab.CheckDisk("partial", "wrong");
+        lab.CheckDisk("partial test history", "unopened test input");
     }
 
     [TestMethod, DoNotParallelize]
@@ -184,7 +210,7 @@ public sealed partial class ClientV2FaceTests
             await lab.ListAsync(bridge, ct);
             await bridge.Resume(root, ct);
             await lab.CheckHostAsync(bridge, 1, ct);
-            var prompt = bridge.Rpc.SendRequestAsync("session/prompt", Prompt("in flight", root), ct);
+            var prompt = bridge.Rpc.SendRequestAsync("session/prompt", Prompt("in flight test input", root), ct);
             string? id = null;
             try
             {
@@ -208,7 +234,7 @@ public sealed partial class ClientV2FaceTests
         await lab.StopReattachedAsync();
         Assert.HasCount(1, lab.Calls("session/prompt"));
         Assert.HasCount(2, lab.Calls("session/resume"));
-        lab.CheckDisk("in flight", "reply-");
+        lab.CheckDisk("in flight test input", "reply-");
     }
 
     [TestMethod, DoNotParallelize]
