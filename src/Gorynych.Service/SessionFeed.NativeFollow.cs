@@ -123,8 +123,8 @@ internal sealed partial class SessionFeed
     }
 
     internal Task<NativeReader> StartNativeAsync(ClientConnection client, HostLink link,
-        long epoch, NativeIngress.Cursor start, JsonObject result, CancellationToken ct) =>
-        RegisterNativeAsync(client, new(this, link, epoch, start, result, created: false), first: true, ct);
+        long epoch, NativeIngress.Cursor start, JsonObject result, bool work, CancellationToken ct) =>
+        RegisterNativeAsync(client, new(this, link, epoch, start, result, created: false, work), first: true, ct);
 
     internal async Task AttachNewNativeAsync(ClientConnection client, HostLink link, NativeHostRead.NewStart start,
         CancellationToken ct, Action<Func<Task>> afterAnswer)
@@ -177,11 +177,11 @@ internal sealed partial class SessionFeed
     }
 
     internal sealed class NativeStream(SessionFeed feed, HostLink link, long epoch, NativeIngress.Cursor start,
-        JsonObject result, bool created)
+        JsonObject result, bool created, bool work = false)
     {
         readonly SemaphoreSlim reading = new(1, 1);
         readonly CancellationTokenSource lifetime = new();
-        readonly NativeTranscript transcript = new(feed.SessionId, follow: true, created);
+        readonly NativeTranscript transcript = new(feed.SessionId, follow: true, created, work);
         NativeIngress.Cursor next = start;
         internal readonly HostLink Link = link;
         internal readonly bool Created = created;

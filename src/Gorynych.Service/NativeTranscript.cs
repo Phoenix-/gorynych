@@ -6,10 +6,10 @@ namespace Gorynych.Service;
 
 // One native opening, read in increasing cursor order. A bad page ends
 // the opening. Nothing from a partly validated pull is published.
-internal sealed class NativeTranscript(string root, bool follow, bool created = false)
+internal sealed partial class NativeTranscript(string root, bool follow, bool created = false, bool work = false)
 {
     internal sealed record Frame(string Kind, JsonObject Value);
-    readonly HashSet<(string Kind, string Id)> initialized = [];
+    readonly bool includeWork = work && follow && !created;
     readonly bool isNew = created;
     bool marked = created, hasState;
     long bytes;
@@ -35,7 +35,7 @@ internal sealed class NativeTranscript(string root, bool follow, bool created = 
             // An asynchronous usage sample from an earlier opening cannot
             // describe history. This reader also offers no fork operations.
             if (kind is "usage_update" or "cursor_update") return null;
-            ValidateText(kind, row, history: true);
+            ValidatePatch(kind, row, history: true);
         }
         else if (!marked)
         {
@@ -54,7 +54,7 @@ internal sealed class NativeTranscript(string root, bool follow, bool created = 
         {
             if (!follow) throw Conductor.NativeHistoryUnavailable();
             if (kind == "cursor_update") return null;
-            if (kind != "notice") ValidateText(kind, row, history: false);
+            if (kind != "notice") ValidatePatch(kind, row, history: false);
         }
 
         var visible = V2ClientProjection.Update(item, history: false) ?? throw Conductor.NativeHistoryUnavailable();
@@ -66,34 +66,6 @@ internal sealed class NativeTranscript(string root, bool follow, bool created = 
         return new(kind, visible);
     }
 
-    void ValidateText(string kind, JsonObject row, bool history)
-    {
-        if (kind is not ("user_message" or "agent_message" or "agent_thought" or
-            "user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk") ||
-            UpdateMetadata.Text(row["messageId"]) is not { } id || string.IsNullOrWhiteSpace(id))
-            throw Conductor.NativeHistoryUnavailable();
-        // ACP scopes message IDs by session and entity kind. A chunk may
-        // continue a header that was on the other side of replay_complete.
-        if (kind.EndsWith("_chunk", StringComparison.Ordinal))
-        {
-            // A new live message can begin with a chunk. A replay from
-            // start must establish content for that ID before appending.
-            if (history && !initialized.Contains((kind[..^"_chunk".Length], id)) || !TextBlock(row["content"]))
-                throw Conductor.NativeHistoryUnavailable();
-        }
-        else if (row.TryGetPropertyValue("content", out var content))
-        {
-            // Omitted content preserves the entity. An explicit null
-            // clears it, just as an empty replacement does.
-            if (content is not null && (content is not JsonArray blocks || !blocks.All(TextBlock)))
-                throw Conductor.NativeHistoryUnavailable();
-            if (history) initialized.Add((kind, id));
-        }
-
-        static bool TextBlock(JsonNode? block) => block is JsonObject obj &&
-            UpdateMetadata.Text(obj["type"]) == "text" && UpdateMetadata.Text(obj["text"]) is not null;
-    }
-
     // Only the first reader consumes the adapter's literal replay. For a
     // later reader on this same opening build a fresh boundary, keeping all
     // message patches in order and current session data outside history.
@@ -101,7 +73,7 @@ internal sealed class NativeTranscript(string root, bool follow, bool created = 
     {
         var current = new Dictionary<string, (int Order, JsonObject Row)>();
         var clear = new HashSet<string>();
-        var hasContent = new HashSet<(string Kind, string Id)>();
+        var hasContent = new HashSet<Entity>();
         JsonObject? marker = null;
         for (int i = 0; i < frames.Length; i++)
         {
@@ -142,17 +114,12 @@ internal sealed class NativeTranscript(string root, bool follow, bool created = 
                     // A joining reader gets replay semantics even for rows
                     // that originally arrived live. Clear only when no
                     // earlier content under this kind and ID started it.
-                    var id = (string)row["messageId"]!;
-                    if (kind.EndsWith("_chunk", StringComparison.Ordinal))
+                    var entity = Entity.From(kind, row);
+                    if (kind != entity.Kind)
                     {
-                        var message = kind[..^"_chunk".Length];
-                        if (hasContent.Add((message, id)))
-                            yield return new JsonObject
-                            {
-                                ["sessionUpdate"] = message, ["messageId"] = id, ["content"] = new JsonArray(),
-                            };
+                        if (hasContent.Add(entity)) yield return entity.Reset();
                     }
-                    else if (row.ContainsKey("content")) hasContent.Add((kind, id));
+                    else if (row.ContainsKey(entity.Field)) hasContent.Add(entity);
                     yield return row;
                     break;
             }

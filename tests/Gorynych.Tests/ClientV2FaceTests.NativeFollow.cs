@@ -26,8 +26,10 @@ public sealed partial class ClientV2FaceTests
         internal SessionFeed Feed => Service.Feed(Session);
         internal HostLink Route => Host.RouteOf(Session)!;
 
-        internal FollowLab(int ring = 128)
+        readonly bool work;
+        internal FollowLab(int ring = 128, bool work = false)
         {
+            this.work = work;
             History = Script.Source;
             Ingress = new NativeIngress(ring, 128 * 1024);
             var source = new ScriptedAdapter("codex-acp", async (peer, req, _) =>
@@ -58,7 +60,8 @@ public sealed partial class ClientV2FaceTests
             var service = new Conductor(new ConductorOptions
             {
                 DataDirectory = Dir, ServiceId = "follow", AcpV2 = true, Hosts = Hosts, HostToken = InProcessHosts.Token,
-                NativeHistoryRootForTests = Session, FollowNativeHistoryForTests = true, CleanupQuietPeriod = TimeSpan.Zero,
+                NativeHistoryRootForTests = Session, FollowNativeHistoryForTests = true, ReplayNativeWorkForTests = work,
+                CleanupQuietPeriod = TimeSpan.Zero,
             }, [adapter]);
             Hosts.Service = service;
             return service;

@@ -1,8 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Text;
 using System.Text.Json.Nodes;
-using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
 using Gorynych.Service;
@@ -13,7 +11,7 @@ public sealed partial class ClientV2FaceTests
 {
     // Use pre-encoded copies of a stopped replay. No CLI, model, UI,
     // prompts, live session or access to the original harness archive.
-    sealed class FollowRecording(string name, NativeIngress ingress, byte[][] frames) : IAgentAdapter
+    sealed class FollowRecording(string name, NativeIngress ingress, byte[][] frames, string root = Session) : IAgentAdapter
     {
         public string Name => name;
         public string DisplayName => Name;
@@ -30,7 +28,7 @@ public sealed partial class ClientV2FaceTests
                 Calls.Enqueue(request.Method);
                 if (request.Method == "initialize") return AdapterReceiptInit();
                 if (request.Method == "session/close") return new JsonObject();
-                if (request.Method != "session/resume" || (string?)request.Params?["sessionId"] != Session ||
+                if (request.Method != "session/resume" || (string?)request.Params?["sessionId"] != root ||
                     (string?)request.Params?["replayFrom"]?["type"] != "start")
                     throw new InvalidOperationException("Unexpected operation on the recording.");
                 foreach (var frame in frames) await output.WriteAsync(frame.AsMemory(), token);
@@ -171,10 +169,6 @@ public sealed partial class ClientV2FaceTests
             Assert.IsFalse(File.Exists(Path.Combine(dir, "journal", SessionJournal.FileNameFor(Session))));
         }
 
-        static byte[] Encode(JsonObject update) => Encoding.UTF8.GetBytes(new JsonObject
-        {
-            ["jsonrpc"] = "2.0", ["method"] = "session/update",
-            ["params"] = new JsonObject { ["sessionId"] = Session, ["update"] = update },
-        }.ToJsonString(AcpJson.TextOptions) + "\n");
+        static byte[] Encode(JsonObject update) => RecordingFrame(Session, update);
     }
 }

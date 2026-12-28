@@ -46,6 +46,7 @@ public sealed class ConductorOptions
     // A single, idle catalog root in an isolated reader. No public selector.
     internal string? NativeHistoryRootForTests { get; init; }
     internal bool FollowNativeHistoryForTests { get; init; }
+    internal bool ReplayNativeWorkForTests { get; init; }
     internal string? NativeNewAdapterForTests { get; init; }
     public int JournalMaxEntries { get; init; } = 5000;
     public long JournalMaxBytes { get; init; } = SessionJournal.DefaultMaxJournalBytes;

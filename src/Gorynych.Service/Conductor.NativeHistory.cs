@@ -74,7 +74,7 @@ public sealed partial class Conductor
                     throw NativeHistoryUnavailable();
                 if (follow)
                 {
-                    reader = await feed.StartNativeAsync(client, link, epoch, start, opened, ct);
+                    reader = await feed.StartNativeAsync(client, link, epoch, start, opened, options.ReplayNativeWorkForTests, ct);
                     return;
                 }
                 bool Current() => host.OnCurrentRoute(root, link.Rpc,
