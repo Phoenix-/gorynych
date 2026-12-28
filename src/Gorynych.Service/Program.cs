@@ -316,6 +316,7 @@ await using var conductor = new Conductor(new ConductorOptions
     FollowNativeHistoryForTests = experiment is not null,
     ReplayNativeWorkForTests = experiment is not null,
     NativeNewAdapterForTests = experiment is { Root: null } ? experiment.Adapter : null,
+    NativePromptKeysForTests = experiment is { Root: null, Keys: true },
     NativeContinueAdapterForTests = experiment is { Continue: true } ? experiment.Adapter : null,
     OfferedAgents = options.Agents,
     PeerTurnReplies = options.PeerTurnReplies,

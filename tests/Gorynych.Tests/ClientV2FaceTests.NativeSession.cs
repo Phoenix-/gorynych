@@ -12,7 +12,8 @@ public sealed partial class ClientV2FaceTests
     {
         internal readonly string Dir = TestDirs.New();
         internal readonly NativeIngress Ingress;
-        internal readonly Conductor Service;
+        internal Conductor Service;
+        readonly V2Upstream adapter;
         internal readonly string Name;
         internal readonly ConcurrentQueue<JsonObject> Calls = new();
         internal readonly ConcurrentQueue<JsonObject> Raw = new();
@@ -20,6 +21,7 @@ public sealed partial class ClientV2FaceTests
         internal readonly string Journal;
         internal JsonRpcConnection? Source;
         internal Func<CancellationToken, Task>? BeforeNew;
+        internal Action<JsonObject, JsonObject>? Creating;
         internal Func<Task>? History;
         internal Func<int, CancellationToken, Task<JsonNode?>>? Answer;
         internal int New, Resumes;
@@ -42,7 +44,9 @@ public sealed partial class ClientV2FaceTests
                         Interlocked.Increment(ref New);
                         if (BeforeNew is { } before) await before(token);
                         else await State("idle");
-                        return new JsonObject { ["sessionId"] = Session };
+                        var result = new JsonObject { ["sessionId"] = Session };
+                        Creating?.Invoke(req.Params!.AsObject(), result);
+                        return result;
                     case "session/close": return new JsonObject();
                     case "session/resume":
                         Interlocked.Increment(ref Resumes);
@@ -56,8 +60,8 @@ public sealed partial class ClientV2FaceTests
                     default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
                 }
             });
-            var adapter = new V2Upstream(source, observe: item => Raw.Enqueue(item.Update.DeepClone().AsObject()), ingress: Ingress);
-            Hosts = new InProcessHosts(_ => adapter) { Ingress = Ingress };
+            adapter = new V2Upstream(source, observe: item => Raw.Enqueue(item.Update.DeepClone().AsObject()), ingress: Ingress);
+            Hosts = new InProcessHosts(_ => adapter) { Ingress = keySource ?? Ingress };
             Journal = Path.Combine(Dir, "journal", SessionJournal.FileNameFor(Session));
             Service = new Conductor(new ConductorOptions
             {
@@ -65,11 +69,34 @@ public sealed partial class ClientV2FaceTests
                 NativeNewAdapterForTests = existing is null ? name : null, FollowNativeHistoryForTests = true, Answering = answering,
                 NativeHistoryRootForTests = existing is null ? null : Session, NativeContinueAdapterForTests = existing,
                 ReplayNativeWorkForTests = existing is not null && work,
-                NativePromptKeysForTests = keySource ?? (keys ? Ingress : null),
+                NativePromptKeysForTests = keys,
             }, [adapter]);
             Hosts.Service = Service;
             if (existing is not null)
                 Service.Store.Update(Session, name, r => { r.Draft = false; r.Cwd = Dir; }, durable: true);
+        }
+
+        internal async Task RestartKeyReaderAsync(bool dropFirst, CancellationToken ct, bool selected = true)
+        {
+            // A conductor rejects a host it has seen disappear. A fresh
+            // conductor can adopt that host on a new private connection.
+            if (dropFirst)
+            {
+                Hosts.Service = null;
+                Hosts.BreakAll();
+                await LinkHarness.Until(() => Host.RouteOf(Session) is null, "lost original route").WaitAsync(ct);
+            }
+            await HostTests.RestartAsync(Service);
+            await HostTests.GoneAsync(Service, null, Hosts);
+            Service = new Conductor(new ConductorOptions
+            {
+                DataDirectory = Dir, ServiceId = "native-new", AcpV2 = true, Hosts = Hosts, HostToken = InProcessHosts.Token,
+                NativeHistoryRootForTests = selected ? Session : null, FollowNativeHistoryForTests = true,
+                NativeContinueAdapterForTests = selected ? Name : null, NativeNewAdapterForTests = selected ? null : Name,
+                ReplayNativeWorkForTests = true, NativePromptKeysForTests = true, CleanupQuietPeriod = TimeSpan.Zero,
+            }, [adapter]);
+            Hosts.Service = Service;
+            await LinkHarness.Until(() => Host.IsLive(Session), "session reattached").WaitAsync(ct);
         }
 
         internal Task Emit(JsonObject row, string target = Session) => Source!.SendNotificationAsync("session/update", new JsonObject

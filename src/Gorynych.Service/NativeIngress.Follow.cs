@@ -50,6 +50,8 @@ internal sealed partial class NativeIngress
 
     void Changed(Entry? entry)
     {
+        if (keys is { } scope && (entry is null || entry.Json is null && entry.Session == scope.Root))
+            scope.Revoked = true;
         if (entry is null)
         {
             opening = null;

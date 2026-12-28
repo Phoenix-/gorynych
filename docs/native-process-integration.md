@@ -22,6 +22,7 @@ Each test uses a new random pipe and creates its own data directory.
 | `--native-test-mode read --native-test-root ID` | One explicit root | None |
 | `--native-test-mode continue --native-test-root ID` | Same as read | One plain text block per unkeyed prompt on an active v2 subscription |
 | `--native-test-mode new` | One direct v2 creation and its readers | Unkeyed text on the created opening |
+| `--native-test-mode new-keys` | Same creation boundary | Also allow [adapter-owned keys](native-session-keys.md) over direct v2 on this opening |
 
 The test profile refuses other roots, v1 session calls, Steer, configuration
 changes and deletion. The bridge never advertises service receipt recovery
@@ -57,6 +58,14 @@ full shutdown releases the slot. The next opening has a new host identity.
 While an ordinary bridge remains connected, an internal resume can deliver
 the same headers again by ID. Its private replay marker stays inside the link.
 The old local journal and accepted receipt remain byte-for-byte unchanged.
+
+A second service started with `new` or `new-keys` has no selected root yet.
+The surviving host can replay a buffered compatibility copy of the previous
+input before any client arrives. This used to create a JSONL file even though
+the service rejected a request to resume the old root. Every feed in this
+isolated process now ignores compatibility copies from the outset. Client
+access still requires the specific selected root. The tests inspect disk
+after each service exit, including the run with no eligible reader.
 
 The process fixture also pauses a call after the adapter has emitted the
 input, on either side of the response. A service restart before the response

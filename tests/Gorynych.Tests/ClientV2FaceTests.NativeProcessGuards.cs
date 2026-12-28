@@ -32,6 +32,7 @@ public sealed partial class ClientV2FaceTests
             [.. isolated, "--native-test-root", "r"],
             [.. isolated, "--native-test-mode", "continue"],
             [.. isolated, "--native-test-mode", "new", "--native-test-root", "r"],
+            [.. isolated, "--native-test-mode", "new-keys", "--native-test-root", "r"],
             [.. isolated, "--native-test-mode", "unknown"],
             [.. isolated, .. follow, "--ahp", "on"],
             ["acp", "--agent", "claude-acp", .. isolated, .. follow],
@@ -208,5 +209,105 @@ public sealed partial class ClientV2FaceTests
         Assert.HasCount(1, lab.Calls("session/prompt"));
         Assert.HasCount(2, lab.Calls("session/resume"));
         lab.CheckDisk("in flight", "reply-");
+    }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", false)]
+    [DataRow("claude-acp", false)]
+    [DataRow("codex-acp", true)]
+    [DataRow("claude-acp", true)]
+    public async Task NativeProcessNewKeysRequireTheCreatedOpening(string name, bool keys)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var ct = limit.Token;
+        var home = TestDirs.New();
+        var root = Guid.NewGuid().ToString();
+        File.WriteAllText(Path.Combine(home, "root.txt"), root);
+        var history = Path.Combine(home, "source.jsonl");
+        File.WriteAllText(history, "");
+        const string text = "same short body", key = "test-key-one";
+        Console.WriteLine($"{name} evidence={home}");
+        await using var lab = new ProcessLab(name, home, root);
+        var mode = keys ? "new-keys" : "new";
+        await lab.StartAsync(mode, ct);
+        await using (var creator = await lab.ClientAsync(mode, false, ct))
+        {
+            var result = await creator.Rpc.SendRequestAsync("session/new", new JsonObject
+            {
+                ["cwd"] = lab.Workspace, ["mcpServers"] = new JsonArray(),
+            }, ct);
+            Assert.AreEqual(root, (string?)result?["sessionId"]);
+            await LinkHarness.Until(() => creator.Rows.Any(r => (string?)r["state"] == "idle"),
+                "early state after creation", 15000).WaitAsync(ct);
+            await lab.CheckHostAsync(creator, 1, ct);
+            await using var bridge = await lab.ClientAsync(mode, true, ct);
+            await bridge.Resume(root, ct);
+            await Rejected(bridge);
+            if (!keys) await Rejected(creator);
+            Assert.IsEmpty(lab.Calls("session/prompt"));
+            Assert.IsEmpty(lab.Calls("session/resume"));
+
+            var first = await Send(keys ? key : null);
+            await WaitForBoth(1);
+            if (keys)
+            {
+                Assert.AreEqual(first, await Send(key));
+                Assert.AreNotEqual(first, await Send("test-key-two"));
+                await WaitForBoth(2);
+            }
+            var expected = NativeMessages(File.ReadLines(history).Select(l => JsonNode.Parse(l)!.AsObject()));
+            Assert.HasCount(keys ? 4 : 2, expected);
+            Assert.AreEqual(first, expected[0].Id);
+            CollectionAssert.AreEqual(expected, NativeMessages(bridge.Rows));
+            CollectionAssert.AreEqual(expected, NativeMessages(creator.Rows));
+
+            async Task<string> Send(string? token)
+            {
+                var response = await creator.Rpc.SendRequestAsync("session/prompt",
+                    token is null ? Prompt(text, root) : Keyed(root, token, text), ct);
+                return (string)response!["messageId"]!;
+            }
+            Task WaitForBoth(int count) => LinkHarness.Until(() =>
+                creator.Rows.Count(TurnEnd) == count && bridge.Rows.Count(TurnEnd) == count,
+                $"terminal {count} on both links", 20000).WaitAsync(ct);
+        }
+        await lab.StopAsync(true);
+
+        lab.CheckDisk(text, key, "test-key-two");
+        // A fresh conductor with the creation switch cannot resume this
+        // earlier creation or reserve a service receipt for the same key.
+        await lab.StartAsync(mode, ct);
+        await using (var later = await lab.ClientAsync(mode, false, ct))
+        {
+            // Let the surviving host attach and replay its compatibility buffer
+            // before the client tries to acquire any session.
+            await lab.CheckHostAsync(later, 1, ct);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => later.Resume(root, ct));
+            await Rejected(later);
+        }
+        await lab.StopAsync(true);
+        lab.CheckDisk(text, key, "test-key-two");
+        await lab.StartAsync("read", ct);
+        await using (var later = await lab.ClientAsync("read", false, ct))
+        {
+            await later.Resume(root, ct);
+            await lab.CheckHostAsync(later, 1, ct);
+            await Rejected(later);
+            CollectionAssert.AreEqual(NativeMessages(File.ReadLines(history).Select(l => JsonNode.Parse(l)!.AsObject())),
+                NativeMessages(later.Rows));
+        }
+        await lab.StopAsync(false);
+        Assert.HasCount(1, lab.Calls("session/new"));
+        Assert.HasCount(1, lab.Calls("session/resume"));
+        var calls = lab.Calls("session/prompt");
+        Assert.HasCount(keys ? 3 : 1, calls);
+        Assert.IsTrue(calls.All(c => c["params"]!["_meta"] is null));
+        if (keys)
+            CollectionAssert.AreEqual(new[] { key, key, "test-key-two" },
+                calls.Select(c => (string)c["params"]!["idempotencyKey"]!).ToArray());
+        lab.CheckDisk(text, key, "test-key-two");
+
+        Task Rejected(ProcessReader reader) => Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
+            reader.Rpc.SendRequestAsync("session/prompt", Keyed(root, key, text), ct));
     }
 }

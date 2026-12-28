@@ -234,6 +234,10 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         }
         var parameters = request.Params as JsonObject;
         var sessionId = UpdateMetadata.Text(parameters?["sessionId"]);
+        if (Ingress is not null && request.Method == AcpMethods.Agent.SessionNew &&
+            parameters?["_meta"] is JsonObject creation &&
+            creation.Remove(Hosts.NativeHostRead.Key, out var reservation))
+            return await CreateWithKeysAsync(request, parameters, creation, reservation, ct);
         if (request.Method == AcpMethods.Agent.SessionPrompt && sessionId is not null)
         {
             try
@@ -241,9 +245,11 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 if (nativeWrites is not null && Ingress?.IsKeyRoot(sessionId) == true)
                 {
                     await nativeWrites.Before(request.Sequence);
-                    if (Ingress.IsKeyedSubmission(request.Method, parameters))
+                    if (parameters!.ContainsKey("idempotencyKey"))
                         return await SubmitNativeKeyAsync(sessionId, request, ct);
                 }
+                if (Ingress is not null && parameters!.ContainsKey("idempotencyKey"))
+                    throw Conductor.NativeHistoryUnavailable();
                 return IsV2
                     ? await PromptAsync(Session(sessionId), sessionId, request, ct)
                     : await SendPromptAsync(sessionId, request, ct);

@@ -20,14 +20,15 @@ internal sealed record NativeProcessExperiment(string Adapter, string? Root, boo
         return mode switch
         {
             "read" or "continue" when !string.IsNullOrWhiteSpace(root) => new(adapter, root, mode == "continue", false),
-            "new" when root is null => new(adapter, null, false, false),
-            _ => throw new UsageException("Select read or continue with --native-test-root, or new without a root."),
+            "new" or "new-keys" when root is null => new(adapter, null, false, mode == "new-keys"),
+            _ => throw new UsageException("Select read or continue with --native-test-root, or new or new-keys without a root."),
         };
     }
 
     internal void ForwardToService(List<string> args)
     {
-        args.AddRange(["--native-test-mode", Root is null ? "new" : Continue ? "continue" : "read"]);
+        var mode = Keys ? "new-keys" : Root is null ? "new" : Continue ? "continue" : "read";
+        args.AddRange(["--native-test-mode", mode]);
         if (Root is not null) args.AddRange(["--native-test-root", Root]);
     }
 }

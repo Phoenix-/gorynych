@@ -42,7 +42,7 @@ public sealed partial class ClientV2FaceTests
                 DataDirectory = dir, ServiceId = "native-keys-live", AcpV2 = true, WriteV2JournalRecords = pass != 1,
                 Hosts = hosts, HostToken = InProcessHosts.Token, FollowNativeHistoryForTests = true,
                 NativeNewAdapterForTests = pass == 0 ? name : null, NativeHistoryRootForTests = pass == 0 ? null : root,
-                NativePromptKeysForTests = ingress,
+                NativePromptKeysForTests = true,
             }, [adapter]);
             hosts.Service = service;
             await using var first = await ConnectAsync(service, 2, ct, agent: name);

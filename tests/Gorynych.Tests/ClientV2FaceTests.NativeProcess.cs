@@ -28,10 +28,19 @@ public sealed partial class ClientV2FaceTests
 
         internal async Task CheckHostAsync(ProcessReader reader, int expected, CancellationToken ct)
         {
-            var status = await reader.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
-            if (service is not null) Assert.AreEqual(service.Id, (int?)status?["processId"]);
-            var agent = status!["agents"]!.AsArray().Single()!;
-            var host = agent["hosts"]!.AsArray().Single()!;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(20));
+            JsonNode status;
+            JsonArray attached;
+            while (true)
+            {
+                status = (await reader.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), timeout.Token))!;
+                attached = status["agents"]!.AsArray().Single()!["hosts"]!.AsArray();
+                if (attached.Count > 0) break;
+                await Task.Delay(50, timeout.Token);
+            }
+            if (service is not null) Assert.AreEqual(service.Id, (int?)status["processId"]);
+            var host = attached.Single()!;
             Assert.IsTrue((bool)host["current"]!);
             Assert.AreNotEqual((int?)status["processId"], (int?)host["processId"]);
             slot = (string)host["slot"]!;

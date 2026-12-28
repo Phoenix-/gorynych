@@ -50,7 +50,7 @@ public sealed class ConductorOptions
     internal bool ReplayNativeWorkForTests { get; init; }
     internal string? NativeNewAdapterForTests { get; init; }
     internal string? NativeContinueAdapterForTests { get; init; }
-    internal NativeIngress? NativePromptKeysForTests { get; init; }
+    internal bool NativePromptKeysForTests { get; init; }
     public int JournalMaxEntries { get; init; } = 5000;
     public long JournalMaxBytes { get; init; } = SessionJournal.DefaultMaxJournalBytes;
     internal bool WriteV2JournalRecords { get; init; } = SessionJournal.WriteV2RecordsByDefault;
@@ -1809,9 +1809,10 @@ public sealed partial class Conductor : IAsyncDisposable
                 };
                 var feed = new SessionFeed(id, journal)
                 {
-                    // An explicit reference read must not fall through to local
-                    // history, even if a checkpoint matches the old journal.
-                    NativeHistoryOnly = options.NativeHistoryRootForTests == id || nativeNewRoot == id,
+                    // During restart the host can replay before any client
+                    // selects a root. The entire isolated process must ignore
+                    // compatibility frames, including a previous creation.
+                    NativeHistoryOnly = NativeProcessForTests || SelectedNativeRoot(id),
                     Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
                     LastClientLeft = () => IdleFromNow(id),
                     ReplayClock = options.Time,
@@ -4027,8 +4028,8 @@ public sealed partial class Conductor : IAsyncDisposable
         // or acknowledge a key through the compatibility journal.
         if (feeds.TryGetValue(sessionId, out var selected) && selected.NativeHistoryOnly)
         {
-            if (!client.IsV2Bridge && idempotencyKey is not null && options.NativePromptKeysForTests is { } owner)
-                return await SendNativeKeyAsync(selected, client, request, idempotencyKey, owner, ct);
+            if (!client.IsV2Bridge && idempotencyKey is not null && options.NativePromptKeysForTests)
+                return await SendNativeKeyAsync(selected, client, request, idempotencyKey, ct);
             if (idempotencyKey is not null || client.IsV2Bridge && !NativeProcessForTests)
                 throw new JsonRpcException(JsonRpcException.InvalidParams, "Native input requires an unkeyed prompt on an allowed connection.");
             var insertion = new SessionFeed.V2Insertion();
@@ -4044,6 +4045,11 @@ public sealed partial class Conductor : IAsyncDisposable
             await InsertV2PromptAsync(client, request, null, insertion, ct);
             return new JsonObject { ["messageId"] = insertion.MessageId };
         }
+
+        // A restart can leave the old catalog row without a selected native
+        // feed. This isolated profile cannot claim an unknown key locally.
+        if (options.NativePromptKeysForTests)
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "No adapter-owned keys on this opening.");
 
         var key = PromptKeyDigest(idempotencyKey);
         var feed = Feed(sessionId);
@@ -5274,6 +5280,7 @@ public sealed partial class Conductor : IAsyncDisposable
     async Task<SessionUse> UseAsync(string sessionId, CancellationToken ct, string? requestedAgent = null,
         bool preferCurrentOwnerIfBlocked = false, SessionOpenTiming? timing = null, bool nativeStart = false)
     {
+        if (NativeProcessForTests && !SelectedNativeRoot(sessionId)) throw NativeHistoryUnavailable();
         var found = await FindAsync(sessionId, ct); // an unknown ID fails here, before a feed exists for it
         var feed = Feed(sessionId);
         timing?.Identify(feed, found.Agent);
@@ -5282,7 +5289,6 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             var record = await FindAsync(sessionId, ct);
             if (feed.Retired) throw NotFound(sessionId);
-            if (NativeProcessForTests && !feed.NativeHistoryOnly) throw NativeHistoryUnavailable();
             if (feed.NativeHistoryOnly && (!nativeStart || requestedAgent is not null && requestedAgent != record.Agent))
                 throw new JsonRpcException(JsonRpcException.InvalidParams, "This reader requires ACP v2 replay from the start.");
             using (timing?.Measure(OpenPhase.Queue))

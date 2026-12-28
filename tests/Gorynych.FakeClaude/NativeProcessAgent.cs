@@ -13,6 +13,7 @@ internal static class NativeProcessAgent
         var cwd = Path.Combine(directory, "workspace");
         var history = Path.Combine(directory, "source.jsonl");
         var calls = Path.Combine(directory, "calls.jsonl");
+        var receipts = new Dictionary<string, string>(StringComparer.Ordinal);
         async Task Pause(string point)
         {
             if (!File.Exists(Path.Combine(directory, point))) return;
@@ -69,7 +70,14 @@ internal static class NativeProcessAgent
                     Reply([]);
                     break;
                 case "session/prompt" when ((string?)parameters?["sessionId"] == root):
+                    var key = (string?)parameters!["idempotencyKey"];
+                    if (key is not null && receipts.TryGetValue(key, out var retained))
+                    {
+                        Reply(new JsonObject { ["messageId"] = retained });
+                        break;
+                    }
                     var id = Guid.NewGuid().ToString("N");
+                    if (key is not null) receipts[key] = id;
                     var input = new JsonObject
                     {
                         ["sessionUpdate"] = "user_message", ["messageId"] = id, ["content"] = parameters!["prompt"]!.DeepClone(),

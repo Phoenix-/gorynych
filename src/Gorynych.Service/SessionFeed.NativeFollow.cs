@@ -63,9 +63,14 @@ internal sealed partial class SessionFeed
             return Task.CompletedTask;
         // A disconnected last client cannot terminate a background child.
         // Leave the bounded pump on this route until its owner clears it.
+        var drain = reader.Active ? reader.Finished.Task : Task.CompletedTask;
+        // A pending replay or an owner with background work may retain
+        // the stream. Neither can extend the last active reader's grant.
+        if (stream.KeyOpening is not null && !stream.Readers.Values.Any(r => r.Active && !r.Client.Rpc.IsClosed))
+            drain = Task.WhenAll(drain, stream.RevokeKeysUnderGate());
         if (stream.Readers.Count == 0 && nativeBackground is null) stream.StopUnderGate(failed: false);
         else stream.SignalUnderGate();
-        return reader.Active ? reader.Finished.Task : Task.CompletedTask;
+        return drain;
     }
 
     // session/close must follow the actual foreground terminal on this
@@ -142,13 +147,13 @@ internal sealed partial class SessionFeed
         RegisterNativeAsync(client, new(this, link, epoch, start, result, created: false, work), first: true, ct);
 
     internal async Task AttachNewNativeAsync(ClientConnection client, HostLink link, NativeHostRead.NewStart start,
-        CancellationToken ct, Action<Func<Task>> afterAnswer, NativeIngress.NewKeys? keys)
+        CancellationToken ct, Action<Func<Task>> afterAnswer)
     {
         if (start.Link != link || start.Connection == Guid.Empty || start.Position < 0)
             throw Conductor.NativeHistoryUnavailable();
         var stream = new NativeStream(this, link, RouteEvidenceEpoch,
             new(start.Connection, SessionId, start.Position), new() { ["sessionId"] = SessionId }, created: true)
-            { Keys = keys };
+            { KeyOpening = start.KeyOpening };
         var reader = await RegisterNativeAsync(client, stream, first: true, ct);
         // No replay marker on session/new. Drain from index zero, including
         // notifications the host observed before we even knew the new ID.
@@ -210,7 +215,9 @@ internal sealed partial class SessionFeed
         internal bool GuardsInput;
         internal readonly HostLink Link = link;
         internal readonly bool Created = created;
-        internal NativeIngress.NewKeys? Keys { get; init; }
+        internal Guid? KeyOpening;
+        internal Task<bool>? KeyActivation;
+        internal CancellationToken Lifetime => lifetime.Token;
         internal NativeKeyWrites? KeyWrites;
         internal bool? Running;
         internal bool CanSnapshot;
@@ -234,10 +241,17 @@ internal sealed partial class SessionFeed
             Changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
+        internal Task RevokeKeysUnderGate()
+        {
+            if (KeyOpening is not { } opening) return Task.CompletedTask;
+            KeyOpening = null;
+            return NativeHostRead.RevokeKeysAsync(Link, opening);
+        }
+
         internal void StopUnderGate(bool failed)
         {
             if (feed.native != this) return;
-            if (Keys is not null) Keys.Active = false;
+            _ = RevokeKeysUnderGate();
             feed.native = null;
             _ = lifetime.CancelAsync();
             SignalUnderGate();
@@ -345,6 +359,29 @@ internal sealed partial class SessionFeed
         internal readonly ClientConnection Client = client;
         internal HostLink Link => stream.Link;
         internal bool Created => stream.Created;
+        internal Guid? KeyOpening
+        {
+            get
+            {
+                lock (feed.clientsGate)
+                    return Active && CurrentUnderGate && !stream.AwaitingCreator ? stream.KeyOpening : null;
+            }
+        }
+
+        internal async Task<JsonObject> RequestKeyWriteAsync(Guid opening, CancellationToken ct)
+        {
+            Task<bool> activation;
+            lock (feed.clientsGate)
+            {
+                if (KeyOpening != opening || stream.KeyActivation is not { } ready)
+                    throw Conductor.NativeHistoryUnavailable();
+                activation = ready;
+            }
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(stream.Lifetime, ct);
+            stop.CancelAfter(SendTimeout);
+            if (!await activation.WaitAsync(stop.Token)) throw Conductor.NativeHistoryUnavailable();
+            return await NativeHostRead.RequestKeyWriteAsync(Link, opening, InputCursor(), stop.Token);
+        }
 
         internal NativeIngress.Cursor InputCursor()
         {
@@ -425,7 +462,8 @@ internal sealed partial class SessionFeed
                 lock (feed.clientsGate)
                     if (CurrentUnderGate)
                     {
-                        if (stream.AwaitingCreator && stream.Keys is { } keys) keys.Active = true;
+                        if (stream.AwaitingCreator && stream.KeyOpening is { } opening)
+                            stream.KeyActivation = NativeHostRead.ActivateKeysAsync(Link, feed.SessionId, opening);
                         stream.AwaitingCreator = false;
                         Active = true;
                         feed.Attach(Client);

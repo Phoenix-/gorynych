@@ -20,6 +20,7 @@ public sealed partial class Conductor
         if (Interlocked.Exchange(ref nativeNewStarted, 1) != 0)
             throw new JsonRpcException(JsonRpcException.InvalidRequest, "This test host allows one creation.");
         var rpc = await host.OpenTargetAsync(null, ct);
+        NativeHostRead.NewStart? reserved = null;
         try
         {
             if (host.Links.FirstOrDefault(l => l.Rpc == rpc) is not { NativeRead: true } link ||
@@ -27,29 +28,45 @@ public sealed partial class Conductor
                 throw NativeHistoryUnavailable();
 
             openingNative = rpc;
-            var start = await NativeHostRead.BeforeNewAsync(link, ct);
             var keys = options.NativePromptKeysForTests;
-            if (keys is not null && (host.Name is not ("codex-acp" or "claude-acp") || !keys.CanBindNewKeys(start.Connection)))
-                throw NativeHistoryUnavailable();
+            if (keys && host.Name is not ("codex-acp" or "claude-acp")) throw NativeHistoryUnavailable();
+            var start = await NativeHostRead.BeforeNewAsync(link, ct, keys);
+            reserved = start;
+            if (start.KeyOpening is { } opening)
+                (request.Meta ??= new())[NativeHostRead.Key] = NativeHostRead.Creation(opening, start.Connection, start.Position);
             if (IsStopping(host.Name) || !host.IsSoleOpening(link)) throw NativeHistoryUnavailable();
             var response = await rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(
                 AcpMethods.Agent.SessionNew, request, ct);
+            if (keys)
+            {
+                if (response.Meta is not { } meta || !meta.Remove(NativeHostRead.Key, out var bound) ||
+                    NativeHostRead.Id(bound) != start.KeyOpening) throw NativeHistoryUnavailable();
+                if (meta.Count == 0) response.Meta = null;
+            }
             var id = response.SessionId;
             if (string.IsNullOrWhiteSpace(id) || removed.ContainsKey(id) || feeds.ContainsKey(id) ||
                 store.Get(id) is not null || !host.IsSoleOpening(link)) throw NativeHistoryUnavailable();
 
             nativeNewRoot = id;
             var feed = Feed(id);
-            if (!feed.NativeHistoryOnly || keys is not null && feed.Journal.HasLegacyInputFilesForTests() ||
+            if (!feed.NativeHistoryOnly || keys && feed.Journal.HasLegacyInputFilesForTests() ||
                 !host.MarkLiveFromOpen(id, rpc)) throw NativeHistoryUnavailable();
             // The new native root must survive draft cleanup even if a prompt
             // was dispatched and its reply was lost. Keep only the catalog.
             if (store.Update(id, host.Name, r => { r.Cwd = FolderPath.Normalize(request.Cwd); r.Draft = false; },
                     durable: true) is not { Deleted: false } record || record.Agent != host.Name)
                 throw NativeHistoryUnavailable();
-            await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer, keys?.PrepareNewKeys(start.Connection, id));
+            await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer);
             if (options.Answering is { } hold) await hold(id);
             return response;
+        }
+        catch
+        {
+            // An upstream session/new can succeed before a local veto or
+            // cancellation. Revoke by opening even if we never got the ID.
+            if (reserved?.KeyOpening is { } rejected)
+                await NativeHostRead.RevokeKeysAsync(reserved.Link, rejected);
+            throw;
         }
         finally
         {

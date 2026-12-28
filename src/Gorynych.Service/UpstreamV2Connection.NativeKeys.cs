@@ -5,39 +5,6 @@ using Gorynych.Service.Hosts;
 
 namespace Gorynych.Service;
 
-internal sealed partial class NativeIngress
-{
-    // Both sides of the test host must share this one claimed ingress.
-    // The stream's creation cursor comes from the actual host RPC.
-    internal sealed class NewKeys(string root)
-    {
-        internal readonly string Root = root;
-        internal volatile bool Active; // written only under the stream's clientsGate
-    }
-
-    NewKeys? newKeys;
-
-    internal bool CanBindNewKeys(Guid opening) =>
-        connection == opening && Volatile.Read(ref claimed) == 1 && Volatile.Read(ref newKeys) is null;
-
-    internal NewKeys PrepareNewKeys(Guid opening, string root)
-    {
-        var scope = new NewKeys(root);
-        if (!CanBindNewKeys(opening) || Interlocked.CompareExchange(ref newKeys, scope, null) is not null)
-            throw Conductor.NativeHistoryUnavailable();
-        return scope;
-    }
-
-    // Keep classifying attempts for this root even after revocation. A
-    // delayed request must never fall back to ordinary prompt processing.
-    internal bool IsKeyRoot(string root) => Volatile.Read(ref newKeys)?.Root == root;
-    internal bool OwnsNewKeys(string root) => Volatile.Read(ref newKeys) is { Active: true } scope && scope.Root == root;
-
-    internal bool IsKeyedSubmission(string method, JsonNode? parameters) =>
-        method == AcpMethods.Agent.SessionPrompt && parameters is JsonObject obj && obj.ContainsKey("idempotencyKey") &&
-        UpdateMetadata.Text(obj["sessionId"]) is { } root && IsKeyRoot(root);
-}
-
 internal sealed partial class UpstreamV2Connection
 {
     // The reader registers these before running handlers concurrently.
@@ -77,6 +44,24 @@ internal sealed partial class UpstreamV2Connection
 
     NativeWrites? nativeWrites;
 
+    async Task<JsonNode?> CreateWithKeysAsync(JsonRpcRequest request, JsonObject parameters,
+        JsonObject meta, JsonNode? value, CancellationToken ct)
+    {
+        if (!IsV2 || Ingress is not { } ingress || parameters.ContainsKey("sessionId") || !openSessions.IsEmpty)
+            throw Conductor.NativeHistoryUnavailable();
+        var opening = NativeHostRead.BeginCreation(ingress, value);
+        if (meta.Count == 0) parameters.Remove("_meta");
+        UpstreamV2Projection.UpgradeMcpServers(parameters);
+        var result = await upstream.SendRequestAsync(AcpMethods.Agent.SessionNew, parameters, ct);
+        if (result is not JsonObject obj || UpdateMetadata.Text(obj["sessionId"]) is not { Length: > 0 } id ||
+            !openSessions.TryAdd(id, 0) || !ingress.BindNewKeys(opening, id))
+            throw Conductor.NativeHistoryUnavailable();
+        // Only this projection can bind the host reservation to a real
+        // session/new. Never trust a field supplied by the adapter.
+        (obj["_meta"] ??= new JsonObject())[NativeHostRead.Key] = opening.ToString("D");
+        return OpenResult(obj, id, request);
+    }
+
     async Task<JsonNode?> SubmitNativeKeyAsync(string sessionId, JsonRpcRequest request, CancellationToken ct)
     {
         if (!IsV2 || Ingress is not { } ingress || request.Params is not JsonObject { Count: 4 } parameters ||
@@ -89,7 +74,7 @@ internal sealed partial class UpstreamV2Connection
         // A hit can return only the previous ID. Do not start a local
         // foreground exchange or publish the caller's proposed content.
         var response = await upstream.StartForwardRequestAsync(AcpMethods.Agent.SessionPrompt, parameters,
-            () => openSessions.ContainsKey(sessionId) && ingress.OwnsNewKeys(sessionId) && ingress.Covers(after),
+            () => openSessions.ContainsKey(sessionId) && ingress.CanWriteKey(after),
             ct, canWithdraw: () => !local.IsClosed);
         PromptWritten(sessionId, request.Sequence);
         return await response;
