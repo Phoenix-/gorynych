@@ -346,6 +346,10 @@ internal sealed partial class SessionFeed
                     NativeTranscript.Frame row;
                     lock (feed.clientsGate) row = stream.Frames[Next++];
                     await WriteAsync(row, ct);
+                    // The initial history is already on the wire. This
+                    // child's first update belongs to the live suffix, so
+                    // its replay for this one reader is empty.
+                    if (row.LiveChild is { } child) await WriteAsync(NativeTranscript.Frame.ReplayEnd(child), ct);
                 }
                 ct.ThrowIfCancellationRequested();
                 if (!Current()) throw Conductor.NativeHistoryUnavailable();

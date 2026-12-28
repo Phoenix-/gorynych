@@ -66,9 +66,9 @@ internal sealed partial class NativeTranscript
             }
             else
             {
-                // Live discovery needs a separate admission path. A later
-                // reader must never invent a marker for an unknown child.
-                if (!history || child == root) throw Conductor.NativeHistoryUnavailable();
+                // The parent is already known. Even after its marker, a
+                // child announced before the reply needs its own real marker.
+                if (child == root) throw Conductor.NativeHistoryUnavailable();
                 parents.Add(child, session);
             }
             if (!history && row["state"] is { } state)

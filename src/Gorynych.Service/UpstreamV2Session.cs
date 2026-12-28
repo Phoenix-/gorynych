@@ -199,7 +199,16 @@ internal sealed class UpstreamV2Session
         lock (gate) replayComplete = false;
     }
 
-    bool nativeFollow, previousFollow;
+    bool nativeFollow, previousFollow, nativeReply;
+    internal bool ReplayingChildren { get { lock (gate) return replay is not null && !nativeReply; } }
+
+    // Runs on the upstream wire reader before it can process another
+    // notification. EndReplay can run later on the request continuation.
+    internal void NativeReplayAnswered()
+    {
+        lock (gate) nativeReply = true;
+    }
+
     public bool NativeFollow { get { lock (gate) return nativeFollow; } }
 
     public Task BeginReplay(bool follow = false)
@@ -210,6 +219,7 @@ internal sealed class UpstreamV2Session
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "This session is already replaying.");
             previousFollow = nativeFollow;
             nativeFollow = follow;
+            nativeReply = false;
             updates = new UpstreamV2Updates();
             replayComplete = false;
             chunked.Clear();

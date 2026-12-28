@@ -8,12 +8,20 @@ namespace Gorynych.Service;
 // the opening. Nothing from a partly validated pull is published.
 internal sealed partial class NativeTranscript(string root, bool follow, bool created = false, bool work = false)
 {
-    internal sealed record Frame(string Session, string Kind, JsonObject Value);
+    internal sealed record Frame(string Session, string Kind, JsonObject Value)
+    {
+        // A child first seen after the upstream resume has no upstream
+        // replay. Only a client currently replaying needs a marker for it.
+        internal string? LiveChild { get; init; }
+
+        internal static Frame ReplayEnd(string id) =>
+            new(id, "replay_complete", new() { ["sessionUpdate"] = "replay_complete" });
+    }
     readonly bool includeWork = work && follow && !created;
     readonly bool isNew = created;
     readonly HashSet<string> marked = new(StringComparer.Ordinal);
     readonly Dictionary<string, string> parents = new(StringComparer.Ordinal);
-    bool hasState;
+    bool hasState, opened;
     long bytes;
     int count;
 
@@ -21,8 +29,10 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
     {
         // Every marker has a known, distinct session. Children can finish
         // earlier or later than their parent, including an empty replay.
+        if (opened) return;
         if (!isNew && (marked.Count != parents.Count + 1 || !hasState))
             throw Conductor.NativeHistoryUnavailable();
+        opened = true;
     }
 
     internal Frame? Project(NativeSessionUpdate item)
@@ -36,7 +46,8 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
             row["_meta"] is not (null or JsonObject) || SubagentRouting.SessionOf(row) is not null || kind is null)
             throw Conductor.NativeHistoryUnavailable();
 
-        bool complete = isNew || marked.Contains(session);
+        bool complete = isNew || opened || marked.Contains(session);
+        string? liveChild = null;
         if (item.History)
         {
             if (complete) throw Conductor.NativeHistoryUnavailable();
@@ -59,6 +70,8 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
         {
             if (!follow) throw Conductor.NativeHistoryUnavailable();
             if (kind == "cursor_update") return null;
+            if (opened && SubagentRouting.Announcement(row) is { } child && !parents.ContainsKey(child))
+                liveChild = child;
             if (kind != "notice") ValidatePatch(session, kind, row, history: false);
         }
 
@@ -68,7 +81,7 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
         if (follow && (++count > NativeIngress.FollowMaxRows ||
             (bytes += Encoding.UTF8.GetByteCount(visible.ToJsonString())) > NativeIngress.FollowMaxBytes))
             throw Conductor.NativeHistoryUnavailable();
-        return new(session, kind, visible);
+        return new(session, kind, visible) { LiveChild = liveChild };
     }
 
     void CheckState(JsonObject row, bool child)
@@ -90,6 +103,7 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
         var clear = new HashSet<Control>();
         var hasContent = new HashSet<(string, Entity)>();
         var markers = new Dictionary<string, Frame>(StringComparer.Ordinal);
+        var announced = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < frames.Length; i++)
         {
             var (session, kind, row) = frames[i];
@@ -106,10 +120,30 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
                 case "available_commands_update":
                     current[key] = (i, row);
                     break;
-                case "subagent_update" when !markers.ContainsKey(session):
-                    yield return frames[i];
-                    break;
                 case "subagent_update":
+                    var child = key.Child!;
+                    var first = announced.Add(child);
+                    if (!markers.ContainsKey(session))
+                    {
+                        yield return frames[i];
+                        break;
+                    }
+                    if (first)
+                    {
+                        // This association was current on its parent. The
+                        // joining client needs it before any child traffic,
+                        // but its mirrored state belongs after replay.
+                        var association = row.DeepClone().AsObject();
+                        association.Remove("state");
+                        yield return new(session, kind, association);
+                        if (frames[i].LiveChild is not null) markers.Add(child, Frame.ReplayEnd(child));
+                        if (!row.ContainsKey("state")) break;
+                        row = new JsonObject
+                        {
+                            ["sessionUpdate"] = kind, ["sessionId"] = child, ["state"] = row["state"]?.DeepClone(),
+                        };
+                    }
+                    goto case "session_info_update";
                 case "session_info_update":
                 case "usage_update":
                     if (!current.TryGetValue(key, out var previous)) previous = (i, new());
@@ -144,10 +178,9 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
                     break;
             }
         }
-        // A newly created session has no upstream replay. All other
-        // markers, including each child's, were required at the reply.
-        if (markers.Count == 0)
-            yield return new(root, "replay_complete", new() { ["sessionUpdate"] = "replay_complete" });
+        // A newly created root has no upstream replay. Every session
+        // announced during the native resume still requires its own marker.
+        if (markers.Count == 0) yield return Frame.ReplayEnd(root);
         foreach (var marker in markers.Values) yield return marker;
         foreach (var (key, entry) in current.OrderBy(e => e.Value.Order))
         {
