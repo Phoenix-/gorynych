@@ -3,8 +3,8 @@ using Gorynych.Acp.Hosting;
 
 namespace Gorynych.Service.Hosts;
 
-/// <summary>Pull on the private host link. Only the consumer advances the cursor,
-/// after accepting the entire batch. A lost response changes no host state.</summary>
+/// <summary>Pull on the private host link. Only the consumer advances a durable
+/// checkpoint. A paged opening is transient and must restart on a lost page.</summary>
 internal static partial class NativeHostRead
 {
     internal const string Key = "gorynych/nativeRead";
@@ -62,6 +62,13 @@ internal static partial class NativeHostRead
                 request["position"] is not JsonValue value || !value.TryGetValue<long>(out var position) ||
                 position < 0) return new();
             after = new(connection, root, position);
+        }
+        if (request.ContainsKey("discardOpening"))
+        {
+            if (after is { } start && request.Count == 4 && request["discardOpening"] is JsonValue flag &&
+                flag.TryGetValue<bool>(out var discard) && discard)
+                ingress.DiscardOpening(start);
+            return new();
         }
         NativeIngress.Page? page = null;
         if (request["follow"] is JsonValue follow && follow.TryGetValue<bool>(out var on) && on)

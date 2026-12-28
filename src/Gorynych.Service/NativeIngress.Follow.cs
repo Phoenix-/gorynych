@@ -11,10 +11,19 @@ internal sealed partial class NativeIngress
 
     sealed class Opening(Cursor start)
     {
+        internal readonly Cursor Start = start;
         internal Cursor Next = start;
         internal readonly Queue<(long Position, Entry Row)> Rows = [];
         internal long Bytes;
         internal long? Reply;
+    }
+
+    // A failed reader may release only its own unread pages. The original
+    // start stays stable across page advances, unlike the next read cursor.
+    internal void DiscardOpening(Cursor start)
+    {
+        lock (gate)
+            if (opening?.Start == start) opening = null;
     }
 
     // Only the ordered upstream reader sees this instant. Later live rows

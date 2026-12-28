@@ -34,6 +34,26 @@ internal static partial class NativeHostRead
     static JsonRpcException Unavailable() => new(JsonRpcException.InternalError,
         "The native session stream is incomplete. Reopen from the start.");
 
+    // Only after a failed open, with no route, turn or feed lock held.
+    // The host may already be gone. The next open or forget also drops
+    // the bounded page queue, so cleanup cannot decide the RPC outcome.
+    internal static async Task DiscardOpeningAsync(HostLink link, NativeIngress.Cursor start)
+    {
+        if (link.Rpc.IsClosed) return;
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        try
+        {
+            var request = new JsonObject
+            {
+                ["root"] = start.Root, ["connection"] = start.Connection.ToString("D"),
+                ["position"] = start.Position, ["discardOpening"] = true,
+            };
+            await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostState,
+                Envelope(request), limit.Token).WaitAsync(limit.Token);
+        }
+        catch (Exception e) when (e is IOException or JsonRpcException or OperationCanceledException or ObjectDisposedException) { }
+    }
+
     internal static async Task<(NativeIngress.Batch Batch, long Through)> PageAsync(HostLink link,
         NativeIngress.Cursor after, long? through, CancellationToken ct)
     {

@@ -28,6 +28,7 @@ public sealed partial class Conductor
         await host.AwaitHostOfAsync(record, ct);
         bool follow = options.FollowNativeHistoryForTests;
         SessionFeed.NativeReader? reader = null;
+        (HostLink Link, NativeIngress.Cursor Start)? opening = null;
         (JsonObject Answer, List<JsonObject> Rows, Func<bool> Current)? once = null;
         using (timing.Measure(SessionOpenTiming.Phase.Queue)) await feed.OpenGate.WaitAsync(ct);
         try
@@ -40,7 +41,11 @@ public sealed partial class Conductor
                 finally { feed.TurnGate.Release(); }
             }
         }
-        finally { feed.OpenGate.Release(); }
+        finally
+        {
+            feed.OpenGate.Release();
+            if (opening is { } rejected) await NativeHostRead.DiscardOpeningAsync(rejected.Link, rejected.Start);
+        }
 
         // Do not hold an open, turn or routing lock across downstream I/O.
         timing.FirstHistory = "native replay from start";
@@ -69,12 +74,14 @@ public sealed partial class Conductor
                 var opened = await SendOpenRequestAsync(host, rpc, AcpMethods.Agent.SessionLoad,
                     AcpJson.ToNode(load), ct, null, timing) as JsonObject ?? throw NativeHistoryUnavailable();
                 var start = TakeNativeHistoryStart(root, opened);
+                if (follow) opening = (link, start);
                 if (!host.ApplyOpenState(root, rpc, () =>
                     feed.RouteEvidenceEpoch == epoch && host.MarkLiveFromOpen(root, rpc)) || !Ready())
                     throw NativeHistoryUnavailable();
                 if (follow)
                 {
                     reader = await feed.StartNativeAsync(client, link, epoch, start, opened, options.ReplayNativeWorkForTests, ct);
+                    opening = null;
                     return;
                 }
                 bool Current() => host.OnCurrentRoute(root, link.Rpc,

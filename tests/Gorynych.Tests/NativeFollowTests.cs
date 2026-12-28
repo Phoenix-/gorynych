@@ -107,6 +107,38 @@ public sealed class NativeFollowTests
     }
 
     [TestMethod]
+    public void ReleasingARejectedOpeningCannotEvictANewerReplayOrTheLiveRing()
+    {
+        var stream = new NativeIngress(4, 1024);
+        stream.BeginReplay("root", out var obsolete, follow: true);
+        stream.Append(Frame(-1));
+        var accepted = stream.BeginReplay("root", out var start, follow: true);
+        for (int i = 0; i < 600; i++) stream.Append(Frame(i));
+        Assert.IsTrue(stream.SealFollowReply(start!.Value));
+        accepted();
+        var first = stream.Follow(start.Value);
+        Assert.HasCount(256, first.Batch.Updates);
+        void Discard(NativeIngress.Cursor cursor) => NativeHostRead.Reply(stream, cursor.Root, new()
+        {
+            ["root"] = cursor.Root, ["connection"] = cursor.Connection.ToString("D"),
+            ["position"] = cursor.Position, ["discardOpening"] = true,
+        });
+
+        Discard(obsolete!.Value);
+        Discard(start.Value with { Connection = Guid.NewGuid() });
+        Discard(start.Value with { Root = "other" });
+        Discard(first.Batch.Next);
+        var second = stream.Follow(first.Batch.Next, first.Through);
+        Assert.HasCount(256, second.Batch.Updates);
+        Discard(start.Value);
+        Discard(start.Value);
+        Assert.IsTrue(stream.Follow(second.Batch.Next, first.Through).Batch.Gap);
+        var ring = stream.Read("root", start.Value with { Position = first.Through - 1 });
+        Assert.IsFalse(ring.Gap);
+        Assert.AreEqual("599", (string?)ring.Updates.Single().Update["messageId"]);
+    }
+
+    [TestMethod]
     public void TheOldWindowCanNeverClaimANewConnection()
     {
         var first = new NativeIngress(8, 1024);

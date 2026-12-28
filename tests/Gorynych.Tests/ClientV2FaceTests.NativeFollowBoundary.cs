@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Gorynych.Acp.JsonRpc;
+using Gorynych.Service;
 using Gorynych.Service.Hosts;
 
 namespace Gorynych.Tests;
@@ -121,5 +122,32 @@ public sealed partial class ClientV2FaceTests
         await lab.ActiveAsync(1, ct);
         NativeHistoryCase.Exact(first, lab.Script.Source(2));
         Assert.AreEqual(0, lab.Sends);
+    }
+
+    [TestMethod]
+    public async Task NativeFollowRejectingTheFirstPageReleasesUnreadHistory()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = limit.Token;
+        await using var lab = new FollowLab(ring: 4);
+        var rows = lab.Script.Source(1);
+        // An unsupported first frame, then over two more pages. The live
+        // ring is far too short to supply a page from this position.
+        rows.InsertRange(0, Enumerable.Range(0, 800).Select(index => new JsonObject
+        {
+            ["sessionUpdate"] = index == 0 ? "tool_call_update" : "agent_message",
+            ["toolCallId"] = "tool", ["messageId"] = $"a{index}",
+        }));
+        lab.History = _ => rows;
+        await using var first = await ConnectAsync(lab.Service, 2, ct);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => FollowLab.Open(first, ct));
+        Assert.IsEmpty(first.RoutedRows);
+        Assert.IsEmpty(lab.Feed.Clients());
+        var (connection, end) = lab.Ingress.Boundary();
+        var cursor = new NativeIngress.Cursor(connection, Session, end - rows.Count + 256);
+        Assert.IsTrue(lab.Ingress.Follow(cursor, end).Batch.Gap, "Rejected history was still pinned after page one.");
+        lab.History = lab.Script.Source;
+        await FollowLab.Open(first, ct);
+        NativeHistoryCase.Exact(first, lab.Script.Source(2));
     }
 }

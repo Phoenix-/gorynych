@@ -386,6 +386,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         }
         catch
         {
+            if (follow && after is { } start) Ingress!.DiscardOpening(start);
             if (opening) ForgetSession(sessionId);
             throw;
         }
