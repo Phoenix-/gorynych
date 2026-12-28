@@ -27,11 +27,19 @@ internal sealed partial class SessionFeed
         PendingJournalRepair = new(prior, actual);
     }
 
-    internal HostJournalCheckpoint CheckpointForRestart()
+    internal HostJournalCheckpoint CheckpointForRestart(HostJournalCheckpoint? previous)
     {
         // An unsuccessful or as yet unattempted recovery must never bless the suspect file.
         if (PendingJournalRepair is { } pending) return pending.Prior;
-        try { return Journal.Checkpoint(Interlocked.Read(ref invalidThrough)); }
+        try
+        {
+            var next = Journal.Checkpoint(Interlocked.Read(ref invalidThrough), previous);
+            // Without a position advance there is no evidence for a new file.
+            // Keep the last known boundary so the next open detects the loss.
+            if (previous is not null && next.Position <= previous.Position && next.FileDigest != previous.FileDigest)
+                return previous;
+            return next;
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             ServiceLog.Warn($"{SessionId}: could not checkpoint the journal ({e.GetType().Name})");
@@ -50,8 +58,7 @@ internal sealed partial class SessionFeed
     }
 
     internal async Task RebuildJournalAsync(JournalRepair repair, (List<JsonObject> Rows, string Digest) plan,
-        DateTimeOffset now,
-        Func<bool> current, Func<HostJournalCheckpoint, bool> save, CancellationToken ct)
+        DateTimeOffset now, Func<bool> current, Func<HostJournalCheckpoint, bool> save, CancellationToken ct)
     {
         await gate.WaitAsync(ct, "RebuildJournal");
         try

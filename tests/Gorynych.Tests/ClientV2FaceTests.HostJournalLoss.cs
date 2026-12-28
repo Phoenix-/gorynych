@@ -84,6 +84,8 @@ public sealed partial class ClientV2FaceTests
                         }
                 }
                 await Emit("""{"sessionUpdate":"replay_complete"}""");
+                if (id == Session && check?.Mode == "late-error" && resumes == 1)
+                    throw new JsonRpcException(-32001, "Unavailable source");
                 return new JsonObject();
             }
             if (req.Method != "session/prompt") throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);

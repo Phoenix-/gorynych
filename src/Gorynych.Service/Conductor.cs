@@ -7470,7 +7470,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 var hostOf = openIn.TryGetValue(feed.SessionId, out var link) ? link.HostId : left is null ? null : record.HostOf;
                 var hostSlot = link is not null ? link.Slot : left is null ? null : record.HostSlot;
                 var checkpoint = options.VerifyHostJournalForTests && seen is not null
-                    ? feed.CheckpointForRestart() : record.JournalCheckpoint;
+                    ? feed.CheckpointForRestart(record.JournalCheckpoint) : record.JournalCheckpoint;
                 if (record.JournalCheckpoint != checkpoint || record.HostSeen != seen || !SameList(record.OtherHostSeen, others) ||
                     !SameList(record.HostPrompts, left) || record.HostOf != hostOf || record.HostSlot != hostSlot)
                     store.Update(feed.SessionId, record.Agent, r =>

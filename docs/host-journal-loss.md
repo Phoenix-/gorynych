@@ -119,13 +119,13 @@ second digest for plain text. Its size is independent of the number of
 messages except for the integer widths. It stores no message contents or
 per-message ID mapping.
 
-On the first use of a feed the file digest checks the exact cache copy. A match permits normal replay,
-including legitimate gaps between journaled and taken host numbers. A
-missing or changed file blocks progressive output, fallback to cached text,
-positive client positions and ordinary prompt dispatch. The host still gets
-the SQLite receipt. Rewinding that stream could repeat work. A legacy
-receipt with no independent checkpoint leaves the session unavailable in
-this mode.
+On the first use of a feed the file digest checks the exact cache copy.
+A match permits normal replay, including legitimate gaps between journaled
+and taken host numbers. A missing or changed file blocks progressive output,
+fallback to cached text, positive client positions and ordinary prompt
+dispatch. The host still gets the SQLite receipt. Rewinding that stream
+could repeat work. A legacy receipt with no independent checkpoint leaves
+the session unavailable in this mode.
 
 When a reader opens the session from the beginning, the experiment requests
 a full ACP v2 replay from the adapter. A second reader waits for the same
@@ -134,29 +134,36 @@ the role, the exact text of each message and the IDs of user messages.
 Following [ACP v2 session setup](https://agentclientprotocol.com/protocol/v2/session-setup),
 assistant IDs delimit the chunks in each read and may change between reads.
 The saved prefix must match even when the adapter has more messages.
-A repeated ID, reordered pair of identical prompts, different text,
-incomplete prefix, unsupported work or overflow causes refusal before
-any replay text or completion marker. A matching prefix only proves
-agreement with the saved text. The adapter may itself retain less than
-the original activity.
+A repeated ID, changed user ID, reordered pair of identical prompts,
+different text, inserted synthetic reply, incomplete prefix, unsupported
+work or overflow causes refusal before any replay text or completion
+marker. This holds even when the adapter sends its marker and then
+fails the resume RPC. A new explicit read can still succeed. A matching
+prefix only proves agreement with the saved text. The adapter may itself
+retain less than the original activity.
 
 After checking that the route, primary bytes and idle state still permit
 replacement, the conductor rebuilds from that replay alone. It uses the
 journal's normal atomic replacement and backup mechanism. The first new
 position exceeds both the saved position and the observed file end.
 The service verifies the rebuilt text and saves the new checkpoint and
-host receipts in one SQLite transaction before admitting readers. JSONL and SQLite have separate
-commit points. If SQLite aborts or skips the row, the service refuses
-the read. On restart the old checkpoint still detects a mismatch, even
-if the file replacement succeeded. The experiment keeps the harness's
-native data untouched and never invokes prompt or Steer to rebuild.
+host receipts in one SQLite transaction before admitting readers. JSONL
+and SQLite have separate commit points. If SQLite aborts or skips the row,
+the service refuses the read. On restart the old checkpoint still detects
+a mismatch, even if the file replacement succeeded.
+
+If the file changes again before a later shutdown without a position
+advance, the previous checkpoint stays in force. This covers a rollback
+and a same-length edit with the old timestamp. Recovery never rewrites a
+native transcript or submits a prompt or Steer.
 
 ### Replay outcomes
 
 `HostJournalVerifiedRecovery` uses the same damage and reader orders as
 the baseline, with the checkpoint enabled before the first stop. Both
 adapter routes use scripted ACP responses (`codex-acp` and `claude-acp`). No model runs.
-All 144 matrix cases and 102 additional cases passed in Release.
+The Release checks include 144 matrix cases, 122 boundary cases and three
+independent checkpoint tests.
 
 | Cases per adapter route, both journal writers | v2 readers from the beginning | v1 readers at saved marks |
 | --- | --- | --- |
@@ -185,8 +192,37 @@ issue. The link test inspects the messages delivered to the consumer,
 without assuming any GUI behaviour.
 
 ```powershell
-dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~HostJournalVerifiedRecovery|FullyQualifiedName~HostJournalRecoveryBoundary' --report-trx
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~HostJournalVerifiedRecovery|FullyQualifiedName~HostJournalRecoveryBoundary|FullyQualifiedName~HostJournalCheckpointTests' --report-trx
 ```
+
+### Cost of the checkpoint
+
+A local Release microbenchmark used four synthetic primary files with
+alternating user and assistant messages, unique IDs and one ASCII text
+chunk per row. It timed `HostFileDigest()` on a fresh journal and
+`Checkpoint(0)` and `Checkpoint(0, previous)` on a loaded journal.
+The table gives the median of seven runs after a warm-up, with cached OS
+reads. The allocations are per operation on the calling thread, measured
+with `GC.GetAllocatedBytesForCurrentThread`. They exclude fixture creation,
+RPC, SQLite and whole-process startup.
+
+| Rows | Text per row | JSONL bytes | Check file | Save first proof | Recheck unchanged | Allocated on first save, before → after streaming |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 8 KiB | 1,069,911 | 1.06 ms | 5.27 ms | 1.08 ms | 8.69 → 3.61 MiB |
+| 2,048 | 512 B | 1,392,560 | 1.45 ms | 38.17 ms | 1.45 ms | 18.42 → 12.53 MiB |
+| 320 | 64 KiB | 21,025,015 | 23.18 ms | 60.35 ms | 23.15 ms | 161.89 → 61.50 MiB |
+| 4,096 | 5 KiB | 21,660,592 | 23.82 ms | 56.27 ms | 25.26 ms | 180.87 → 79.06 MiB |
+
+Streaming the compact JSON for each message preserves the ordered digest
+from `920a0b8` on all four generated files. The [unit test](../tests/Gorynych.Tests/HostJournalCheckpointTests.cs)
+also checks an empty response, escaping, non-ASCII text and a surrogate pair spanning
+a 4,096-character split. Reuse requires matching file bytes, position and
+retired range with no trim or gap. It avoids parsing the text again on a
+loaded journal and allocated about 0.01 MiB per repeat. Hashing still reads
+the whole file. These figures are local costs for synthetic inputs and
+depend on the runtime, file cache and machine load.
+
+### Limits
 
 The experiment assumes SQLite survived independently, the previous stop
 recorded a valid boundary and the primary was quiescent at that stop.
@@ -194,5 +230,13 @@ It does not detect coordinated rollback of both stores, prove durability
 on prompt acknowledgement or establish completeness for tools, children,
 Steer, background tasks or another writer changing the file during normal
 operation. Reading and hashing the whole file adds work on shutdown and
-first open. Rollout would also need a way to establish the first checkpoint
-for existing sessions, guard unclean stops and handle old clients.
+first use. Rollout would also need to accommodate unclean stops and clients
+that cannot reset an old position automatically.
+
+For a legacy receipt, even a successful full adapter replay says nothing
+about the largest local mark issued before the loss. Hashing whatever
+JSONL survived the upgrade could certify a damaged copy. A useful next
+control is to open the adapter history from the beginning for a v2 reader
+without rewriting that file or accepting old numeric marks. Test it
+with a healthy file, a rolled-back one and no file at all. Keep any
+existing key receipts with their original owner.

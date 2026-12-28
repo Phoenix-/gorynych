@@ -11,9 +11,9 @@ public sealed partial class ClientV2FaceTests
     {
         foreach (var adapter in new[] { "codex-acp", "claude-acp" })
         foreach (var versioned in new[] { false, true })
-        foreach (var mode in new[] { "empty", "prefix", "changed", "duplicate", "reordered", "thought", "dropped", "limit", "bytes",
+        foreach (var mode in new[] { "empty", "prefix", "changed", "new-user-id", "synthetic", "late-error", "duplicate", "reordered", "thought", "dropped", "limit", "bytes",
             "legacy", "busy", "background", "concurrent", "raced", "sqlite", "ignored",
-            "renewed", "extended", "continue", "twice", "ahead", "background-late", "v1-first", "v2-first", "link-refused" })
+            "renewed", "extended", "continue", "twice", "ahead", "edit-before-stop", "rollback-before-stop", "background-late", "v1-first", "v2-first", "link-refused" })
             yield return [adapter, versioned, mode];
         yield return ["codex-acp", false, "shadow"];
         yield return ["claude-acp", false, "shadow"];
@@ -46,7 +46,8 @@ public sealed partial class ClientV2FaceTests
                 entered.TrySetResult();
                 await finish.Task.WaitAsync(ct);
             }
-            await user(mode is "duplicate" or "reordered" ? 1 : 2);
+            if (mode == "synthetic") await reply(9);
+            await user(mode is "duplicate" or "reordered" ? 1 : mode == "new-user-id" ? 9 : 2);
             if (mode == "changed")
                 await emit("""{"sessionUpdate":"agent_message_chunk","messageId":"answer-2","content":{"type":"text","text":"Reply"}}""");
             else if (mode == "renewed")
@@ -74,7 +75,8 @@ public sealed partial class ClientV2FaceTests
             var prior = service.Store.Get(Session)!.JournalCheckpoint;
             var original = File.ReadAllBytes(path);
             Assert.IsTrue(SessionJournal.TryParsePosition(oldMark, out var old));
-            if (mode is "empty" or "prefix" or "changed" or "duplicate" or "reordered" or "thought" or "dropped" or "bytes" or "legacy")
+            if (mode is "empty" or "prefix" or "changed" or "new-user-id" or "synthetic" or "duplicate" or
+                "reordered" or "thought" or "dropped" or "bytes" or "legacy")
             {
                 await using var rejected = await ConnectAsync(service, 2, ct);
                 Assert.AreEqual("refused", await ReadHostReplay(rejected, null, ct));
@@ -87,6 +89,21 @@ public sealed partial class ClientV2FaceTests
                 Assert.IsNotNull(feed.PendingJournalRepair);
                 Assert.AreEqual(prior, service.Store.Get(Session)!.JournalCheckpoint);
                 CollectionAssert.AreEqual(original, File.ReadAllBytes(path));
+                return;
+            }
+
+            if (mode == "late-error")
+            {
+                // All messages and even the marker arrived, but the upstream
+                // resume itself failed. A new explicit read can still succeed.
+                await using var aborted = await ConnectAsync(service, 2, ct);
+                Assert.AreEqual("refused", await ReadHostReplay(aborted, null, ct));
+                Assert.IsNotNull(feed.PendingJournalRepair);
+                Assert.AreEqual(prior, service.Store.Get(Session)!.JournalCheckpoint);
+                CollectionAssert.AreEqual(original, File.ReadAllBytes(path));
+                await using var recovered = await ConnectAsync(service, 2, ct);
+                Assert.AreEqual("full", HostReplayResult(recovered, await ReadHostReplay(recovered, null, ct), expected));
+                Assert.AreEqual(2, resumes());
                 return;
             }
 
@@ -195,19 +212,32 @@ public sealed partial class ClientV2FaceTests
                 await ReconnectAsync(service, start, hosts, agent, path, original, expected, fresh!, resumes, ct);
                 return;
             }
+            var changedBeforeStop = mode is "edit-before-stop" or "rollback-before-stop";
+            if (mode == "edit-before-stop")
+            {
+                var time = File.GetLastWriteTimeUtc(path);
+                var content = File.ReadAllBytes(path);
+                var index = content.AsSpan().IndexOf("reply"u8);
+                Assert.IsTrue(index >= 0);
+                content[index] = (byte)'R';
+                File.WriteAllBytes(path, content);
+                File.SetLastWriteTimeUtc(path, time);
+            }
+            if (mode == "rollback-before-stop") File.WriteAllBytes(path, original);
             await HostTests.RestartAsync(service);
             await HostTests.GoneAsync(service, null, hosts);
             if (mode == "twice") File.WriteAllBytes(path, original);
             await using var next = start();
             await LinkHarness.Until(() => next.Agent(agent).IsLive("still-open"), "second reconnect").WaitAsync(ct);
-            Assert.AreEqual(failedWrite || mode == "twice", next.Feed(Session).PendingJournalRepair is not null);
+            var lostAgain = mode == "twice" || changedBeforeStop;
+            Assert.AreEqual(failedWrite || lostAgain, next.Feed(Session).PendingJournalRepair is not null);
             await using var stale = await ConnectAsync(next, 1, ct, agent: agent);
             Assert.AreEqual("refused", await ReadHostReplay(stale, oldMark, ct));
             Assert.AreEqual(1, resumes());
             await using var reader = await ConnectAsync(next, 2, ct);
             Assert.AreEqual("full", HostReplayResult(reader, await ReadHostReplay(reader, null, ct), expected), HostText(reader.Rows));
 
-            if (mode == "twice") Assert.IsTrue(SessionJournal.TryParsePosition(fresh, out floor));
+            if (lostAgain) Assert.IsTrue(SessionJournal.TryParsePosition(fresh, out floor));
             Assert.AreEqual(floor, next.Store.Get(Session)!.JournalCheckpoint!.InvalidThrough);
             Assert.IsGreaterThan(floor, next.Feed(Session).Journal.LastPosition);
             if (mode == "ahead")
@@ -215,7 +245,7 @@ public sealed partial class ClientV2FaceTests
                 await using var oldFile = await ConnectAsync(next, 1, ct, agent: agent);
                 Assert.AreEqual("refused", await ReadHostReplay(oldFile, SessionJournal.FormatPosition(floor), ct));
             }
-            Assert.AreEqual(failedWrite || mode == "twice" ? 2 : 1, resumes());
+            Assert.AreEqual(failedWrite || lostAgain ? 2 : 1, resumes());
             if (fresh is not null)
             {
                 await using var tail = await ConnectAsync(next, 1, ct, agent: agent);
@@ -232,7 +262,7 @@ public sealed partial class ClientV2FaceTests
                 }
                 else
                 {
-                    Assert.AreEqual(mode == "twice" ? "refused" : fresh, await ReadHostReplay(tail, fresh, ct));
+                    Assert.AreEqual(lostAgain ? "refused" : fresh, await ReadHostReplay(tail, fresh, ct));
                     Assert.AreEqual("", HostText(tail.Rows));
                 }
             }
