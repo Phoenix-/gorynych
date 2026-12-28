@@ -3964,6 +3964,11 @@ public sealed partial class Conductor : IAsyncDisposable
     internal async Task<JsonNode?> PromptV2Async(ClientConnection client, JsonRpcRequest request, string sessionId,
         string? idempotencyKey, CancellationToken ct)
     {
+        // A read-only native subscription grants no authority to allocate,
+        // refresh or acknowledge a key through the compatibility journal.
+        if (feeds.TryGetValue(sessionId, out var selected) && selected.NativeHistoryOnly)
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "This native history subscription is read-only.");
+
         if (idempotencyKey is null)
         {
             var insertion = new SessionFeed.V2Insertion();

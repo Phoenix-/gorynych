@@ -220,4 +220,48 @@ public sealed partial class ClientV2FaceTests
         NativeHistoryCase.Exact(b, history);
         Assert.IsFalse(File.Exists(lab.Journal));
     }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task NativeFollowRejectsInputBeforeReservingOrRefreshingAServiceReceipt(bool retained)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new FollowLab();
+        const string oldKey = "retained-key";
+        var sidecar = lab.Journal + ".prompt-receipts.json";
+        byte[]? original = null;
+        string? known = null;
+        if (retained)
+        {
+            var key = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(oldKey)));
+            var prior = new SessionJournal(lab.Journal, 5000);
+            var at = DateTimeOffset.UtcNow.AddMinutes(-2);
+            known = prior.ReservePromptReceipt(key, at).MessageId;
+            prior.UpdatePromptReceipt(key, known, at, SessionJournal.PromptReceiptState.Handed);
+            original = File.ReadAllBytes(sidecar);
+        }
+
+        await using var wire = await ConnectAsync(lab.Service, 2, ct);
+        await FollowLab.Open(wire, ct);
+        await lab.ActiveAsync(1, ct);
+        for (int pass = 0; pass < 2; pass++)
+        {
+            foreach (var request in new[] { Keyed(Session, oldKey, "work"), Keyed(Session, "fresh", "work"), Prompt("work") })
+            {
+                var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
+                    wire.Rpc.SendRequestAsync("session/prompt", request, ct));
+                Assert.AreEqual(pass == 0 ? JsonRpcException.InvalidParams : -32002, error.Code);
+                if (original is null) Assert.IsFalse(File.Exists(sidecar));
+                else CollectionAssert.AreEqual(original, File.ReadAllBytes(sidecar));
+                Assert.IsFalse(File.Exists(lab.Journal));
+            }
+            Assert.AreEqual(known, lab.Service.LookupPromptReceipt(Session, oldKey));
+            Assert.IsNull(lab.Service.LookupPromptReceipt(Session, "fresh"));
+            if (pass == 0) await FollowLab.Close(wire, ct);
+        }
+        Assert.IsFalse(wire.Rpc.IsClosed);
+        NativeHistoryCase.Exact(wire, lab.Script.Source(1));
+    }
 }
