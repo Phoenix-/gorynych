@@ -14,6 +14,27 @@ public sealed class UpstreamAirTasksTests
     const string Session = "shared-air";
 
     [TestMethod]
+    public async Task HostedOmpKeepsObservedJobsUntilTheLastTerminalUpdate()
+    {
+        var adapter = Adapter("omp");
+        var hosts = new InProcessHosts(_ => adapter);
+        await using var service = hosts.Conductor(TestDirs.New(), adapter); hosts.Service = service;
+        Add(service, "omp");
+        await using var client = await TestClient.ConnectAsync(service, agent: "omp");
+        await Load(client);
+        Assert.IsNull(Known(service));
+        await Send(adapter.Current!, Spawn("shell-opaque", "shell", null));
+        await Send(adapter.Current!, Spawn("omp-job-worker", "task", null));
+        await LinkHarness.Until(() => Known(service) == 2, "two jobs");
+        Assert.IsFalse(service.Feed(Session).AgentTurnRunning);
+        await Send(adapter.Current!, State("shell-opaque", "completed"));
+        await LinkHarness.Until(() => Known(service) == 1, "one job");
+        await Send(adapter.Current!, State("omp-job-worker", "failed"));
+        await LinkHarness.Until(() => Known(service) == 0 && !service.Feed(Session).HasBackgroundWork, "released");
+        Assert.IsFalse(service.Feed(Session).AgentTurnRunning);
+    }
+
+    [TestMethod]
     public void ClaudeAutonomousTurnIsAThirdKindOfActivityNotBackgroundWork()
     {
         var reducer = new UpstreamAirTasks("claude-acp");

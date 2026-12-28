@@ -129,6 +129,20 @@ successful output reached the next request in an active turn or the next
 explicit prompt while idle. The failing hook's stderr marker was absent.
 Auxiliary requests for suggestions or titles do not prove result consumption.
 
+### OMP background jobs
+
+Gorynych advertises JetBrains Air v1 `asyncTasks` to OMP. The
+[OMP patch](https://github.com/can1357/oh-my-pi/pull/23912) reports owned jobs
+while running, held for group delivery or awaiting delivery to the session.
+Passive jobs also keep a detached session loaded. A terminal event releases
+only its corresponding hold. Live events give no complete baseline on reconnect.
+
+This observation does not authorize model calls. OMP normally holds the run
+open for waking jobs. An explicit `wait()` inside an open prompt is covered
+by foreground use. A result arriving after the prompt returns follows OMP's
+existing delivery rules.
+
+
 ### OMP prompt boundary
 
 OMP 19.6.1 at `e9f058d0dc`, 22 December 2026. A source build ran the real
