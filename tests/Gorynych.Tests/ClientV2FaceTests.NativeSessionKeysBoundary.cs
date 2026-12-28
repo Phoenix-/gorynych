@@ -104,6 +104,83 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    [DataRow("codex-acp", true)]
+    [DataRow("codex-acp", false)]
+    [DataRow("claude-acp", true)]
+    [DataRow("claude-acp", false)]
+    public async Task NativeSessionKeysWithdrawOnePendingAttemptWithoutGuessingTheSharedOutcome(string adapter, bool inserted)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(adapter, keys: true);
+        await using var first = await lab.Connect(ct);
+        await using var second = await lab.Connect(ct);
+        await lab.Create(first, ct);
+        await lab.Active(1, ct);
+        await FollowLab.Open(second, ct);
+        await lab.Active(2, ct);
+
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var withdrawn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new ConcurrentQueue<int>();
+        lab.Answer = async (count, token) =>
+        {
+            using var registration = token.Register(() =>
+            {
+                cancelled.Enqueue(count);
+                withdrawn.TrySetResult();
+            });
+            if (count == 1) arrived.TrySetResult();
+            await finish.Task.WaitAsync(ct);
+            if (!inserted) throw new JsonRpcException(JsonRpcException.RequestCancelled, "withdrawn before insertion");
+            return new JsonObject { ["messageId"] = "shared" };
+        };
+        // ForwardRequestAsync sends $/cancel_request on withdrawal and
+        // still reads the actual response. Keep both client RPCs open.
+        using var withdraw = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var attempt = first.Rpc.ForwardRequestAsync("session/prompt", Keyed(Session, "shared-key", "the same"),
+            () => true, withdraw.Token);
+        await arrived.Task.WaitAsync(ct);
+        var retry = NativeKeySend(second, "shared-key", ct);
+        try
+        {
+            await LinkHarness.Until(() => lab.Calls.Count == 2, "pending retry").WaitAsync(ct);
+            if (inserted)
+            {
+                await lab.State("running");
+                await lab.Message("user_message", "shared", "the same");
+                await LinkHarness.Until(() => second.Rows.Any(r => (string?)r["messageId"] == "shared"),
+                    "echo before withdrawal").WaitAsync(ct);
+            }
+            withdraw.Cancel();
+            await withdrawn.Task.WaitAsync(ct);
+            Assert.IsFalse(attempt.IsCompleted);
+            Assert.IsFalse(retry.IsCompleted);
+        }
+        finally { finish.TrySetResult(); }
+
+        if (inserted)
+        {
+            Assert.AreEqual("shared", (string?)(await attempt)?["messageId"]);
+            Assert.AreEqual("shared", await retry);
+            await lab.State("idle");
+        }
+        else
+        {
+            foreach (var task in new Task[] { attempt, retry })
+                Assert.AreEqual(JsonRpcException.RequestCancelled, (await Assert.ThrowsExactlyAsync<JsonRpcException>(() => task)).Code);
+        }
+        await FollowLab.Close(first, ct);
+        await FollowLab.Close(second, ct);
+        CollectionAssert.AreEqual(new[] { 1 }, cancelled.ToArray());
+        Assert.AreEqual(2, lab.Calls.Count);
+        foreach (var client in new[] { first, second })
+            Assert.AreEqual(inserted ? 1 : 0, client.Rows.Count(r => (string?)r["messageId"] == "shared"));
+        lab.NoJournal();
+    }
+
+    [TestMethod]
     [DataRow("forgotten", false)]
     [DataRow("overflow", false)]
     [DataRow("other", false)]
