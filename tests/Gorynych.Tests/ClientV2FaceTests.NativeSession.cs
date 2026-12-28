@@ -20,13 +20,15 @@ public sealed partial class ClientV2FaceTests
         internal readonly string Journal;
         internal JsonRpcConnection? Source;
         internal Func<CancellationToken, Task>? BeforeNew;
+        internal Func<Task>? History;
         internal Func<int, CancellationToken, Task<JsonNode?>>? Answer;
         internal int New, Resumes;
         internal AgentHost Host => Service.Agent(Name);
         internal SessionFeed Feed => Service.Feed(Session);
         internal HostLink Route => Host.RouteOf(Session)!;
 
-        internal NativeSessionLab(string name = "codex-acp", int ring = 128, Func<string, Task>? answering = null)
+        internal NativeSessionLab(string name = "codex-acp", int ring = 128, Func<string, Task>? answering = null,
+            string? existing = null, bool work = true)
         {
             Name = name;
             Ingress = new NativeIngress(ring, 128 * 1024);
@@ -44,6 +46,7 @@ public sealed partial class ClientV2FaceTests
                     case "session/close": return new JsonObject();
                     case "session/resume":
                         Interlocked.Increment(ref Resumes);
+                        if (History is { } history) await history();
                         await Emit(new JsonObject { ["sessionUpdate"] = "replay_complete" });
                         await State("idle");
                         return new JsonObject();
@@ -59,14 +62,18 @@ public sealed partial class ClientV2FaceTests
             Service = new Conductor(new ConductorOptions
             {
                 DataDirectory = Dir, ServiceId = "native-new", AcpV2 = true, Hosts = Hosts, HostToken = InProcessHosts.Token,
-                NativeNewAdapterForTests = name, FollowNativeHistoryForTests = true, Answering = answering,
+                NativeNewAdapterForTests = existing is null ? name : null, FollowNativeHistoryForTests = true, Answering = answering,
+                NativeHistoryRootForTests = existing is null ? null : Session, NativeContinueAdapterForTests = existing,
+                ReplayNativeWorkForTests = existing is not null && work,
             }, [adapter]);
             Hosts.Service = Service;
+            if (existing is not null)
+                Service.Store.Update(Session, name, r => { r.Draft = false; r.Cwd = Dir; }, durable: true);
         }
 
-        internal Task Emit(JsonObject row) => Source!.SendNotificationAsync("session/update", new JsonObject
+        internal Task Emit(JsonObject row, string target = Session) => Source!.SendNotificationAsync("session/update", new JsonObject
         {
-            ["sessionId"] = Session, ["update"] = row,
+            ["sessionId"] = target, ["update"] = row,
         });
 
         internal Task State(string state) => Emit(new JsonObject
@@ -175,19 +182,25 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
-    [DataRow("refused")]
-    [DataRow("empty")]
-    [DataRow("injected")]
-    [DataRow("lost")]
-    [DataRow("route")]
-    public async Task NativeSessionEchoWithoutAnAdapterReplyNeverAcknowledgesOrResends(string outcome)
+    [DataRow("refused", false)]
+    [DataRow("refused", true)]
+    [DataRow("empty", false)]
+    [DataRow("empty", true)]
+    [DataRow("injected", false)]
+    [DataRow("injected", true)]
+    [DataRow("lost", false)]
+    [DataRow("lost", true)]
+    [DataRow("route", false)]
+    [DataRow("route", true)]
+    public async Task NativeSessionEchoWithoutAnAdapterReplyNeverAcknowledgesOrResends(string outcome, bool resumed)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = limit.Token;
-        await using var lab = new NativeSessionLab();
+        await using var lab = new NativeSessionLab(existing: resumed ? "codex-acp" : null);
         await using var first = await lab.Connect(ct);
         await using var watcher = await lab.Connect(ct);
-        await lab.Create(first, ct);
+        if (resumed) await FollowLab.Open(first, ct);
+        else await lab.Create(first, ct);
         await FollowLab.Open(watcher, ct);
         await lab.Active(2, ct);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -226,22 +239,26 @@ public sealed partial class ClientV2FaceTests
         if (outcome == "refused") Assert.AreEqual(-32001, ((JsonRpcException)error).Code);
         if (outcome == "route") await lab.State("idle");
         Assert.AreEqual(1, lab.Calls.Count);
-        Assert.AreEqual(0, lab.Resumes);
+        Assert.AreEqual(resumed ? 1 : 0, lab.Resumes);
         lab.NoJournal();
     }
 
     [TestMethod]
-    [DataRow("cancel")]
-    [DataRow("reopen")]
-    [DataRow("disconnect")]
-    public async Task NativeSessionQueuedPromptRequiresTheSameReaderAndOpeningAtDispatch(string mode)
+    [DataRow("cancel", false)]
+    [DataRow("cancel", true)]
+    [DataRow("reopen", false)]
+    [DataRow("reopen", true)]
+    [DataRow("disconnect", false)]
+    [DataRow("disconnect", true)]
+    public async Task NativeSessionQueuedPromptRequiresTheSameReaderAndOpeningAtDispatch(string mode, bool resumed)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = limit.Token;
-        await using var lab = new NativeSessionLab();
+        await using var lab = new NativeSessionLab(existing: resumed ? "codex-acp" : null);
         await using var first = await lab.Connect(ct);
         await using var watcher = await lab.Connect(ct);
-        await lab.Create(first, ct);
+        if (resumed) await FollowLab.Open(first, ct);
+        else await lab.Create(first, ct);
         await FollowLab.Open(watcher, ct);
         await lab.Active(2, ct);
         await lab.Feed.ForwardGate.WaitAsync(ct);
@@ -317,16 +334,19 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
-    [DataRow("disconnect")]
-    [DataRow("cancel")]
-    public async Task NativeSessionDispatchOutlivesTheSenderAndKeepsTheActualResult(string outcome)
+    [DataRow("disconnect", false)]
+    [DataRow("disconnect", true)]
+    [DataRow("cancel", false)]
+    [DataRow("cancel", true)]
+    public async Task NativeSessionDispatchOutlivesTheSenderAndKeepsTheActualResult(string outcome, bool resumed)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = limit.Token;
-        await using var lab = new NativeSessionLab();
+        await using var lab = new NativeSessionLab(existing: resumed ? "codex-acp" : null);
         await using var first = await lab.Connect(ct);
         await using var watcher = await lab.Connect(ct);
-        await lab.Create(first, ct);
+        if (resumed) await FollowLab.Open(first, ct);
+        else await lab.Create(first, ct);
         await FollowLab.Open(watcher, ct);
         await lab.Active(2, ct);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -389,16 +409,19 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task NativeSessionCloseAfterAckCannotUseThePriorIdle(bool senderCloses)
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public async Task NativeSessionCloseAfterAckCannotUseThePriorIdle(bool senderCloses, bool resumed)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = limit.Token;
-        await using var lab = new NativeSessionLab();
+        await using var lab = new NativeSessionLab(existing: resumed ? "codex-acp" : null);
         await using var sender = await lab.Connect(ct);
         await using var watcher = await lab.Connect(ct);
-        await lab.Create(sender, ct);
+        if (resumed) await FollowLab.Open(sender, ct);
+        else await lab.Create(sender, ct);
         await FollowLab.Open(watcher, ct);
         await lab.Active(2, ct);
         var closingReader = senderCloses ? sender : watcher;

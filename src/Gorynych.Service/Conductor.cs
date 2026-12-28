@@ -48,6 +48,7 @@ public sealed class ConductorOptions
     internal bool FollowNativeHistoryForTests { get; init; }
     internal bool ReplayNativeWorkForTests { get; init; }
     internal string? NativeNewAdapterForTests { get; init; }
+    internal string? NativeContinueAdapterForTests { get; init; }
     public int JournalMaxEntries { get; init; } = 5000;
     public long JournalMaxBytes { get; init; } = SessionJournal.DefaultMaxJournalBytes;
     internal bool WriteV2JournalRecords { get; init; } = SessionJournal.WriteV2RecordsByDefault;
@@ -3987,8 +3988,8 @@ public sealed partial class Conductor : IAsyncDisposable
         // or acknowledge a key through the compatibility journal.
         if (feeds.TryGetValue(sessionId, out var selected) && selected.NativeHistoryOnly)
         {
-            if (idempotencyKey is not null || nativeNewRoot != sessionId || client.IsV2Bridge)
-                throw new JsonRpcException(JsonRpcException.InvalidParams, "This native history subscription is read-only.");
+            if (idempotencyKey is not null || client.IsV2Bridge)
+                throw new JsonRpcException(JsonRpcException.InvalidParams, "Native input requires a direct unkeyed prompt.");
             var insertion = new SessionFeed.V2Insertion();
             var turn = SendNativePromptAsync(selected, client, request, insertion, ct);
             await AwaitV2InsertionAsync(client, turn, insertion);

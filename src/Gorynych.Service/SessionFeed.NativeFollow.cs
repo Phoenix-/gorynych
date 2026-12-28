@@ -12,12 +12,16 @@ internal sealed partial class SessionFeed
     // reader holds only an index and never delays a peer or a host pull.
     NativeStream? native; // membership, frames and offsets under clientsGate
 
-    internal bool HasNativeSubscription(ClientConnection client, HostLink link, bool requireCreated = false)
+    internal bool HasNativeSubscription(ClientConnection client, HostLink link) =>
+        ActiveNativeReader(client)?.Link == link;
+
+    // Capture the exact reader before waiting for a turn. Closing and
+    // resuming on the same pair of RPCs creates a different subscription.
+    internal NativeReader? ActiveNativeReader(ClientConnection client)
     {
         lock (clientsGate)
-            return native is { } stream && (!requireCreated || stream.Created) && stream.Link == link && stream.CurrentUnderGate &&
-                stream.Readers.TryGetValue(client, out var reader) && reader.Active &&
-                !client.IsClosingV2(SessionId) && !client.Rpc.IsClosed;
+            return native?.Readers.GetValueOrDefault(client) is { Active: true } reader &&
+                reader.CurrentUnderGate && !client.IsClosingV2(SessionId) ? reader : null;
     }
 
     internal Task CancelNativeAsync(ClientConnection client, string origin)
@@ -301,6 +305,9 @@ internal sealed partial class SessionFeed
     internal sealed class NativeReader(SessionFeed feed, NativeStream stream, ClientConnection client)
     {
         internal readonly ClientConnection Client = client;
+        internal HostLink Link => stream.Link;
+        internal bool Created => stream.Created;
+        internal Task RefreshAsync(CancellationToken ct) => stream.RefreshAsync(ct);
         internal readonly TaskCompletionSource Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal bool Active, LiteralReplay, Paused;
         internal int Next;

@@ -65,11 +65,19 @@ public sealed partial class Conductor
             string.IsNullOrWhiteSpace(text) || text.TrimStart().StartsWith('/'))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Expected one plain text block.");
 
+        var sender = feed.ActiveNativeReader(client) ?? throw NativeHistoryUnavailable();
+        string? adapter = sender.Created && nativeNewRoot == root ? options.NativeNewAdapterForTests :
+            !sender.Created && options.NativeHistoryRootForTests == root && options.ReplayNativeWorkForTests &&
+            options.NativeNewAdapterForTests is null ? options.NativeContinueAdapterForTests : null;
+        if (adapter is null)
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "This native history subscription is read-only.");
+
         var cancelled = client.PromptCancellation(root, request.Sequence);
         using var use = await UseAsync(root, ct, nativeStart: true);
         var host = HostOf(use.Record);
-        if (use.Feed != feed || use.Record.Agent != options.NativeNewAdapterForTests ||
-            host.RouteOf(root) is not { NativeRead: true } link || !feed.HasNativeSubscription(client, link, requireCreated: true))
+        var link = sender.Link;
+        if (use.Feed != feed || use.Record.Agent != adapter || !link.NativeRead ||
+            !UpstreamV2Projection.ReportsPromptAcceptance(link.Info.Meta) || host.RouteOf(root) != link)
             throw NativeHistoryUnavailable();
 
         // This token pairs a host frame with an in-flight call. It never
@@ -81,11 +89,14 @@ public sealed partial class Conductor
             ["prompt"] = request.Params!["prompt"]!.DeepClone(),
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = attempt },
         };
-        bool Withdrawn() => cancelled() || Draining || !feed.HasNativeSubscription(client, link, requireCreated: true);
+        bool Withdrawn() => cancelled() || Draining || feed.ActiveNativeReader(client) != sender;
         var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await feed.TurnGate.WaitAsync(ct);
         try
         {
+            // A resumed reader may have waited behind a different client's
+            // turn. Detect a gap in its source before submitting new work.
+            if (!sender.Created && !Withdrawn()) await sender.RefreshAsync(ct);
             if (Withdrawn()) throw new JsonRpcException(JsonRpcException.RequestCancelled, "No active submission.");
             var pending = new SessionFeed.AdapterPrompt(attempt, link, insertion) { NativeTurn = ended.Task };
             feed.PendingAdapterPrompt = pending;
