@@ -28,6 +28,10 @@ have a dedicated `NativeIngress`. The client connects over ACP v2.
 | That shared existing root and `ReplayNativeWorkForTests` | Also replay tools, terminals, compactions, images and declared child sessions. Still read-only. |
 | `NativeNewAdapterForTests` and `FollowNativeHistoryForTests` | One creation in an isolated conductor. Plain unkeyed text input is allowed on the created opening. |
 
+The separate [prompt key experiment](native-session-keys.md) additionally
+requires the dedicated in-process host's own `NativePromptKeysForTests`
+source. It is limited to the opening created by `session/new`.
+
 The two selectors are mutually exclusive for creation. A later opening, even
 on the same RPC, cannot inherit permission from a previous `session/new`.
 No setting is written to a real service or an agent.
@@ -157,7 +161,7 @@ text or arrives before the response. Equal text has no role in this association.
   Closing a reader waits for the dispatched turn and refreshes the stream
   before accepting idle. The previous idle can still be visible after the
   response to a new prompt. Deliver the terminal to the closing reader.
-* Reject a keyed submission before lookup, reservation or refresh on this path.
+* By default, reject a keyed submission before lookup, reservation or refresh.
   Preserve old receipts even if the visible transcript uses different IDs.
   Commands, Steer, application mail and other content types are outside the
   experiment.
