@@ -181,9 +181,61 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    [DataRow("agent_message")]
+    [DataRow("user_message")]
+    [DataRow("agent_thought")]
+    public async Task NativeFollowLiveChunkCanStartAMessageButReplayMustInitializeIt(string kind)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new FollowLab();
+        await using var first = await ConnectAsync(lab.Service, 2, ct);
+        await using var next = await ConnectAsync(lab.Service, 2, ct);
+        await FollowLab.Open(first, ct);
+        await lab.ActiveAsync(1, ct);
+        var original = first.Rows.ToArray();
+        JsonObject Chunk(string text) => new()
+        {
+            ["sessionUpdate"] = kind + "_chunk", ["messageId"] = "new-id",
+            ["content"] = new JsonObject { ["type"] = "text", ["text"] = text },
+        };
+        var firstChunk = Chunk("first");
+        var secondChunk = Chunk("second");
+        await lab.EmitAsync(firstChunk);
+        await lab.EmitAsync(secondChunk);
+        await LinkHarness.Until(() => first.Rows.Count == original.Length + 2, "chunk-first live input").WaitAsync(ct);
+        NativeHistoryCase.Exact(first, [..original, firstChunk, secondChunk]);
+        await FollowLab.Open(next, ct);
+        var header = new JsonObject { ["sessionUpdate"] = kind, ["messageId"] = "new-id", ["content"] = new JsonArray() };
+        NativeHistoryCase.Exact(next,
+            [..original.Take(6), header, firstChunk, secondChunk, ..original.Skip(6)]);
+        Assert.AreEqual(1, lab.Resumes);
+        Assert.IsFalse(File.Exists(lab.Journal));
+    }
+
+    [TestMethod]
+    public async Task NativeFollowStillRejectsHistoricalChunksWithoutAReset()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new FollowLab();
+        lab.History = n =>
+        {
+            var rows = lab.Script.Source(n);
+            rows.RemoveAt(1);
+            return rows;
+        };
+        await using var reader = await ConnectAsync(lab.Service, 2, ct);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => FollowLab.Open(reader, ct));
+        Assert.IsEmpty(reader.Rows);
+        Assert.IsEmpty(lab.Feed.Clients());
+        Assert.IsFalse(File.Exists(lab.Journal));
+    }
+
+    [TestMethod]
     [DataRow("reopened")]
     [DataRow("lost")]
-    [DataRow("orphan")]
+    [DataRow("missing-id")]
     [DataRow("gap")]
     [DataRow("duplicate-marker")]
     public async Task NativeFollowBreaksTheSubscriptionOnLossOfProof(string mode)
@@ -206,8 +258,8 @@ public sealed partial class ClientV2FaceTests
                 lab.Host.MarkLive(Session, route.Rpc);
                 Assert.AreSame(route, lab.Route);
                 break;
-            case "orphan":
-                lab.Ingress.Append(new(Session, null, FollowRow("""{"sessionUpdate":"agent_message_chunk","messageId":"no-header","content":{"type":"text","text":"missing"}}""")));
+            case "missing-id":
+                lab.Ingress.Append(new(Session, null, FollowRow("""{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"missing"}}""")));
                 break;
             case "duplicate-marker": lab.Ingress.Append(new(Session, null, new() { ["sessionUpdate"] = "replay_complete" })); break;
             default: lab.Ingress.Forget(Session); break;

@@ -35,7 +35,7 @@ internal sealed class NativeTranscript(string root, bool follow, bool created = 
             // An asynchronous usage sample from an earlier opening cannot
             // describe history. This reader also offers no fork operations.
             if (kind is "usage_update" or "cursor_update") return null;
-            ValidateText(kind, row);
+            ValidateText(kind, row, history: true);
         }
         else if (!marked)
         {
@@ -54,7 +54,7 @@ internal sealed class NativeTranscript(string root, bool follow, bool created = 
         {
             if (!follow) throw Conductor.NativeHistoryUnavailable();
             if (kind == "cursor_update") return null;
-            if (kind != "notice") ValidateText(kind, row);
+            if (kind != "notice") ValidateText(kind, row, history: false);
         }
 
         var visible = V2ClientProjection.Update(item, history: false) ?? throw Conductor.NativeHistoryUnavailable();
@@ -66,7 +66,7 @@ internal sealed class NativeTranscript(string root, bool follow, bool created = 
         return new(kind, visible);
     }
 
-    void ValidateText(string kind, JsonObject row)
+    void ValidateText(string kind, JsonObject row, bool history)
     {
         if (kind is not ("user_message" or "agent_message" or "agent_thought" or
             "user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk") ||
@@ -76,7 +76,9 @@ internal sealed class NativeTranscript(string root, bool follow, bool created = 
         // continue a header that was on the other side of replay_complete.
         if (kind.EndsWith("_chunk", StringComparison.Ordinal))
         {
-            if (!initialized.Contains((kind[..^"_chunk".Length], id)) || !TextBlock(row["content"]))
+            // A new live message can begin with a chunk. A replay from
+            // start must establish content for that ID before appending.
+            if (history && !initialized.Contains((kind[..^"_chunk".Length], id)) || !TextBlock(row["content"]))
                 throw Conductor.NativeHistoryUnavailable();
         }
         else if (row.TryGetPropertyValue("content", out var content))
@@ -85,7 +87,7 @@ internal sealed class NativeTranscript(string root, bool follow, bool created = 
             // clears it, just as an empty replacement does.
             if (content is not null && (content is not JsonArray blocks || !blocks.All(TextBlock)))
                 throw Conductor.NativeHistoryUnavailable();
-            initialized.Add((kind, id));
+            if (history) initialized.Add((kind, id));
         }
 
         static bool TextBlock(JsonNode? block) => block is JsonObject obj &&
@@ -99,6 +101,7 @@ internal sealed class NativeTranscript(string root, bool follow, bool created = 
     {
         var current = new Dictionary<string, (int Order, JsonObject Row)>();
         var clear = new HashSet<string>();
+        var hasContent = new HashSet<(string Kind, string Id)>();
         JsonObject? marker = null;
         for (int i = 0; i < frames.Length; i++)
         {
@@ -136,6 +139,20 @@ internal sealed class NativeTranscript(string root, bool follow, bool created = 
                     current[kind] = (i, previous.Row);
                     break;
                 default:
+                    // A joining reader gets replay semantics even for rows
+                    // that originally arrived live. Clear only when no
+                    // earlier content under this kind and ID started it.
+                    var id = (string)row["messageId"]!;
+                    if (kind.EndsWith("_chunk", StringComparison.Ordinal))
+                    {
+                        var message = kind[..^"_chunk".Length];
+                        if (hasContent.Add((message, id)))
+                            yield return new JsonObject
+                            {
+                                ["sessionUpdate"] = message, ["messageId"] = id, ["content"] = new JsonArray(),
+                            };
+                    }
+                    else if (row.ContainsKey("content")) hasContent.Add((kind, id));
                     yield return row;
                     break;
             }
