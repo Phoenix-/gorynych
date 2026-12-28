@@ -2028,10 +2028,12 @@ The rest is on the **host pipe**, `<pipe>.hosts`, made like the service's
    `_meta["gorynych/host"] = {hostId, link, reattached: true}`, so the agent is initialized once.
 3. A host that comes back (`reattached`) is asked `_gorynych/host_state`: the sessions open in
    its agent, the prompts running there (with the host's number for each, `turn`, and the client's
-   `gorynych/promptId`), the sessions it keeps updates for, how many of the agent's questions are
-   open, and its last number. `sessionStates` maps its open session IDs to the configuration last
-   reported by the agent (`configOptions`, `modes`, `models`), including successful setting
-   responses and configuration notifications. A field that is missing counts as empty.
+   `gorynych/promptId`), the sessions with retained frames (`buffered`), how many of the
+   agent's questions are open, and its last number. A host may also report checks for
+   unloaded sessions after full eviction (below). Neither list reopens a session.
+   `sessionStates` maps open session IDs
+   to the configuration last reported by the agent (`configOptions`, `modes`, `models`), including
+   successful setting responses and configuration notifications. A missing field counts as empty.
 4. The conductor **takes the running turns back**: each holds its session as a turn of its own
    would, so a new prompt waits for it, a client that resumes the session is told it is running
    (`gorynych/turn`, its ID in `gorynych/prompts`), and its end is marked when the host reports it.
@@ -2039,9 +2041,33 @@ The rest is on the **host pipe**, `<pipe>.hosts`, made like the service's
    the newest of this host's numbers in the session's journal. The host sends what it kept after
    each cursor, then a `_gorynych/host_state {sessionStates}` notification with the current
    configuration, then the agent's open questions again under new IDs, and answers
-   `{replayed, trimmed}`; from then on it sends everything to this conductor. `trimmed` lists the
-   sessions it had let go of updates for that the journal lacks (it keeps the latest 16384 session
-   notifications, 32 MB at most): their journal is marked trimmed, as one over its bound is.
+   `{replayed, trimmed}`. From then on it sends everything to this conductor. The host retains
+   up to 16384 notifications within a 32 MB budget. `trimmed` lists sessions whose last eviction
+   is newer than the supplied cursor. A missing cursor counts as zero. Reconnecting cannot
+   clear an existing gap marker.
+
+**Idle unload and complete eviction.** After a successful close a session can disappear
+from both `sessions` and `buffered` even though its host still knows the last evicted
+sequence. Omitting its cursor would mark a gap on every restart. A receipt alone cannot
+show that the file survived the restart.
+
+A supporting host advertises `unloadDigest: true` in the private `_meta["gorynych/host"]`
+of its initialize result. At idle unload the conductor can add `{through, sha256}` under
+that key on `session/close`. The host strips the key before forwarding. `through` is the
+last sequence taken for this session on that host. `sha256` is the uppercase hex SHA-256
+of one byte (1 for ordinary prefix retention, otherwise 0) followed by the primary
+journal as rendered from the loaded rows, including the UTF-8 preamble and final LF.
+The host keeps the pair in memory only after success and forgets it on reopen or delete.
+
+If the entire buffer for the session has since been evicted through exactly that number,
+`_gorynych/host_state` reports the pair under `_meta["gorynych/host"].unloaded[sessionId]`.
+The conductor supplies that cursor only with a matching host receipt and matching
+primary bytes and retention state under the journal lease. Pending report recovery
+still takes priority. A missing check, a changed or inaccessible file, or either
+older peer leaves the ordinary gap decision in place. The host checks for further
+eviction when replay starts. The comparison covers the handoff of this local file.
+It cannot establish native completeness, recover a damaged journal or protect
+against modifications after the check.
 
 The configuration snapshot is sent under the host's send gate, after replay and before live
 notifications can follow it. The conductor restores it before the replay response completes
