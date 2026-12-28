@@ -85,7 +85,8 @@ internal sealed partial class SessionFeed
             lock (clientsGate)
             {
                 if (!reader.CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
-                if (stream.Running != true && reader.Next == stream.Frames.Count)
+                if (stream.Running != true && reader.Next == stream.Frames.Count &&
+                    (stream.KeyWrites is null || stream.KeyWrites.CanClose(SessionId, stream.Frames)))
                 {
                     reader.Paused = true;
                     return new NativeClose(this, stream, reader);
@@ -187,8 +188,10 @@ internal sealed partial class SessionFeed
         readonly CancellationTokenSource lifetime = new();
         readonly NativeTranscript transcript = new(feed.SessionId, follow: true, created, work);
         NativeIngress.Cursor next = start;
+        internal NativeIngress.Cursor LastReadUnderGate => next;
         internal readonly HostLink Link = link;
         internal readonly bool Created = created;
+        internal NativeKeyWrites? KeyWrites;
         internal bool? Running;
         internal readonly JsonObject Result = result;
         internal readonly List<NativeTranscript.Frame> Frames = [];

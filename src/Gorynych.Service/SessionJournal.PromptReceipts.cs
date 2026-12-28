@@ -10,6 +10,18 @@ public sealed partial class SessionJournal
     const int RecentPromptReceiptCapacity = 4096;
     string PromptReceiptPath => path + ".prompt-receipts.json";
 
+    // A session/new result can collide with an orphaned journal. In the
+    // isolated delegation test, veto that opening without taking a lease,
+    // creating a file, parsing a receipt or extending its lifetime.
+    internal bool HasLegacyInputFilesForTests() =>
+        Present(path) || Present(TrimmedPath) || Present(PromptReceiptPath);
+
+    static bool Present(string file)
+    {
+        try { File.GetAttributes(file); return true; }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return false; }
+    }
+
     internal enum PromptReceiptState { Pending, Handed, Cancelled }
 
     internal readonly record struct PromptReceipt(string MessageId, PromptReceiptState State, bool Existing)

@@ -144,13 +144,20 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         local.RequestArrived = request =>
         {
             if (request.Method == AcpMethods.Agent.SessionPrompt && UpdateMetadata.Text(request.Params?["sessionId"]) is { } id)
-                promptWrites.TryAdd(id, new PromptWrite(request.Sequence));
+            {
+                if (Ingress?.OwnsNewKeys(id) == true)
+                    (nativeWrites ??= new()).Arrived(request.Sequence);
+                else promptWrites.TryAdd(id, new PromptWrite(request.Sequence));
+            }
         };
         local.NotificationHandler = async (method, args) =>
         {
-            if (method == AcpMethods.Agent.SessionCancel && UpdateMetadata.Text(args?["sessionId"]) is { } id &&
-                promptWrites.TryGetValue(id, out var write))
-                await write.Written.Task;
+            if (method == AcpMethods.Agent.SessionCancel && UpdateMetadata.Text(args?["sessionId"]) is { } id)
+            {
+                if (nativeWrites is not null && Ingress?.OwnsNewKeys(id) == true)
+                    await nativeWrites.ThroughLatest();
+                else if (promptWrites.TryGetValue(id, out var write)) await write.Written.Task;
+            }
             await upstream.SendNotificationAsync(method, args);
         };
         upstream.RequestArrived = request =>
@@ -230,6 +237,12 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         {
             try
             {
+                if (nativeWrites is not null && Ingress?.OwnsNewKeys(sessionId) == true)
+                {
+                    await nativeWrites.Before(request.Sequence);
+                    if (Ingress.IsKeyedSubmission(request.Method, parameters))
+                        return await SubmitNativeKeyAsync(sessionId, request, ct);
+                }
                 return IsV2
                     ? await PromptAsync(Session(sessionId), sessionId, request, ct)
                     : await SendPromptAsync(sessionId, request, ct);
@@ -513,6 +526,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
 
     void PromptWritten(string sessionId, long sequence)
     {
+        nativeWrites?.Complete(sequence);
         if (promptWrites.TryGetValue(sessionId, out var write) && write.Sequence == sequence &&
             promptWrites.TryRemove(new KeyValuePair<string, PromptWrite>(sessionId, write)))
             write.Written.TrySetResult();
