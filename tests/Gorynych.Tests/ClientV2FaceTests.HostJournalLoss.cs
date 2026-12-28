@@ -29,7 +29,23 @@ public sealed partial class ClientV2FaceTests
 
     [TestMethod]
     [DynamicData(nameof(HostJournalLossData))]
-    public async Task HostJournalLossWithSavedPosition(bool versioned, bool loaded, bool oldFirst, string file, string route)
+    public Task HostJournalLossWithSavedPosition(bool versioned, bool loaded, bool oldFirst, string file, string route) =>
+        RunHostJournalLoss(versioned, loaded, oldFirst, file, route, verify: false);
+
+    public static IEnumerable<object[]> VerifiedHostJournalCases()
+    {
+        foreach (var adapter in new[] { "codex-acp", "claude-acp" })
+        foreach (var row in HostJournalLossData())
+            yield return [adapter, .. row];
+    }
+
+    [TestMethod]
+    [DynamicData(nameof(VerifiedHostJournalCases))]
+    public Task HostJournalVerifiedRecovery(string adapter, bool versioned, bool loaded, bool oldFirst, string file, string route) =>
+        RunHostJournalLoss(versioned, loaded, oldFirst, file, route, verify: true, upstream: adapter);
+
+    static async Task RunHostJournalLoss(bool versioned, bool loaded, bool oldFirst, string file, string route, bool verify,
+        HostRecoveryCase? check = null, string upstream = "codex-acp")
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = limit.Token;
@@ -39,7 +55,7 @@ public sealed partial class ClientV2FaceTests
         const string firstTurn = "user:native-1:work,agent:answer-1:reply";
         const string secondTurn = "user:native-2:work,agent:answer-2:reply";
         var expected = count == 1 ? firstTurn : firstTurn + "," + secondTurn;
-        var agent = new ScriptedAdapter("codex-acp", async (transport, req, _) =>
+        var agent = new ScriptedAdapter(upstream, async (transport, req, _) =>
         {
             if (req.Method == "initialize") return AdapterReceiptInit();
             if (req.Method == "session/new")
@@ -58,11 +74,14 @@ public sealed partial class ClientV2FaceTests
                 {
                     Interlocked.Increment(ref resumes);
                     if (route == "unavailable") throw new JsonRpcException(-32001, "Unavailable source");
-                    for (int i = 1; i <= count; i++)
-                    {
-                        await User(i);
-                        await Reply(i);
-                    }
+                    Assert.AreEqual("start", (string?)req.Params?["replayFrom"]?["type"]);
+                    if (check is not null) await check.HistoryAsync(Emit, User, Reply, ct);
+                    else
+                        for (int i = 1; i <= count; i++)
+                        {
+                            await User(i);
+                            await Reply(i);
+                        }
                 }
                 await Emit("""{"sessionUpdate":"replay_complete"}""");
                 return new JsonObject();
@@ -84,7 +103,9 @@ public sealed partial class ClientV2FaceTests
             var service = new Conductor(new ConductorOptions
             {
                 DataDirectory = dir, ServiceId = "host-loss", AcpV2 = true, WriteV2JournalRecords = versioned,
-                Hosts = hosts, HostToken = InProcessHosts.Token,
+                Hosts = hosts, HostToken = InProcessHosts.Token, VerifyHostJournalForTests = verify && (restart || check?.Mode != "legacy"),
+                JournalShadow = check?.Mode == "shadow", JournalMaxEntries = check?.Mode is "dropped" or "limit" ? 16 : 5000,
+                JournalMaxBytes = check?.Mode == "bytes" ? 16 * 1024 : SessionJournal.DefaultMaxJournalBytes,
                 UnloadAfter = !loaded && !restart ? TimeSpan.Zero : TimeSpan.FromHours(1), CleanupQuietPeriod = TimeSpan.Zero,
             }, [adapter]);
             hosts.Service = service;
@@ -171,6 +192,10 @@ public sealed partial class ClientV2FaceTests
                 case "rollback": File.WriteAllBytes(path, prefix); break;
                 case "missing": File.Move(path, path + ".original"); break;
                 case "suffix": File.WriteAllBytes(path, saved[prefix.Length..]); break;
+                case "ahead":
+                    new SessionJournal(path, 5000, versioned).Append(new JsonObject
+                        { ["sessionUpdate"] = "session_info_update", ["title"] = "later" });
+                    break;
                 case "edited":
                     var edit = saved.AsSpan().IndexOf("reply"u8);
                     Assert.IsTrue(edit >= 0);
@@ -190,12 +215,28 @@ public sealed partial class ClientV2FaceTests
             var journal = feed.Journal;
             Assert.IsTrue(SessionJournal.TryParseHostSeq(second.Store.Get(Session)!.HostSeen, out var savedHost, out var seen));
             Assert.AreEqual(hostId, savedHost);
+            Assert.AreEqual(verify && check?.Mode != "legacy", second.Store.Get(Session)!.JournalCheckpoint is not null);
+            Assert.AreEqual(verify && changed, feed.PendingJournalRepair is not null);
             Assert.AreEqual(file == "commands" ? cursor + 5 : cursor, seen);
             var pos = journal.LastPosition;
             var disk = journal.LastHostSeq(hostId);
             Assert.AreEqual(file is "missing" or "rollback", pos < original);
             Assert.AreEqual(file is "missing" or "rollback", disk < cursor);
             Assert.AreEqual(seen, feed.HostCursor(hostId));
+            if (check is not null)
+            {
+                await check.ExerciseAsync(second, () => Start(restart: true), hosts, agent.Name,
+                    path, marks[^1], expected, () => Volatile.Read(ref resumes), ct);
+                Assert.AreEqual(1, hosts.Launches);
+                var explicitInputs = count + (check.Mode == "continue" ? 1 : 0);
+                Assert.AreEqual(explicitInputs, prompts);
+                lock (agent.Methods)
+                {
+                    Assert.AreEqual(explicitInputs + 1, agent.Methods.Count(m => m == "session/prompt"));
+                    Assert.IsFalse(agent.Methods.Any(m => m.Contains("steer", StringComparison.Ordinal)));
+                }
+                return;
+            }
             var gap = journal.ReplayGap;
             await using var one = await ConnectAsync(second, 2, ct);
             await using var two = await ConnectAsync(second, 2, ct);
@@ -218,7 +259,8 @@ public sealed partial class ClientV2FaceTests
             }
             Assert.AreEqual(1, hosts.Launches);
             Assert.AreEqual(count, prompts);
-            if (loaded) Assert.AreEqual(0, resumes);
+            if (verify && changed) Assert.AreEqual(route == "unavailable" ? 2 : 1, resumes);
+            else if (loaded) Assert.AreEqual(0, resumes);
             else Assert.IsGreaterThan(0, resumes);
             lock (agent.Methods)
             {
@@ -232,7 +274,7 @@ public sealed partial class ClientV2FaceTests
             var result = $"{firstRead}/{secondRead} {latestRead}/{priorRead}";
             Console.WriteLine($"HOST file={file} route={route} v2Journal={versioned} loaded={loaded} oldFirst={oldFirst} " +
                 $"reported={reported} disk={disk} seen={seen} position={pos}/{original} gap={gap} opens={resumes} " +
-                $"read={result} marks={marks[0]}:{marks[^1]} returned={prior}:{latest}");
+                $"read={result} marks={marks[0]}:{marks[^1]} returned={prior}:{latest} adapter={upstream}");
             var later = one.Rows.SkipWhile(r => (string?)r["sessionUpdate"] != "replay_complete").Skip(1)
                 .Select(r => (string?)r["sessionUpdate"]);
             Console.WriteLine($"After marker {string.Join(",", later)}. First {HostText(one.Rows)}. " +
@@ -242,6 +284,15 @@ public sealed partial class ClientV2FaceTests
             // marker before the missing text arrives cannot vouch for that text.
             if (!changed)
                 Assert.AreEqual("full/full full/full", result);
+            else if (verify)
+            {
+                Assert.AreEqual(route == "unavailable" ? "refused/refused refused/refused" : "full/full refused/refused", result);
+                if (route != "unavailable")
+                {
+                    Assert.IsTrue(journal.LastPosition > original);
+                    Assert.IsNull(feed.PendingJournalRepair);
+                }
+            }
             else if (Environment.GetEnvironmentVariable("GORYNYCH_REQUIRE_HOST_HISTORY") == "1")
                 foreach (var outcome in new[] { firstRead, secondRead, latestRead, priorRead })
                     Assert.IsTrue(outcome is "full" or "refused", result);
@@ -265,7 +316,9 @@ public sealed partial class ClientV2FaceTests
             return mark == null ? "start" : (string)result!["_meta"]![GorynychProtocol.MetaPosition]!;
         }
         catch (JsonRpcException e) when (
+            e.Code == JsonRpcException.InvalidParams && mark != null && e.Message.Contains("earlier journal", StringComparison.Ordinal) ||
             e.Code == JsonRpcException.InternalError && e.Message.Contains("missing an update", StringComparison.Ordinal) ||
+            e.Code == JsonRpcException.InternalError && e.Message.Contains("Cannot verify the cached history", StringComparison.Ordinal) ||
             e.Code == -32001 && e.Message.Contains("Unavailable source", StringComparison.Ordinal))
         {
             Assert.IsFalse(wire.Rows.Any(r => r["messageId"] != null || (string?)r["sessionUpdate"] == "replay_complete"));

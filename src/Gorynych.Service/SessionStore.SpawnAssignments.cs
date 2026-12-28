@@ -44,17 +44,9 @@ public sealed partial class SessionStore
                 throw new InvalidOperationException("Spawn assignment not found");
             var candidate = Clone(current); var (changed, result) = change(candidate, candidate.SpawnAssignment!);
             if (!changed) return result;
-            CommitSpawnChange(child, current, candidate);
+            CommitRecordChange(current, candidate);
             return result;
         }
-    }
-
-    // Both caller locks are held: no eviction or identity replacement can interleave.
-    void CommitSpawnChange(string child, SessionRecord current, SessionRecord candidate)
-    {
-        WriteSqliteCandidates([candidate]);
-        records[child] = candidate; written = ++changes;
-        Changed?.Invoke(Clone(current), Clone(candidate));
     }
 
     static string NextSpawnGeneration(string id, string generation) =>
@@ -193,7 +185,7 @@ public sealed partial class SessionStore
             var candidate = Clone(current); var state = candidate.SpawnAssignment!;
             state["delivery"] = delivery;
             if (provenReportId is not null) state["hostRefusalReportId"] = provenReportId;
-            CommitSpawnChange(child, current, candidate);
+            CommitRecordChange(current, candidate);
             return true;
         }
     }

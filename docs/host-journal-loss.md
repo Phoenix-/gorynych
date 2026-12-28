@@ -103,5 +103,96 @@ Before trusting a restored cache, establish that it belongs to the saved
 position. If continuity is unknown, avoid certifying the cached prefix or
 reusing an old numeric mark in a rebuilt history. Recovery should read
 from the source or explicitly decline the requested replay, without
-submitting input. No new receipt format or recovery policy is enabled by
-this experiment.
+submitting input.
+
+## Checking a clean handoff in isolation
+
+`ConductorOptions.VerifyHostJournalForTests` is internal, off by default and
+has no settings or command-line entry. It exercises one clean handoff with
+a surviving host. The baseline above stays available as a control.
+
+On clean shutdown the conductor saves an optional `journalCheckpoint` in
+the session's existing SQLite row alongside the host receipts. It contains
+the last local position, the upper bound of retired positions, a SHA-256
+digest of the primary file bytes, the message count and an optional
+second digest for plain text. Its size is independent of the number of
+messages except for the integer widths. It stores no message contents or
+per-message ID mapping.
+
+On the first use of a feed the file digest checks the exact cache copy. A match permits normal replay,
+including legitimate gaps between journaled and taken host numbers. A
+missing or changed file blocks progressive output, fallback to cached text,
+positive client positions and ordinary prompt dispatch. The host still gets
+the SQLite receipt. Rewinding that stream could repeat work. A legacy
+receipt with no independent checkpoint leaves the session unavailable in
+this mode.
+
+When a reader opens the session from the beginning, the experiment requests
+a full ACP v2 replay from the adapter. A second reader waits for the same
+opening. Only idle, untrimmed root text qualifies. The ordered digest covers
+the role, the exact text of each message and the IDs of user messages.
+Following [ACP v2 session setup](https://agentclientprotocol.com/protocol/v2/session-setup),
+assistant IDs delimit the chunks in each read and may change between reads.
+The saved prefix must match even when the adapter has more messages.
+A repeated ID, reordered pair of identical prompts, different text,
+incomplete prefix, unsupported work or overflow causes refusal before
+any replay text or completion marker. A matching prefix only proves
+agreement with the saved text. The adapter may itself retain less than
+the original activity.
+
+After checking that the route, primary bytes and idle state still permit
+replacement, the conductor rebuilds from that replay alone. It uses the
+journal's normal atomic replacement and backup mechanism. The first new
+position exceeds both the saved position and the observed file end.
+The service verifies the rebuilt text and saves the new checkpoint and
+host receipts in one SQLite transaction before admitting readers. JSONL and SQLite have separate
+commit points. If SQLite aborts or skips the row, the service refuses
+the read. On restart the old checkpoint still detects a mismatch, even
+if the file replacement succeeded. The experiment keeps the harness's
+native data untouched and never invokes prompt or Steer to rebuild.
+
+### Replay outcomes
+
+`HostJournalVerifiedRecovery` uses the same damage and reader orders as
+the baseline, with the checkpoint enabled before the first stop. Both
+adapter routes use scripted ACP responses (`codex-acp` and `claude-acp`). No model runs.
+All 144 matrix cases and 102 additional cases passed in Release.
+
+| Cases per adapter route, both journal writers | v2 readers from the beginning | v1 readers at saved marks |
+| --- | --- | --- |
+| 16 intact controls | Both complete | Both incremental positions work |
+| 48 damaged copies with a complete source | Both complete before their markers, one upstream resume | Both old positions refused |
+| 8 damaged copies with the source unavailable | Both explicitly refused without text or marker | Both old positions refused |
+
+[HostJournalRecoveryBoundary](../tests/Gorynych.Tests/ClientV2FaceTests.HostRecovery.cs)
+also covers simultaneous opens, a file changing during native replay,
+background work, a real SQLite trigger failure, a second restart and
+a second loss. Sixteen rows at the limit succeed. Eighteen with the same
+sixteen retained rows fail because the import dropped a pair. Byte-budget
+truncation also fails. With a fresh position the next explicit prompt
+produced exactly the new pair on incremental resume. With shadow
+capture enabled alongside the v1 primary, restoration still required a
+full adapter read.
+
+With the real `ResumableLink`, a v2 reconnect requests history from the
+beginning and forwards the restored messages. It hides the private
+`replay_complete`. A v1 reconnect using a retired mark logs the refusal
+and drops that subscription. An explicit `session/load` gets the complete
+history. When the source returns a short prefix, neither link stays
+subscribed. The error on a private reconnect has no pending client RPC.
+A visible indication that the session needs reopening remains a client
+issue. The link test inspects the messages delivered to the consumer,
+without assuming any GUI behaviour.
+
+```powershell
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~HostJournalVerifiedRecovery|FullyQualifiedName~HostJournalRecoveryBoundary' --report-trx
+```
+
+The experiment assumes SQLite survived independently, the previous stop
+recorded a valid boundary and the primary was quiescent at that stop.
+It does not detect coordinated rollback of both stores, prove durability
+on prompt acknowledgement or establish completeness for tools, children,
+Steer, background tasks or another writer changing the file during normal
+operation. Reading and hashing the whole file adds work on shutdown and
+first open. Rollout would also need a way to establish the first checkpoint
+for existing sessions, guard unclean stops and handle old clients.

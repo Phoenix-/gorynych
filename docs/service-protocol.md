@@ -2081,6 +2081,9 @@ and overlay stayed together. A receipt can outlive a [lost or rolled-back journa
 and suppress retransmission even when the host still holds the updates. An old client position
 can also name a different boundary in a rebuilt file. After a crash of the service, which keeps
 nothing at exit, a catch-up's updates may come once more.
+An [isolated checkpoint experiment](host-journal-loss.md#checking-a-clean-handoff-in-isolation)
+checks the primary file against the saved handoff and retires old positions on a verified
+rebuild. It runs only in tests. The default service still assumes both stores stayed together.
 
 **The end of a turn.** Before it answers a `session/prompt`, the host reports how it ended:
 `_gorynych/turn_ended {sessionId, turn, promptId?, result | error}`, numbered. The conductor marks

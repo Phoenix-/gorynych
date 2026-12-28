@@ -42,6 +42,7 @@ public sealed class ConductorOptions
     /// </summary>
     internal SessionDefaults? SessionDefaults { get; init; }
     public bool JournalShadow { get; init; }
+    internal bool VerifyHostJournalForTests { get; init; }
     public int JournalMaxEntries { get; init; } = 5000;
     public long JournalMaxBytes { get; init; } = SessionJournal.DefaultMaxJournalBytes;
     internal bool WriteV2JournalRecords { get; init; } = SessionJournal.WriteV2RecordsByDefault;
@@ -1776,7 +1777,9 @@ public sealed partial class Conductor : IAsyncDisposable
                     ReplayClock = options.Time,
                     V2CurrentRoute = options.AcpV2 ? () => RouteForV2State(id) : null,
                 };
-                feed.RestoreHostCursors(store.Get(id));
+                var saved = store.Get(id);
+                if (options.VerifyHostJournalForTests) feed.CheckHostJournal(saved);
+                feed.RestoreHostCursors(saved);
                 feed.CleanupActivity(options.Time.GetUtcNow());
                 return feed;
             });
@@ -3237,6 +3240,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var host = HostOf(record);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
         var feed = Feed(record.SessionId);
+        if (feed.PendingJournalRepair is not null) throw SessionFeed.RecoveryUnavailable();
         var wasOpen = host.IsLive(record.SessionId);
         // Move an idle session first. Wait for an agent turn, but keep using the old host while
         // a question outlives that turn: closing the session would lose the question.
@@ -3315,7 +3319,8 @@ public sealed partial class Conductor : IAsyncDisposable
     internal Action<bool>? UpstreamSettingGateWaitForTests { get; set; }
 
     async Task<JsonObject?> OpenAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, CancellationToken ct,
-        List<McpServer>? resumeServers = null, bool forceLoad = false, SessionOpenTiming? timing = null)
+        List<McpServer>? resumeServers = null, bool forceLoad = false, SessionOpenTiming? timing = null,
+        HostHistoryImport? import = null)
     {
         var feed = Feed(record.SessionId);
         // Callers hold OpenGate first. Client changes hold this same mode gate only after
@@ -3325,13 +3330,13 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             var savedConfig = host.Name is ("claude-acp" or "codex-acp") &&
                 (host.RouteOf(record.SessionId) is null || UpstreamReadOnlyOpen(feed)) ? feed.State() : null;
-            return await OpenCoreAsync(host, rpc, record, savedConfig, ct, resumeServers, forceLoad, timing);
+            return await OpenCoreAsync(host, rpc, record, savedConfig, ct, resumeServers, forceLoad, timing, import);
         }
         finally { feed.ReminderModeGate.Release(); }
     }
 
     async Task<JsonObject?> OpenCoreAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, JsonObject? savedConfig, CancellationToken ct,
-        List<McpServer>? resumeServers, bool forceLoad, SessionOpenTiming? timing)
+        List<McpServer>? resumeServers, bool forceLoad, SessionOpenTiming? timing, HostHistoryImport? import)
     {
         Dictionary<string, string>? persisted;
         var feed = Feed(record.SessionId);
@@ -3349,7 +3354,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         try
         {
-            var result = await OpenCoreGuardedAsync(host, rpc, record, savedConfig, persisted, ct, resumeServers, forceLoad, timing);
+            var result = await OpenCoreGuardedAsync(host, rpc, record, savedConfig, persisted, ct, resumeServers, forceLoad, timing, import);
             using (timing?.Measure(OpenPhase.Queue))
             lock (upstreamConfigGate)
             {
@@ -3372,7 +3377,8 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     async Task<JsonObject?> OpenCoreGuardedAsync(AgentHost host, JsonRpcConnection rpc, SessionRecord record, JsonObject? savedConfig,
-        Dictionary<string, string>? persisted, CancellationToken ct, List<McpServer>? resumeServers, bool forceLoad, SessionOpenTiming? timing)
+        Dictionary<string, string>? persisted, CancellationToken ct, List<McpServer>? resumeServers, bool forceLoad,
+        SessionOpenTiming? timing, HostHistoryImport? import)
     {
         var feed = Feed(record.SessionId);
         var claudeMoveClosedAt = host.Name == "claude-acp" ? feed.ClaudeMoveClosedAt : null;
@@ -3384,7 +3390,10 @@ public sealed partial class Conductor : IAsyncDisposable
         var upstream = host.Name is "claude-acp" or "codex-acp";
         // Upstream replay must be buffered even on first import: a failed load must not
         // leave its partial replay in the journal.
-        var cachedTurns = CachedTurns(record, feed.Journal);
+        var repair = feed.PendingJournalRepair;
+        if (repair != import?.Repair || import is not null && (!upstream || !forceLoad))
+            throw SessionFeed.RecoveryUnavailable();
+        var cachedTurns = repair is null && CachedTurns(record, feed.Journal);
         var collect = upstream || cachedTurns;
         if (!forceLoad && host.CanResume && !upstream && (host.ReplaysFrom || !host.CanLoad))
         {
@@ -3449,7 +3458,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 feed.EndHistoryImport(rpc);
             }
             replayed = HistoryCatchUp.Replayed.All;
-            if (upstream)
+            if (upstream && repair is null)
                 foreach (var update in history.Updates.Where(u => !HistoryCatchUp.IsHistoryKind(TextOf(u["sessionUpdate"])) && !SubagentRouting.IsPreview(u)))
                 {
                     if (SessionJournal.IsCommands(update)) await feed.PublishCommandsAsync(update);
@@ -3485,7 +3494,9 @@ public sealed partial class Conductor : IAsyncDisposable
         }))) throw new IOException("The session's host route changed while it was opening.");
         try
         {
-            if (replayed is { } how && collect)
+            if (import is not null)
+                import.Stage(history.Updates, history.Dropped, host.DisplayName);
+            else if (replayed is { } how && collect)
             {
                 using (timing?.Measure(OpenPhase.CatchUp))
                     await CatchUpAsync(host, feed, history.Updates, history.Dropped, how, newMark);
@@ -3723,9 +3734,12 @@ public sealed partial class Conductor : IAsyncDisposable
     async Task<(JsonRpcConnection Rpc, JsonObject? Opened)> OpenForClientAsync(SessionRecord record, CancellationToken ct,
         SessionOpenTiming timing, List<McpServer>? resumeServers = null)
     {
+        var feed = Feed(record.SessionId);
+        if (feed.PendingJournalRepair is not null &&
+            await RecoverHostJournalAsync(record, feed, resumeServers, timing, ct) is { } recovered)
+            return recovered;
         var (rpc, opened) = await EnsureLiveAsync(record, ct, resumeServers: resumeServers, timing: timing);
         timing.ObserveLive(HostOf(record).IsLive(record.SessionId));
-        var feed = Feed(record.SessionId);
         if (opened is not null || !UpstreamReadOnlyOpen(feed) || record.Agent is not ("claude-acp" or "codex-acp"))
             return (rpc, opened);
 
@@ -3766,7 +3780,8 @@ public sealed partial class Conductor : IAsyncDisposable
         catch (Exception e) when (e is JsonRpcException or IOException)
         {
             // A session the journal has never seen has its history only in an agent that loads: as before, the error is the answer.
-            if (store.Get(record.SessionId)?.SwitchedOpenPending == true || (feed.Journal.Count == 0 && host.CanLoad)) throw;
+            if (feed.PendingJournalRepair is not null || store.Get(record.SessionId)?.SwitchedOpenPending == true ||
+                (feed.Journal.Count == 0 && host.CanLoad)) throw;
             // The history is still worth showing even if the agent cannot take the session now.
             ServiceLog.Warn($"{host.Name}: cannot reopen {record.SessionId}: {e.Message}");
             timing.JournalFallback = true;
@@ -3799,6 +3814,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var host = HostOf(use.Record);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
         var resumeServers = client.IsV2 ? request.McpServers : null;
+        use.Feed.CheckJournalPosition(after);
         if (after == 0 && await TryProgressiveOpenAsync(client, use, after, resumeServers, ct, timing) is { } early)
             return early;
         var (rpc, opened) = await OpenForClientAsync(use.Record, ct, timing, resumeServers);
@@ -6905,6 +6921,7 @@ public sealed partial class Conductor : IAsyncDisposable
         using var use = await UseAsync(sessionId, ct, timing: timing); // its end starts the idle timer of a session loaded for this
         var feed = use.Feed;
         var host = HostOf(use.Record);
+        if (feed.PendingJournalRepair is not null) throw new UnreadableException(use.Record, SessionFeed.RecoveryUnavailable());
         if (!feed.Journal.HasTurns && !host.IsLive(sessionId))
         {
             try { await LoadHistoryAsync(use, ct, timing); }
@@ -7452,10 +7469,13 @@ public sealed partial class Conductor : IAsyncDisposable
                 // And the host it is open in, which the next service waits for before it opens it anywhere else.
                 var hostOf = openIn.TryGetValue(feed.SessionId, out var link) ? link.HostId : left is null ? null : record.HostOf;
                 var hostSlot = link is not null ? link.Slot : left is null ? null : record.HostSlot;
-                if (record.HostSeen != seen || !SameList(record.OtherHostSeen, others) ||
+                var checkpoint = options.VerifyHostJournalForTests && seen is not null
+                    ? feed.CheckpointForRestart() : record.JournalCheckpoint;
+                if (record.JournalCheckpoint != checkpoint || record.HostSeen != seen || !SameList(record.OtherHostSeen, others) ||
                     !SameList(record.HostPrompts, left) || record.HostOf != hostOf || record.HostSlot != hostSlot)
                     store.Update(feed.SessionId, record.Agent, r =>
                     {
+                        r.JournalCheckpoint = checkpoint;
                         r.HostSeen = seen;
                         r.OtherHostSeen = others;
                         r.HostPrompts = left;

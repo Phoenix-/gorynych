@@ -102,6 +102,9 @@ public sealed class SessionRecord
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<string>? OtherHostSeen { get; set; }
 
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal HostJournalCheckpoint? JournalCheckpoint { get; set; }
+
     /// <summary>
     /// The <c>gorynych/promptId</c>s of the turns that went on in the adapter's host when the service
     /// exited for a restart. The next service ends those its host no longer has (it died, or exited
@@ -235,7 +238,7 @@ public sealed partial class SessionStore
             if (entry is null) return;
             candidate.HoldNoticeBacklog!.Remove(entry);
             if (candidate.HoldNoticeBacklog.Count == 0) candidate.HoldNoticeBacklog = null;
-            CommitSpawnChange(sessionId, current, candidate);
+            CommitRecordChange(current, candidate);
         }
     }
 
@@ -493,6 +496,15 @@ public sealed partial class SessionStore
         }
     }
 
+    // Both gates are held. Publish a single changed record only after the durable write.
+    void CommitRecordChange(SessionRecord current, SessionRecord candidate)
+    {
+        WriteSqliteCandidates([candidate]);
+        records[current.SessionId] = candidate;
+        written = ++changes;
+        Changed?.Invoke(Clone(current), Clone(candidate));
+    }
+
     // Both gates are held. Preserve pending best-effort writes along with the durable candidates.
     void WriteSqliteCandidates(IEnumerable<SessionRecord> candidates, SpawnOrigin? origin = null)
     {
@@ -520,6 +532,7 @@ public sealed partial class SessionStore
         CreatedAt = r.CreatedAt, UpdatedAt = r.UpdatedAt, Draft = r.Draft, HasObservedTurn = r.HasObservedTurn, PendingSpawn = r.PendingSpawn, Deleted = r.Deleted,
         ParentSessionId = r.ParentSessionId, SpawnAssignmentId = r.SpawnAssignmentId, SpawnAssignment = r.SpawnAssignment?.DeepClone().AsObject(), ReportToParent = r.ReportToParent, Archived = r.Archived, PeerToken = r.PeerToken,
         HostSeen = r.HostSeen, OtherHostSeen = r.OtherHostSeen is null ? null : [.. r.OtherHostSeen],
+        JournalCheckpoint = r.JournalCheckpoint,
         HostPrompts = r.HostPrompts is null ? null : [.. r.HostPrompts],
         HostOf = r.HostOf, HostSlot = r.HostSlot, AhpUri = r.AhpUri,
     };

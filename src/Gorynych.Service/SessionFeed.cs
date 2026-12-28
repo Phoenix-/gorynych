@@ -1976,7 +1976,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         lock (clientsGate)
         {
             if (hostSeen.TryGetValue(hostId, out var seen)) return seen;
-            var cursor = Math.Max(Journal.LastHostSeq(hostId), keptCursors.GetValueOrDefault(hostId));
+            var kept = keptCursors.GetValueOrDefault(hostId);
+            var cursor = PendingJournalRepair is null ? Math.Max(Journal.LastHostSeq(hostId), kept) : kept;
             hostSeen[hostId] = cursor;
             return cursor;
         }
