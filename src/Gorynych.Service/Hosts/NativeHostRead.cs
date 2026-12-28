@@ -5,7 +5,7 @@ namespace Gorynych.Service.Hosts;
 
 /// <summary>Pull on the private host link. Only the consumer advances the cursor,
 /// after accepting the entire batch. A lost response changes no host state.</summary>
-internal static class NativeHostRead
+internal static partial class NativeHostRead
 {
     internal const string Key = "gorynych/nativeRead";
 
@@ -49,8 +49,12 @@ internal static class NativeHostRead
     static JsonObject Envelope(JsonObject value) =>
         new() { ["_meta"] = new JsonObject { [Key] = value } };
 
-    internal static JsonObject Reply(NativeIngress ingress, string root, JsonObject request)
+    internal static JsonObject Reply(NativeIngress ingress, string root, JsonObject request) =>
+        Reply(ingress, root, request, out _);
+
+    internal static JsonObject Reply(NativeIngress ingress, string root, JsonObject request, out Task<bool>? changed)
     {
+        changed = null;
         NativeIngress.Cursor? after = null;
         if (request.ContainsKey("connection") || request.ContainsKey("position"))
         {
@@ -59,7 +63,20 @@ internal static class NativeHostRead
                 position < 0) return new();
             after = new(connection, root, position);
         }
-        var batch = ingress.Read(root, after);
+        NativeIngress.Page? page = null;
+        if (request["follow"] is JsonValue follow && follow.TryGetValue<bool>(out var on) && on)
+        {
+            if (after is null) return new();
+            long? through = null;
+            if (request.ContainsKey("through"))
+            {
+                if (request["through"] is not JsonValue end || !end.TryGetValue<long>(out var n)) return new();
+                through = n;
+            }
+            page = ingress.Follow(after.Value, through);
+            changed = page.Changed;
+        }
+        var batch = page?.Batch ?? ingress.Read(root, after);
         var rows = new JsonArray();
         foreach (var row in batch.Updates)
             rows.Add((JsonNode)new JsonObject
@@ -67,11 +84,13 @@ internal static class NativeHostRead
                 ["sessionId"] = row.SessionId, ["history"] = row.History,
                 ["interval"] = row.ForegroundInterval?.ToString("D"), ["update"] = row.Update,
             });
-        return Envelope(new()
+        var payload = new JsonObject
         {
             ["root"] = root, ["connection"] = batch.Next.Connection.ToString("D"),
             ["position"] = batch.Next.Position, ["gap"] = batch.Gap, ["rows"] = rows,
-        });
+        };
+        if (page is not null) payload["through"] = page.Through;
+        return Envelope(payload);
     }
 
     internal static NativeIngress.Batch? Decode(JsonNode? result, string root, NativeIngress.Cursor? after)

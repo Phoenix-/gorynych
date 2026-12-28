@@ -327,7 +327,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     }
 
     bool RequestsNativeHistory(JsonObject parameters) => Ingress is not null && parameters["_meta"] is JsonObject options &&
-        options[Hosts.NativeHostRead.Key] is JsonValue flag && flag.TryGetValue<bool>(out var enabled) && enabled;
+        options[Hosts.NativeHostRead.Key] is JsonValue flag &&
+        (flag.TryGetValue<bool>(out var enabled) && enabled || UpdateMetadata.Text(flag) == "follow");
 
     async Task<JsonNode?> LoadAsync(UpstreamV2Session session, JsonObject parameters, JsonRpcRequest request, CancellationToken ct)
     {
@@ -336,9 +337,10 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         var replay = session.BeginReplay();
         // Private load option on the test host link only. Do not send it to the agent.
         var requestStart = RequestsNativeHistory(parameters);
+        var follow = requestStart && UpdateMetadata.Text(parameters["_meta"]?[Hosts.NativeHostRead.Key]) == "follow";
         if (requestStart) parameters["_meta"]!.AsObject().Remove(Hosts.NativeHostRead.Key);
         NativeIngress.Cursor? after = null;
-        var acceptReplay = Ingress?.BeginReplay(sessionId, out after);
+        var acceptReplay = Ingress?.BeginReplay(sessionId, out after, follow);
         if (name == "codex-acp" || Ingress is not null || ObserveNative is not null || ObserveBinding is not null || Shadow?.Current is not null)
             foreach (var (child, projected) in sessions)
                 if (subagents.RootOf(child) == sessionId) projected.ResetReplayCompletion();

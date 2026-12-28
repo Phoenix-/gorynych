@@ -24,6 +24,7 @@ public sealed class HostLink
 
     public JsonRpcConnection Rpc { get; }
     internal bool NativeRead { get; init; }
+    internal AgentHost? NativeOwner { get; init; }
 
     /// <summary>Its <c>initialize</c> answer.</summary>
     public InitializeResponse Info { get; }
@@ -571,6 +572,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         var link = new HostLink(rpc, init)
         {
             NativeRead = hello.NativeRead && UpstreamV2Projection.IsNegotiated(init.Meta),
+            NativeOwner = hello.NativeRead ? this : null,
             HostId = hello.HostId, Slot = hello.Slot, Generation = hello.Generation, ProcessId = hello.ProcessId,
             ProcessStart = ProcessStartedAt(hello.ProcessId),
             CompletionProcessStart = ProcessIncarnation.Read(hello.ProcessId),

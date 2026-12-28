@@ -1,0 +1,127 @@
+namespace Gorynych.Service;
+
+// Read a single native resume even when it outgrows the live ring. Only the
+// selected opening shares these entry references, only until its last page.
+// The producer never waits for a reader or writes a file.
+internal sealed partial class NativeIngress
+{
+    internal const int FollowMaxRows = 65536, FollowMaxBytes = 64 << 20;
+    const int PageRows = 256, PageBytes = 512 << 10;
+    internal sealed record Page(Batch Batch, long Through, Task<bool>? Changed);
+
+    sealed class Opening(Cursor start)
+    {
+        internal Cursor Next = start;
+        internal readonly Queue<(long Position, Entry Row)> Rows = [];
+        internal long Bytes;
+    }
+
+    // One explicitly chosen cold root per experimental host. A second
+    // opening invalidates the first instead of borrowing its retained rows.
+    Opening? opening;
+    readonly Dictionary<string, TaskCompletionSource<bool>> watches = new(StringComparer.Ordinal);
+
+    internal (Guid Connection, long Position) Boundary()
+    {
+        lock (gate) return (connection, position);
+    }
+
+    void Changed(Entry? entry)
+    {
+        if (entry is null)
+        {
+            opening = null;
+            foreach (var signal in watches.Values) signal.TrySetResult(true);
+            watches.Clear();
+            return;
+        }
+        var root = entry.Owner ?? entry.Session;
+        if (watches.Remove(root, out var changed)) changed.TrySetResult(true);
+        if (opening is not { } pending || pending.Next.Root != root) return;
+        if (entry.Json is null || pending.Rows.Count == FollowMaxRows || pending.Bytes + entry.Bytes > FollowMaxBytes)
+        {
+            opening = null;
+            return;
+        }
+        pending.Rows.Enqueue((position, entry));
+        pending.Bytes += entry.Bytes;
+    }
+
+    // The watermark is sampled once for a whole paged read. Advances for
+    // other roots count towards it and can produce an empty final page.
+    internal Page Follow(Cursor after, long? through = null)
+    {
+        var selected = new List<Entry>();
+        Cursor next;
+        long end;
+        Task<bool>? pulse = null;
+        lock (gate)
+        {
+            end = through ?? position;
+            next = new(connection, after.Root, end);
+            Page Gap() => new(new(new(connection, after.Root, position), true, []), position, null);
+            if (after.Connection != connection || after.Position < 0 || after.Position > end || end > position)
+                return Gap();
+
+            long bytes = 0, last = after.Position;
+            bool Add(long at, Entry row)
+            {
+                if (selected.Count == PageRows || selected.Count != 0 && bytes + row.Bytes > PageBytes)
+                {
+                    next = next with { Position = last };
+                    return false;
+                }
+                last = at;
+                bytes += row.Bytes;
+                selected.Add(row);
+                return true;
+            }
+
+            if (opening is { } pending && pending.Next == after)
+            {
+                while (pending.Rows.TryPeek(out var item) && item.Position <= end)
+                {
+                    if (!Add(item.Position, item.Row)) break;
+                    pending.Rows.Dequeue();
+                    pending.Bytes -= item.Row.Bytes;
+                }
+                pending.Next = next;
+                if (next.Position == end) opening = null;
+            }
+            else
+            {
+                long at = position - retained.Count;
+                if (at > after.Position) return Gap();
+                foreach (var row in retained)
+                {
+                    if (++at > end) break;
+                    if (at <= after.Position || (row.Owner ?? row.Session) != after.Root) continue;
+                    if (row.Json is null) return Gap();
+                    if (!Add(at, row)) break;
+                }
+            }
+
+            if (next.Position == end)
+            {
+                // Arm within the same critical section as the read. An append
+                // while the reply is on the wire cannot slip past the watcher.
+                if (watches.Remove(after.Root, out var old)) old.TrySetResult(false);
+                if (end < position) pulse = Task.FromResult(true);
+                else
+                {
+                    var signal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    watches.Add(after.Root, signal);
+                    pulse = signal.Task;
+                }
+            }
+        }
+        return new(new(next, false, selected.Select(row => row.Decode()).ToArray()), end, pulse);
+    }
+
+    internal void Disarm(string root, Task<bool> signal)
+    {
+        lock (gate)
+            if (watches.TryGetValue(root, out var current) && current.Task == signal)
+                watches.Remove(root);
+    }
+}

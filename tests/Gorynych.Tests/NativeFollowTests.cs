@@ -1,0 +1,103 @@
+using System.Text.Json.Nodes;
+using Gorynych.Service;
+using Gorynych.Service.Hosts;
+
+namespace Gorynych.Tests;
+
+[TestClass]
+public sealed class NativeFollowTests
+{
+    static NativeSessionUpdate Frame(int index, string id = "root") =>
+        new(id, null, new JsonObject { ["sessionUpdate"] = "agent_message", ["messageId"] = index.ToString() });
+
+    [TestMethod]
+    public async Task HistoryAndLiveTrafficHaveIndependentBudgets()
+    {
+        var stream = new NativeIngress(4, 1024);
+        var accept = stream.BeginReplay("root", out var from, follow: true);
+        for (int i = 0; i < 5000; i++)
+        {
+            stream.Append(Frame(i));
+            if (i % 3 == 0) stream.Append(Frame(i, "other"));
+        }
+        accept();
+        var cursor = from!.Value;
+        Assert.IsTrue(stream.Read("root", cursor).Gap);
+        var page = stream.Follow(cursor);
+        var end = page.Through;
+        Assert.IsTrue(page.Batch.Next.Position < end);
+        // New traffic arrives before the last history page has left the host.
+        stream.Append(Frame(5000));
+        stream.Append(Frame(5001, "other"));
+        int n = 0;
+        while (true)
+        {
+            Assert.AreEqual(end, page.Through);
+            Assert.IsFalse(page.Batch.Gap);
+            Assert.IsGreaterThan(cursor.Position, page.Batch.Next.Position);
+            foreach (var row in page.Batch.Updates) Assert.AreEqual((n++).ToString(), (string?)row.Update["messageId"]);
+            cursor = page.Batch.Next;
+            if (cursor.Position == end) break;
+            Assert.IsNull(page.Changed);
+            page = stream.Follow(cursor, end);
+        }
+        Assert.AreEqual(5000, n);
+        Assert.IsTrue(await page.Changed!);
+        var live = stream.Follow(cursor);
+        Assert.HasCount(1, live.Batch.Updates);
+        Assert.AreEqual("5000", (string?)live.Batch.Updates[0].Update["messageId"]);
+        Assert.IsFalse(live.Changed!.IsCompleted);
+        stream.Append(Frame(5002, "other"));
+        var skip = stream.Follow(live.Batch.Next);
+        Assert.IsEmpty(skip.Batch.Updates);
+        Assert.AreEqual(live.Batch.Next.Position + 1, skip.Batch.Next.Position);
+        Assert.IsFalse(await live.Changed);
+        stream.Append(Frame(5003));
+        Assert.IsTrue(await skip.Changed!);
+        Assert.IsTrue(stream.Follow(from.Value).Batch.Gap);
+    }
+
+    [TestMethod]
+    [DataRow("evicted")]
+    [DataRow("forgotten")]
+    [DataRow("reopened")]
+    [DataRow("oversized")]
+    public async Task AResetCannotSupplyAnOrphanedTail(string mode)
+    {
+        var stream = new NativeIngress(4, 1024);
+        var accept = stream.BeginReplay("root", out var from, follow: true);
+        stream.Append(Frame(0));
+        accept();
+        var first = stream.Follow(from!.Value);
+        switch (mode)
+        {
+            case "forgotten": stream.Forget("root"); break;
+            case "reopened": stream.BeginReplay("root", out _, follow: true)(); break;
+            case "oversized": stream.Append(new("root", null, new() { ["x"] = new string('x', 2048) })); break;
+            default: for (int i = 1; i <= 5; i++) stream.Append(Frame(i)); break;
+        }
+        Assert.IsTrue(await first.Changed!.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.IsTrue(stream.Follow(first.Batch.Next).Batch.Gap);
+    }
+
+    [TestMethod]
+    public void TheOldWindowCanNeverClaimANewConnection()
+    {
+        var first = new NativeIngress(8, 1024);
+        var next = new NativeIngress(8, 1024);
+        var start = first.Boundary();
+        next.Append(Frame(0));
+        Assert.IsTrue(next.Follow(new(start.Connection, "root", start.Position)).Batch.Gap);
+        var cursor = new NativeIngress.Cursor(next.Boundary().Connection, "root", 0);
+        Assert.IsTrue(next.Follow(cursor, 3).Batch.Gap);
+        var frame = new JsonObject
+        {
+            ["connection"] = cursor.Connection.ToString("D"), ["position"] = 0L, ["follow"] = true,
+        };
+        var reply = NativeHostRead.Reply(next, "root", frame, out var signal);
+        Assert.IsNotNull(signal);
+        Assert.AreEqual(1L, (long)reply["_meta"]![NativeHostRead.Key]!["through"]!);
+        Assert.IsFalse(NativeHostRead.Decode(reply, "root", cursor)!.Gap);
+        next.Disarm("root", signal);
+    }
+}

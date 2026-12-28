@@ -1415,12 +1415,18 @@ public sealed class AdapterHost
                     meta[NativeHostRead.Key] is JsonObject read)
                 {
                     var root = Text(read["root"]);
+                    var beforeNew = read.Count == 1 && read["beforeNew"] is JsonValue before &&
+                        before.TryGetValue<bool>(out var requested) && requested;
                     bool allowed;
                     lock (state) allowed = current == connection && !connection.IsLost &&
-                        root is { Length: > 0 } && live.Contains(root) && subagents.RootOf(root) is null;
-                    var reply = allowed && options.Ingress is { } ingress
-                        ? NativeHostRead.Reply(ingress, root!, read) : new JsonObject();
+                        (beforeNew || root is { Length: > 0 } && live.Contains(root) && subagents.RootOf(root) is null);
+                    var reply = new JsonObject();
+                    Task<bool>? changed = null;
+                    if (allowed && options.Ingress is { } ingress)
+                        reply = beforeNew ? NativeHostRead.NewBoundary(ingress) :
+                            NativeHostRead.Reply(ingress, root!, read, out changed);
                     await TryWriteAsync(connection, Response(id, reply));
+                    if (changed is not null) _ = AnnounceNativeChangeAsync(connection, root!, changed);
                     return;
                 }
                 await TryWriteAsync(connection, Response(id, Report()));
@@ -1862,6 +1868,19 @@ public sealed class AdapterHost
         {
             sendGate.Release();
         }
+    }
+
+    // A one-shot wakeup carries no updates or authority. The conductor
+    // fetches the next range using the cursor it actually consumed.
+    async Task AnnounceNativeChangeAsync(Connection connection, string root, Task<bool> signal)
+    {
+        try
+        {
+            if (await signal.WaitAsync(connection.Lost.Token))
+                await TryWriteAsync(connection, Notification(GorynychProtocol.MethodHostState, NativeHostRead.Change(root)));
+        }
+        catch (OperationCanceledException) when (connection.IsLost) { }
+        finally { options.Ingress!.Disarm(root, signal); }
     }
 
     async Task LostAsync(Connection connection)

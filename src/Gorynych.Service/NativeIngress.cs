@@ -19,7 +19,7 @@ internal interface INativeIngressStore
 
 /// <summary>One adapter connection, before compatibility conversion. A cursor
 /// only describes this retained window. It cannot acknowledge durable delivery.</summary>
-internal sealed class NativeIngress
+internal sealed partial class NativeIngress
 {
     internal readonly record struct Cursor(Guid Connection, string Root, long Position);
     internal sealed record Batch(Cursor Next, bool Gap, IReadOnlyList<NativeSessionUpdate> Updates);
@@ -78,13 +78,14 @@ internal sealed class NativeIngress
 
     // The full read begins immediately after this particular opening. Any
     // intervening reopen or forget invalidates it through Read's gap check.
-    internal Action BeginReplay(string root, out Cursor? after)
+    internal Action BeginReplay(string root, out Cursor? after, bool follow = false)
     {
         Entry? marker;
         lock (gate)
         {
             marker = Retain(new(root, null, new()), null);
             after = marker is null ? null : new(connection, root, position);
+            if (follow && after is { } start) opening = new(start);
         }
         return () =>
         {
@@ -140,6 +141,7 @@ internal sealed class NativeIngress
             retained.Enqueue(entry);
             bytes += size;
             position++;
+            Changed(entry);
             return entry;
         }
     }
@@ -149,6 +151,7 @@ internal sealed class NativeIngress
         retained.Clear();
         bytes = 0;
         position++;
+        Changed(null);
     }
 
     internal Batch Read(string root, Cursor? after = null)
