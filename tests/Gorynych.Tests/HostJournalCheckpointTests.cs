@@ -50,6 +50,7 @@ public sealed class HostJournalCheckpointTests
         });
         var first = journal.Checkpoint(0);
         Assert.IsNotNull(first.TextDigest);
+        Assert.AreEqual(journal.UnloadDigest(), first.FileDigest);
         Assert.AreSame(first, journal.Checkpoint(0, first));
         Assert.AreSame(first, Open().Checkpoint(0, first));
         Assert.AreEqual(first, Open().Checkpoint(0, first with { Position = 17 }));
@@ -71,6 +72,9 @@ public sealed class HostJournalCheckpointTests
 
         var restored = Open();
         restored.MarkTrimmed();
-        Assert.IsNull(restored.Checkpoint(0, second).TextDigest);
+        var trimmed = restored.Checkpoint(0, second);
+        Assert.IsNull(trimmed.TextDigest);
+        Assert.AreNotEqual(second.FileDigest, trimmed.FileDigest);
+        Assert.AreEqual(restored.UnloadDigest(), trimmed.FileDigest);
     }
 }

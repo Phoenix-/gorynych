@@ -977,7 +977,9 @@ public sealed partial class Conductor : IAsyncDisposable
                     record.OtherHostSeen?.Contains(stamp) != true) continue;
                 try
                 {
-                    if ((current?.Journal ?? NewJournal(id)).MatchesUnload(digest)) after[id] = through;
+                    if ((current?.Journal ?? NewJournal(id)).MatchesUnload(digest) ||
+                        options.VerifyHostJournalForTests && CanRecoverUnloaded(record, stamp, digest))
+                        after[id] = through;
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                 { ServiceLog.Warn($"{id}: cannot check the unloaded journal: {e.Message}"); }

@@ -246,6 +246,32 @@ public sealed partial class ClientV2FaceTests
             Assert.AreEqual(file is "missing" or "rollback", pos < original);
             Assert.AreEqual(file is "missing" or "rollback", disk < cursor);
             Assert.AreEqual(seen, feed.HostCursor(hostId));
+            if (verify && changed && !loaded && !reported)
+            {
+                // A receipt alone cannot retire a lost range. The host retained
+                // the digest from the unload, independently of the SQLite row.
+                var checks = report["_meta"]!["gorynych/host"]!["unloaded"]!.AsObject();
+                Assert.AreEqual(seen, (long)checks[Session]!["through"]!);
+                var proof = second.HostCursors(hostId, [], unloaded: checks)[Session];
+                if (check?.Mode == "legacy")
+                {
+                    Assert.IsNull(proof);
+                    Assert.IsTrue(journal.ReplayGap);
+                }
+                else
+                {
+                    Assert.AreEqual(seen, (long?)proof);
+                    Assert.IsFalse(journal.Trimmed);
+                    Assert.AreEqual(feed.PendingJournalRepair!.Prior.FileDigest, (string?)checks[Session]!["sha256"]);
+                    Assert.IsNull(second.HostCursors("other-host", [], unloaded: checks)[Session]);
+                    checks[Session]!["through"] = seen + 1;
+                    Assert.IsNull(second.HostCursors(hostId, [], unloaded: checks)[Session]);
+                    checks[Session]!["through"] = seen;
+                    checks[Session]!["sha256"] = new string('0', 64);
+                    Assert.IsNull(second.HostCursors(hostId, [], unloaded: checks)[Session]);
+                    Assert.IsNotNull(feed.PendingJournalRepair);
+                }
+            }
             if (check is not null)
             {
                 await check.ExerciseAsync(second, () => Start(restart: true), hosts, agent.Name,

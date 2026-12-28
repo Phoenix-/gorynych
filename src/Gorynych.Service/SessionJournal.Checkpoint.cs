@@ -98,7 +98,9 @@ public sealed partial class SessionJournal
         try
         {
             using var file = OpenJournal(FileAccess.Read, FileShare.Read | FileShare.Delete, snapshot: true);
-            return Convert.ToHexStringLower(SHA256.HashData(file));
+            // The surviving host knows the same digest, including prefix retention,
+            // for the journal the previous conductor saw at idle unload.
+            return UnloadHash(file.CopyTo);
         }
         catch (FileNotFoundException) { return "missing"; }
     }

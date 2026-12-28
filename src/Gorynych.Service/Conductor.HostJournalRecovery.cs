@@ -109,6 +109,19 @@ public sealed partial class SessionStore
 
 public sealed partial class Conductor
 {
+    // The host and the clean stop can agree about what was taken even when
+    // the file at restart is different. Only acknowledge that exact boundary
+    // with the feed already fenced against serving the damaged copy.
+    bool CanRecoverUnloaded(SessionRecord record, string stamp, string digest)
+    {
+        if (record.HostSeen != stamp || record.SwitchedOpenPending || record.HostPrompts is { Count: > 0 } ||
+            record.JournalCheckpoint is not { TextDigest: { Length: 64 }, Messages: > 0 } prior ||
+            prior.Position <= prior.InvalidThrough || prior.FileDigest != digest) return false;
+        var feed = Feed(record.SessionId);
+        return !feed.Retired && feed.PendingJournalRepair is { ObservedFile: not null } repair &&
+            repair.Prior == prior && !feed.Journal.Trimmed && !feed.Journal.ReplayGap;
+    }
+
     // One recovery for competing readers. Never wait for a running turn, move a
     // session, take a writer away from an active owner or send input to recover.
     async Task<(JsonRpcConnection Rpc, JsonObject? Opened)?> RecoverHostJournalAsync(SessionRecord record,

@@ -63,6 +63,7 @@ got an error.
 | --- | ---: | ---: |
 | `b10d4ee` | 8/16 | 16/56 |
 | `e823e25` | 16/16 | 4/56 |
+| `4ab44a3` with #251 and checkpoint recovery off | 16/16 | 16/56 |
 
 The matrix deliberately exercises faults. Counts do not estimate failure rates. In the 56 damaged
 runs on `e823e25`, both v2 readers got the correct text at the marker in 12
@@ -83,6 +84,23 @@ eight false refusals but also removes incidental protection for a missing
 prefix, altered text and an unavailable source after rollback. For an
 open session the silent loss reproduced on both builds. A v2 gap marker
 alone does not protect a v1 client with a stale position.
+
+[PR #251](https://github.com/Phoenix-/gorynych/pull/251) supersedes that
+unconditional cursor extension. On idle unload a supporting host retains
+the conductor's stream position and digest of the cached primary. After
+full eviction, the returning conductor requires a matching host receipt,
+the same position, the same primary bytes and the same prefix retention
+marker. A missing or changed copy still receives a gap. This check covers
+a subsequent unload on a supporting host. It cannot certify open sessions,
+repair old gaps or detect edits in the harness.
+
+On the combined branch, all eight fully evicted intact cases passed,
+including unjournaled command updates. Both v2 readers explicitly refused
+all 24 fully evicted damaged cases. In eight of those, a v1 client still
+received a position below its saved mark. The remaining 32 damaged cases
+had an open session or retained frames. All 32 failed the four-reader
+strict check. The local checkpoint experiment below covers a different
+recovery policy. Its extra checks remain disabled on the normal route.
 
 ## Limits of detection
 
@@ -114,18 +132,26 @@ a surviving host. The baseline above stays available as a control.
 On clean shutdown the conductor saves an optional `journalCheckpoint` in
 the session's existing SQLite row alongside the host receipts. It contains
 the last local position, the upper bound of retired positions, a SHA-256
-digest of the primary file bytes, the message count and an optional
-second digest for plain text. Its size is independent of the number of
-messages except for the integer widths. It stores no message contents or
-per-message ID mapping.
+digest of the prefix retention byte followed by the primary file bytes,
+the message count and an optional second digest for plain text. Its size
+is independent of the number of messages except for the integer widths.
+It stores no message contents or per-message ID mapping.
 
 On the first use of a feed the file digest checks the exact cache copy.
 A match permits normal replay, including legitimate gaps between journaled
 and taken host numbers. A missing or changed file blocks progressive output,
 fallback to cached text, positive client positions and ordinary prompt
-dispatch. The host still gets the SQLite receipt. Rewinding that stream
-could repeat work. A legacy receipt with no independent checkpoint leaves
-the session unavailable in this mode.
+dispatch. A legacy receipt with no independent checkpoint leaves the
+session unavailable in this mode.
+
+A full eviction with a damaged primary needs two separate checks in this
+experiment. The host's unload digest must match the clean checkpoint saved
+before the damage. Only then can a feed already blocked for repair confirm
+the previous host's position. A different host, position or digest, an
+existing gap or trim, or a missing text proof prevents that exception. The
+older experimental file hash omitted the retention byte and cannot serve
+as this proof. The normal service has no checkpoint exception. The direct
+native reader uses neither the checkpoint nor the damaged file.
 
 When a reader opens the session from the beginning, the experiment requests
 a full ACP v2 replay from the adapter. A second reader waits for the same
@@ -197,9 +223,9 @@ dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedNa
 
 ### Cost of the checkpoint
 
-A local Release microbenchmark used four synthetic primary files with
-alternating user and assistant messages, unique IDs and one ASCII text
-chunk per row. It timed `HostFileDigest()` on a fresh journal and
+Before the retention byte was added, a local Release microbenchmark
+used four synthetic primary files with alternating user and assistant
+messages, unique IDs and one ASCII text chunk per row. It timed `HostFileDigest()` on a fresh journal and
 `Checkpoint(0)` and `Checkpoint(0, previous)` on a loaded journal.
 The table gives the median of seven runs after a warm-up, with cached OS
 reads. The allocations are per operation on the calling thread, measured
