@@ -5,9 +5,10 @@ namespace Gorynych.Service;
 
 internal sealed partial class NativeTranscript
 {
-    // During a foreground turn the adapter can move work into and out of
-    // background. Preserve its lists verbatim. This experiment does not own
-    // detached work that survives the foreground or synthesize its outcome.
+    // A foreground idle can still list a direct child, including a child
+    // whose last reported state is unknown. Only the owner can clear a list.
+    internal bool HasBackground => background.Count != 0;
+
     readonly HashSet<(string, Entity)> declaredWork = [], finishedWork = [];
     readonly HashSet<string> backgroundMirrors = new(StringComparer.Ordinal);
     readonly Dictionary<(string Session, bool Mirror), IReadOnlyList<BackgroundWorkReference>> background = [];
@@ -25,8 +26,9 @@ internal sealed partial class NativeTranscript
         if (!row.TryGetPropertyValue("state", out var state)) return;
         if (state is null)
         {
+            // Removing the mirror says nothing about work it last listed.
+            if (background.ContainsKey((child, true))) throw Conductor.NativeHistoryUnavailable();
             backgroundMirrors.Remove(child);
-            background.Remove((child, true));
             return;
         }
         if (state is not JsonObject snapshot) throw Conductor.NativeHistoryUnavailable();
@@ -52,8 +54,10 @@ internal sealed partial class NativeTranscript
             return;
         }
 
-        if (!includeWork || state != "running") throw Conductor.NativeHistoryUnavailable();
         var items = list.References;
+        if (!includeWork || state != "running" &&
+            (state != "idle" || session != root || items.Any(item => item.Type != "subagent")))
+            throw Conductor.NativeHistoryUnavailable();
         foreach (var item in items)
             if (!Listed(session, item, replay: !opened)) throw Conductor.NativeHistoryUnavailable();
         background[key] = items;

@@ -154,8 +154,28 @@ is updated. In these windows refuse a new snapshot before its first frame
 and keep the existing streams running. When a nonempty list arrives while
 a reader writes its initial replay, deliver that list and the remaining
 suffix as live after the response. A missing list following a nonempty one
-cannot establish quiescence. Detached work past foreground idle, interactive
-requests and unknown addresses remain outside this path.
+cannot establish quiescence.
+
+The root can finish its foreground turn with a nonempty list of direct
+subagents. Keep the listed IDs even if a child's current state is
+`unknown` or a tool named `closeAgent` just finished. In an opening the
+parent must have supplied a current mirror before listing the child.
+A historical state, a removed mirror or a later update cannot justify that
+snapshot. During live output an early list can still precede its mirror.
+An idle list containing a terminal, tool or opaque item, an idle child's
+own nonempty list and interactive requests remain outside this experiment.
+
+A validated nonempty list holds its route independently of client
+membership. The bounded reader continues to pull when the last connection
+drops, even during its first replay. Another client can join that same
+opening. A shared `session/close` cannot stop the work behind another
+watcher. A successful native close by the last client can retire the route.
+An explicit empty list releases the hold for that source. With no readers
+and no remaining lists the pump stops and normal idle handling resumes.
+Losing the stream while work was listed leaves the route pinned. New
+readers must wait for route invalidation before opening from the beginning.
+Invalidation retires only that route's hold. It proves no child outcome.
+These holds live only in this process.
 
 ## New sessions and input
 

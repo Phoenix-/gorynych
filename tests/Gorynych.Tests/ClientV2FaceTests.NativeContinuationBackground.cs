@@ -50,6 +50,217 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    [DataRow("unknown")]
+    [DataRow("running")]
+    [DataRow("history")]
+    [DataRow("cleared")]
+    [DataRow("late")]
+    public async Task NativeContinuationIdleOpeningNeedsCurrentChildState(string state)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        var known = state is "running" or "unknown";
+        var idle = BusyChild();
+        idle["state"] = "idle";
+        var mirror = ChildMirror();
+        mirror["state"]!["state"] = known ? state : "unknown";
+        var frames = new List<byte[]>
+        {
+            RecordingFrame(Session, state == "history" ? mirror : DeclareWorker()),
+            RecordingFrame(WorkerId, new() { ["sessionUpdate"] = "replay_complete" }),
+            RecordingFrame(Session, new() { ["sessionUpdate"] = "replay_complete" }),
+        };
+        if (state is not ("history" or "late")) frames.Add(RecordingFrame(Session, mirror));
+        if (state == "cleared") frames.Add(RecordingFrame(Session,
+            FollowRow("""{"sessionUpdate":"subagent_update","sessionId":"nested-worker","state":null}""")));
+        frames.Add(RecordingFrame(Session, idle));
+        if (state == "late") frames.Add(RecordingFrame(Session, mirror));
+        var (service, adapter, journal) = RecordedService("codex-acp", Session, frames.ToArray());
+        await using var release = service;
+        await using var first = await ConnectAsync(service, 2, ct);
+        if (!known)
+        {
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => FollowLab.Open(first, ct));
+            Assert.IsEmpty(first.RoutedRows);
+            Assert.IsFalse(service.Feed(Session).HasBackgroundWork);
+        }
+        else
+        {
+            await FollowLab.Open(first, ct);
+            await using var joined = await ConnectAsync(service, 2, ct);
+            await FollowLab.Open(joined, ct);
+            await ActiveReaders(service, "codex-acp", Session, 2, ct);
+            Assert.IsTrue(service.Feed(Session).HasBackgroundWork);
+            foreach (var reader in new[] { first, joined })
+            {
+                var rows = reader.RoutedRows.ToArray();
+                Assert.AreEqual(2, rows.Count(r => (string?)r.Update["sessionUpdate"] == "replay_complete"));
+                Assert.IsTrue(JsonNode.DeepEquals(rows[^2].Update, mirror));
+                Assert.IsTrue(JsonNode.DeepEquals(rows[^1].Update, idle));
+            }
+        }
+        CollectionAssert.AreEqual(new[] { "initialize", "session/resume" }, adapter.Calls.ToArray());
+        Assert.IsFalse(File.Exists(journal));
+    }
+
+    [TestMethod]
+    public async Task NativeContinuationDisconnectDuringOpeningRetainsTheBackgroundUntilCleared()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        var listed = BusyChild();
+        listed["state"] = "idle";
+        var (service, adapter, journal) = RecordedService("codex-acp", Session,
+        [
+            RecordingFrame(Session, DeclareWorker()),
+            RecordingFrame(Session, new() { ["sessionUpdate"] = "replay_complete" }),
+            RecordingFrame(WorkerId, new() { ["sessionUpdate"] = "replay_complete" }),
+            RecordingFrame(Session, ChildMirror()),
+            RecordingFrame(Session, listed),
+        ]);
+        await using var release = service;
+        var wire = new Wire(service, "interrupted native replay");
+        await using var first = await ConnectAsync(service, 2, ct, wire: wire);
+        var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        wire.AfterWriteToLink(async line =>
+        {
+            if (line.Contains("replay_complete") && paused.TrySetResult()) await resume.Task.WaitAsync(ct);
+        });
+        var open = FollowLab.Open(first, ct);
+        var feed = service.Feed(Session);
+        try
+        {
+            await paused.Task.WaitAsync(ct);
+            Assert.IsTrue(feed.HasBackgroundWork);
+            Assert.IsEmpty(feed.Clients());
+            wire.Break();
+        }
+        finally { resume.TrySetResult(); }
+        await Assert.ThrowsExactlyAsync<IOException>(() => open.WaitAsync(ct));
+        await LinkHarness.Until(() => feed.UsersOutsideBackground == 0, "disconnected reader released").WaitAsync(ct);
+        Assert.IsTrue(feed.HasBackgroundWork);
+        await SendRecordedUpdate(adapter, Session, FollowRow("""{"sessionUpdate":"state_update","state":"idle","background":[]}"""));
+        await LinkHarness.Until(() => feed.Users == 0, "received empty list after interrupted replay").WaitAsync(ct);
+        Assert.IsFalse(feed.HasBackgroundWork);
+        Assert.IsEmpty(feed.Clients());
+        CollectionAssert.AreEqual(new[] { "initialize", "session/resume" }, adapter.Calls.ToArray());
+        Assert.IsFalse(File.Exists(journal));
+    }
+
+    [TestMethod]
+    public void NativeContinuationLosingAChildMirrorDoesNotClearItsBackground()
+    {
+        var transcript = new NativeTranscript(Session, follow: true, work: true);
+        void Project(JsonObject row) => transcript.Project(new NativeSessionUpdate(Session, null, row));
+        Project(new() { ["sessionUpdate"] = "replay_complete" });
+        Project(FollowRow("""{"sessionUpdate":"state_update","state":"idle","background":[]}"""));
+        transcript.ValidateOpening();
+        var mirror = ChildMirror();
+        mirror["state"]!["background"]!.AsArray().Add(new JsonObject { ["type"] = "_custom/task" });
+        Project(mirror);
+        Assert.IsTrue(transcript.HasBackground);
+        Assert.ThrowsExactly<JsonRpcException>(() =>
+            Project(FollowRow("""{"sessionUpdate":"subagent_update","sessionId":"nested-worker","state":null}""")));
+        Assert.IsTrue(transcript.HasBackground);
+    }
+
+    [TestMethod]
+    [DataRow("rejoin")]
+    [DataRow("close")]
+    [DataRow("clear")]
+    [DataRow("gap")]
+    [DataRow("revoke")]
+    public async Task NativeContinuationForegroundIdleDoesNotEndAnUnknownChild(string next)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(18));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(existing: "codex-acp");
+        var listed = BusyChild();
+        listed["state"] = "idle";
+        listed["stopReason"] = "end_turn";
+        var unknown = FollowRow("""{"sessionUpdate":"state_update","state":"unknown","background":[]}""");
+        var mirror = ChildMirror();
+        mirror["state"]!["state"] = "unknown";
+        await using (var a = await lab.Connect(ct))
+        await using (var b = await lab.Connect(ct))
+        {
+            await FollowLab.Open(a, ct);
+            await lab.Active(1, ct);
+            await lab.State("running");
+            await lab.Emit(DeclareWorker());
+            await lab.Emit(unknown, WorkerId);
+            await lab.Emit(mirror);
+            await lab.Emit(listed);
+            await LinkHarness.Until(() => a.Rpc.IsClosed || a.Rows.Any(r => JsonNode.DeepEquals(r, listed)),
+                "live foreground idle").WaitAsync(ct);
+            Assert.IsFalse(a.Rpc.IsClosed);
+            await FollowLab.Open(b, ct);
+            await lab.Active(2, ct);
+            foreach (var reader in new[] { a, b })
+            {
+                var rows = reader.RoutedRows.ToArray();
+                var child = Array.FindIndex(rows, r => r.SessionId == WorkerId && JsonNode.DeepEquals(r.Update, unknown));
+                var current = Array.FindIndex(rows, r => r.SessionId == Session && JsonNode.DeepEquals(r.Update, mirror));
+                Assert.IsTrue(child >= 0 && current >= 0 && current < rows.Length - 1);
+                Assert.IsTrue(JsonNode.DeepEquals(rows.Last().Update, listed));
+            }
+            Assert.IsTrue(lab.Feed.HasBackgroundWork);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => FollowLab.Close(b, ct));
+            await lab.Active(2, ct);
+        }
+
+        await lab.Active(0, ct);
+        Assert.IsTrue(lab.Feed.HasBackgroundWork);
+        Assert.AreEqual(1, lab.Feed.Users);
+        Assert.AreEqual(0, lab.Feed.UsersOutsideBackground);
+        var route = lab.Route;
+        switch (next)
+        {
+            case "close":
+            case "rejoin":
+                await using (var c = await lab.Connect(ct))
+                {
+                    await FollowLab.Open(c, ct);
+                    await lab.Active(1, ct);
+                    Assert.IsTrue(JsonNode.DeepEquals(c.Rows.Last(), listed));
+                    if (next == "close")
+                    {
+                        await FollowLab.Close(c, ct);
+                        Assert.IsNull(lab.Host.RouteOf(Session));
+                        Assert.IsFalse(c.Rpc.IsClosed);
+                        break;
+                    }
+                    await lab.State("idle");
+                    await LinkHarness.Until(() => !lab.Feed.HasBackgroundWork &&
+                        c.Rows.Last()["background"] is JsonArray { Count: 0 }, "owner cleared the list").WaitAsync(ct);
+                }
+                break;
+            case "clear":
+                await lab.State("idle");
+                await LinkHarness.Until(() => !lab.Feed.HasBackgroundWork, "clear without clients").WaitAsync(ct);
+                break;
+            case "gap":
+                lab.Ingress.Forget(Session);
+                await using (var reader = await lab.Connect(ct))
+                {
+                    await Assert.ThrowsExactlyAsync<JsonRpcException>(() => FollowLab.Open(reader, ct));
+                    Assert.IsEmpty(reader.Rows);
+                    Assert.IsTrue(lab.Feed.HasBackgroundWork);
+                }
+                goto case "revoke";
+            case "revoke":
+                lab.Host.MarkClosed(Session, route.Rpc);
+                break;
+        }
+        await LinkHarness.Until(() => lab.Feed.Users == 0, "native route no longer pinned").WaitAsync(ct);
+        Assert.IsFalse(lab.Feed.HasBackgroundWork);
+        Assert.AreEqual(1, lab.Resumes);
+        Assert.IsEmpty(lab.Calls);
+        lab.NoJournal();
+    }
+
+    [TestMethod]
     public async Task NativeContinuationListDuringReplayStaysLiveAfterTheReply()
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -140,7 +351,9 @@ public sealed partial class ClientV2FaceTests
     [DataRow("unannounced")]
     [DataRow("duplicate")]
     [DataRow("wrong-kind")]
-    [DataRow("idle")]
+    [DataRow("idle-opaque")]
+    [DataRow("idle-unannounced")]
+    [DataRow("idle-mixed")]
     [DataRow("missing")]
     [DataRow("null")]
     [DataRow("no-mirror")]
@@ -161,7 +374,19 @@ public sealed partial class ClientV2FaceTests
         {
             case "duplicate": list["background"]!.AsArray().Add(list["background"]![0]!.DeepClone()); break;
             case "wrong-kind": list["background"]![0] = new JsonObject { ["type"] = "terminal", ["terminalId"] = WorkerId }; break;
-            case "idle": list["state"] = "idle"; break;
+            case "idle-opaque":
+                list["state"] = "idle";
+                list["background"]![0] = new JsonObject { ["type"] = "_custom/task" };
+                break;
+            case "idle-unannounced":
+                list["state"] = "idle";
+                list["background"]![0]!["sessionId"] = "other-child";
+                break;
+            case "idle-mixed":
+                list["state"] = "idle";
+                Project(FollowRow("""{"sessionUpdate":"terminal_update","terminalId":"shell"}"""));
+                list["background"]!.AsArray().Add(new JsonObject { ["type"] = "terminal", ["terminalId"] = "shell" });
+                break;
             case "missing": Project(BusyChild()); list.Remove("background"); break;
             case "null": Project(BusyChild()); list["background"] = null; break;
         }

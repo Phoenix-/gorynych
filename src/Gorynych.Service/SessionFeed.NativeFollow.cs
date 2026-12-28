@@ -12,6 +12,11 @@ internal sealed partial class SessionFeed
     // reader holds only an index and never delays a peer or a host pull.
     NativeStream? native; // membership, frames and offsets under clientsGate
 
+    // Only the native reader consumes these lists. Pin this particular
+    // route independently of the compatibility feed's activity snapshots.
+    // An unreadable page must not turn a nonempty list into an idle signal.
+    volatile JsonRpcConnection? nativeBackground; // written under clientsGate
+
     internal bool HasNativeSubscription(ClientConnection client, HostLink link) =>
         ActiveNativeReader(client)?.Link == link;
 
@@ -45,15 +50,20 @@ internal sealed partial class SessionFeed
     internal void RevokeNative(JsonRpcConnection? source = null)
     {
         lock (clientsGate)
+        {
             if (native is { } stream && (source is null || stream.Link.Rpc == source))
                 stream.StopUnderGate(failed: true);
+            if (source is null || nativeBackground == source) nativeBackground = null;
+        }
     }
 
     Task DetachNativeUnderGate(ClientConnection client)
     {
         if (native is not { } stream || !stream.Readers.Remove(client, out var reader))
             return Task.CompletedTask;
-        if (stream.Readers.Count == 0) stream.StopUnderGate(failed: false);
+        // A disconnected last client cannot terminate a background child.
+        // Leave the bounded pump on this route until its owner clears it.
+        if (stream.Readers.Count == 0 && nativeBackground is null) stream.StopUnderGate(failed: false);
         else stream.SignalUnderGate();
         return reader.Active ? reader.Finished.Task : Task.CompletedTask;
     }
@@ -170,13 +180,19 @@ internal sealed partial class SessionFeed
                     reader.Next = reader.Prefix.Length;
                 }
             }
-            if (first) _ = stream.PumpAsync();
             return reader;
         }
         catch
         {
             reader.Remove();
             throw;
+        }
+        finally
+        {
+            // The first reader may disconnect after a validated page pins
+            // the route. A retained stream still has to observe a later
+            // empty list. A discarded stream already cancelled its lifetime.
+            if (first) _ = stream.PumpAsync();
         }
     }
 
@@ -271,6 +287,7 @@ internal sealed partial class SessionFeed
                 } while (cursor.Position < through);
                 transcript.ValidateOpening();
                 var canSnapshot = transcript.CanSnapshot;
+                bool released = false;
                 if (!OnRoute()) throw Conductor.NativeHistoryUnavailable();
                 lock (feed.clientsGate)
                 {
@@ -282,8 +299,15 @@ internal sealed partial class SessionFeed
                     CanSnapshot = canSnapshot;
                     if (rows.LastOrDefault(f => f.Session == feed.SessionId && f.Kind == "state_update") is { } state)
                         Running = UpdateMetadata.Text(state.Value["state"]) == "running";
-                    SignalUnderGate();
+                    feed.nativeBackground = transcript.HasBackground ? Link.Rpc : null;
+                    if (Readers.Count == 0 && feed.nativeBackground is null)
+                    {
+                        StopUnderGate(failed: false);
+                        released = true;
+                    }
+                    else SignalUnderGate();
                 }
+                if (released) feed.LastClientLeft?.Invoke();
             }
             catch
             {
