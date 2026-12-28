@@ -256,6 +256,7 @@ sealed class Wire
     public void HoldBackFromLink(Func<string, bool> which) => serviceOut.HoldBack = which;
 
     public void AfterWriteToService(Func<string, Task> action) => linkOut.AfterWrite = action;
+    public void AfterWriteToLink(Func<string, Task> action) => serviceOut.AfterWrite = action;
 
     /// <summary>What <see cref="HoldBackFromService"/> held goes to the service now, and nothing more waits.</summary>
     public Task LetGoToServiceAsync() => linkOut.LetGoAsync();

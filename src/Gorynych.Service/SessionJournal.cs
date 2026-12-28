@@ -104,13 +104,36 @@ public sealed partial class SessionJournal
     }
 
     /// <summary>Marks the journal <see cref="Trimmed"/>: it misses a part of the session's history.</summary>
-    public void MarkTrimmed()
+    public void MarkTrimmed() => MarkTrimmed(gap: false);
+
+    // Empty .trimmed files mean ordinary retention. A hole inside the
+    // retained history cannot be presented as a complete replay. Older
+    // builds still see a trimmed journal. No input or ID is stored here.
+    const string GapMarker = "missing-update";
+    bool unmarkedGap;
+
+    internal bool ReplayGap
+    {
+        get
+        {
+            lock (gate)
+            {
+                if (unmarkedGap) return true;
+                var file = new FileInfo(TrimmedPath);
+                return file.Exists && file.Length == GapMarker.Length && File.ReadAllText(TrimmedPath) == GapMarker;
+            }
+        }
+    }
+
+    internal void MarkReplayGap() => MarkTrimmed(gap: true);
+
+    void MarkTrimmed(bool gap)
     {
         lock (gate)
         {
             if (shadow is null || shadowStopped)
             {
-                WriteTrimmedMarker();
+                WriteTrimmedMarker(gap);
                 return;
             }
             JournalLease held;
@@ -118,18 +141,18 @@ public sealed partial class SessionJournal
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
                 StopShadow(e);
-                WriteTrimmedMarker();
+                WriteTrimmedMarker(gap);
                 return;
             }
             using (held)
             {
                 var mirror = BeginShadow();
-                try { WriteTrimmedMarker(); }
+                try { WriteTrimmedMarker(gap); }
                 catch { AbortShadow(mirror); throw; }
                 FinishShadow(mirror, journal =>
                 {
                     if (!Trimmed) throw new IOException("Primary trim marker was not written");
-                    journal.EnsureShadowTrimmed();
+                    journal.EnsureShadowTrimmed(gap);
                 });
             }
         }
@@ -599,6 +622,7 @@ public sealed partial class SessionJournal
             markRead = true;
             File.Delete(path);
             File.Delete(TrimmedPath);
+            unmarkedGap = false;
             File.Delete(MarkPath);
             File.Delete(PromptReceiptPath);
             foreach (var kept in KeptHistories()) File.Delete(kept);
@@ -733,6 +757,7 @@ public sealed partial class SessionJournal
                     this.mark = mark; markRead = true;
                 }
                 File.Delete(TrimmedPath);
+                unmarkedGap = false;
                 if (trimmed || compactTrimmed) WriteTrimmedMarker();
                 lines = all;
                 encoder = null;
@@ -1373,9 +1398,22 @@ public sealed partial class SessionJournal
         return true;
     }
 
-    void WriteTrimmedMarker()
+    void WriteTrimmedMarker(bool gap = false)
     {
-        try { File.WriteAllText(TrimmedPath, ""); }
+        if (gap)
+        {
+            unmarkedGap = true;
+            AtomicFile.WriteAllText(TrimmedPath, GapMarker);
+            unmarkedGap = false;
+            return;
+        }
+        // Another journal instance may have recorded a gap since the
+        // existence check. Never truncate its marker for ordinary retention.
+        try
+        {
+            if (!File.Exists(TrimmedPath))
+                File.Open(TrimmedPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read).Dispose();
+        }
         catch (IOException) { }
     }
 

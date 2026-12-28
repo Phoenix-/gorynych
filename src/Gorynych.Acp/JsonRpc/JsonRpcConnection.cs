@@ -163,12 +163,7 @@ public sealed class JsonRpcConnection : IAsyncDisposable
     public async Task<Task<JsonNode?>> StartRequestWithResultObserverAsync(string method, JsonNode? @params,
         Action<JsonNode?>? onReceipt, CancellationToken ct = default, Action? onSettled = null)
     {
-        var id = Interlocked.Increment(ref nextId);
-        var tcs = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        pending[id] = new PendingResponse(tcs, onReceipt, onSettled);
-        if (IsClosed) { pending.TryRemove(id, out _); throw new IOException($"{Name}: connection closed"); }
-        var message = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method };
-        if (@params is not null) message["params"] = @params;
+        var (id, message, tcs) = PrepareRequest(method, @params, onReceipt, onSettled);
         var registration = ct.Register(() =>
         {
             var waiting = onSettled is null ? pending.TryRemove(id, out _) : pending.ContainsKey(id);
@@ -186,6 +181,71 @@ public sealed class JsonRpcConnection : IAsyncDisposable
             throw;
         }
         return tcs.Task;
+    }
+
+    (long Id, JsonObject Message, TaskCompletionSource<JsonNode?> Result) PrepareRequest(string method,
+        JsonNode? parameters, Action<JsonNode?>? onReceipt, Action? onSettled)
+    {
+        var id = Interlocked.Increment(ref nextId);
+        var message = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method };
+        if (parameters is not null) message["params"] = parameters;
+        var tcs = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        pending[id] = new PendingResponse(tcs, onReceipt, onSettled);
+        if (IsClosed) { pending.TryRemove(id, out _); throw new IOException($"{Name}: connection closed"); }
+        return (id, message, tcs);
+    }
+
+    /// <summary>
+    /// Forward a request whose outcome belongs to the peer. Check admission under
+    /// the write gate. Once committed, relay cancellation after the request and
+    /// still await the actual response. Closing the connection ends the wait.
+    /// </summary>
+    public async Task<JsonNode?> ForwardRequestAsync(string method, JsonNode? parameters,
+        Func<bool> commit, CancellationToken ct) =>
+        await await StartForwardRequestAsync(method, parameters, commit, ct);
+
+    /// <summary>
+    /// Like ForwardRequestAsync, but release the caller's ordering gate after the frame is written.
+    /// A relay can distinguish explicit withdrawal from losing the downstream connection.
+    /// </summary>
+    public async Task<Task<JsonNode?>> StartForwardRequestAsync(string method, JsonNode? parameters,
+        Func<bool> commit, CancellationToken ct, Action<JsonNode?>? onReceipt = null, Func<bool>? canWithdraw = null)
+    {
+        ArgumentNullException.ThrowIfNull(commit);
+        ct.ThrowIfCancellationRequested();
+        var (id, message, result) = PrepareRequest(method, parameters, onReceipt, null);
+        try
+        {
+            if (!await WriteCoreAsync(message, commit, admission: ct).ConfigureAwait(false))
+            {
+                ct.ThrowIfCancellationRequested();
+                throw new JsonRpcException(JsonRpcException.InvalidRequest, "Forwarding no longer permitted.");
+            }
+        }
+        catch
+        {
+            pending.TryRemove(id, out _);
+            throw;
+        }
+
+        // Register after writing so the withdrawal cannot overtake the request.
+        return WaitForOutcomeAsync();
+
+        async Task<JsonNode?> WaitForOutcomeAsync()
+        {
+            using var registration = ct.Register(() => _ = WithdrawAsync());
+            return await result.Task.ConfigureAwait(false);
+        }
+
+        async Task WithdrawAsync()
+        {
+            try
+            {
+                await SendGuardedNotificationAsync(CancelNotification, new JsonObject { ["requestId"] = id },
+                    () => pending.ContainsKey(id) && (canWithdraw?.Invoke() ?? true)).ConfigureAwait(false);
+            }
+            catch (IOException) { /* Connection loss settles the pending call. */ }
+        }
     }
 
     public Task SendNotificationAsync(string method, JsonNode? @params, Action<int>? countBytes = null)
@@ -220,7 +280,8 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         public async Task FlushAsync(CancellationToken deadline = default)
         {
             if (bytes.WrittenCount == 0) return;
-            await connection.WriteFramesAsync(bytes.WrittenMemory, appendNewLine: false, commit: null, deadline).ConfigureAwait(false);
+            await connection.WriteFramesAsync(bytes.WrittenMemory, appendNewLine: false, commit: null,
+                admission: deadline, deadline: deadline).ConfigureAwait(false);
             var offset = 0;
             foreach (var length in frameLengths)
             {
@@ -256,19 +317,23 @@ public sealed class JsonRpcConnection : IAsyncDisposable
     async Task WriteAsync(JsonObject message, Action<int>? countBytes = null) =>
         await WriteCoreAsync(message, null, countBytes).ConfigureAwait(false);
 
-    async Task<bool> WriteCoreAsync(JsonObject message, Func<bool>? commit, Action<int>? countBytes = null)
+    async Task<bool> WriteCoreAsync(JsonObject message, Func<bool>? commit, Action<int>? countBytes = null,
+        CancellationToken admission = default)
     {
         var text = message.ToJsonString(WireOptions);
         var bytes = Encoding.UTF8.GetBytes(text);
-        if (!await WriteFramesAsync(bytes, appendNewLine: true, commit).ConfigureAwait(false)) return false;
+        if (!await WriteFramesAsync(bytes, appendNewLine: true, commit, admission).ConfigureAwait(false)) return false;
         countBytes?.Invoke(bytes.Length + NewLine.Length);
         Trace?.Invoke(">", text);
         return true;
     }
 
-    async Task<bool> WriteFramesAsync(ReadOnlyMemory<byte> bytes, bool appendNewLine, Func<bool>? commit, CancellationToken deadline = default)
+    async Task<bool> WriteFramesAsync(ReadOnlyMemory<byte> bytes, bool appendNewLine, Func<bool>? commit,
+        CancellationToken admission, CancellationToken deadline = default)
     {
-        using var waiting = deadline.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(stopping, deadline) : null;
+        // A forwarded request can be withdrawn while queued. Only a transport
+        // deadline may interrupt a frame once the write has begun.
+        using var waiting = admission.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(stopping, admission) : null;
         try
         {
             await writeGate.WaitAsync(waiting?.Token ?? stopping).ConfigureAwait(false);
@@ -281,7 +346,7 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         {
             if (IsClosed) throw new IOException($"{Name}: connection closed");
             // Expiry before we hand bytes to the stream has no effect on other writers.
-            deadline.ThrowIfCancellationRequested();
+            admission.ThrowIfCancellationRequested();
             try
             {
                 if (commit is not null && !commit()) return false;

@@ -20,6 +20,55 @@ public sealed class UpstreamV2ConnectionTests
     static JsonObject Object(string json) => JsonNode.Parse(json)!.AsObject();
 
     [TestMethod]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task KeyedReceiptCannotEnterThePlainPromptProjection(string name)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        var (clientRpc, localRpc) = Link();
+        var (upstreamRpc, fakeRpc) = Link();
+        await using var client = clientRpc;
+        await using var local = localRpc;
+        await using var upstream = upstreamRpc;
+        await using var fake = fakeRpc;
+        var calls = 0;
+        var published = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fake.RequestHandler = (req, token) =>
+        {
+            if (req.Method == "initialize") return Task.FromResult<JsonNode?>(Object(
+                """{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}"""));
+            if (req.Method == "session/new") return Task.FromResult<JsonNode?>(Object("""{"sessionId":"root"}"""));
+            if (req.Method != "session/prompt") throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
+            Interlocked.Increment(ref calls);
+            // The adapter retained this key. It sends its original receipt
+            // without a new user update, foreground work or terminal.
+            return Task.FromResult<JsonNode?>(Object("""{"messageId":"previous-input"}"""));
+        };
+        client.NotificationHandler = (_, args) =>
+        {
+            if ((string?)args?["update"]?["messageId"] is { } id) published.TrySetResult(id);
+            return Task.CompletedTask;
+        };
+        fake.Start();
+        new UpstreamV2Connection(local, upstream, name).Start();
+        client.Start();
+        await client.RequestAsync<InitializeRequest, InitializeResponse>("initialize",
+            new InitializeRequest { ProtocolVersion = 1, ClientInfo = new Implementation { Name = "test", Version = "1" } }, ct);
+        await client.SendRequestAsync("session/new", new JsonObject(), ct);
+        var call = client.SendRequestAsync("session/prompt", Object("""
+            {"sessionId":"root","prompt":[{"type":"text","text":"different"}],"idempotencyKey":"same-key",
+             "_meta":{"gorynych/promptId":"attempt","gorynych/promptAcceptance":true}}
+            """), ct);
+        var first = await Task.WhenAny(call, published.Task).WaitAsync(ct);
+        Assert.IsFalse(published.Task.IsCompleted, "A retained receipt published the retry body as a new input.");
+        Assert.AreSame(call, first);
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => call);
+        Assert.AreEqual(JsonRpcException.InvalidParams, error.Code);
+        Assert.AreEqual(0, calls);
+    }
+
+    [TestMethod]
     public async Task NativeObservationPreservesTerminalLifetimeAndReversedChildResults()
     {
         var (clientRpc, localRpc) = Link();

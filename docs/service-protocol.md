@@ -395,6 +395,7 @@ keys keep the `gorynych/` prefix until a domain for reverse-DNS keys is chosen.
 | `_gorynych/host_state` | method, conductor → host, `{}` → `{sessions, sessionStates, turns: [{sessionId, turn, promptId?}], buffered, requests, seq}`; notification, host → conductor, `{sessionStates}` | what a host that came back has; `sessionStates` maps open session IDs to their latest ACP `configOptions`, `modes`, and `models`; the notification restores these after replay. The optional [native read](session-runtime.md#pull-across-a-conductor-restart) uses negotiated `_meta` on this private method |
 | `_gorynych/host_replay` | method, conductor → host, `{after: {"<sessionId>": n}}` → `{replayed, trimmed}` | sends the session updates and accepted-steer records it kept after each session's cursor, and its open questions, then makes this conductor its own |
 | `_gorynych/host_stop` | method, conductor → host, `{}` → `{}` | the service shuts down: the host stops its agents and exits |
+| `gorynych/promptAcceptance` | private `_meta` between conductor and upstream projection on initialize result, prompt params and update params | `true` offers, requests and reports adapter-owned insertion. `"gap"` on an update signals lost early events. Neither flag is forwarded to the external adapter or the client |
 | `_gorynych/turn_ended` | notification, host → conductor, `{sessionId, turn, promptId?, result \| error}` | how a prompt ended, sent before its answer, numbered like an update; the conductor marks the turn's end from it |
 | `_gorynych/ask_answered` | notification, host → conductor, `{sessionId, askId, from?, result \| error}` | the agent's answer to a question it took by its own way in (Claude's channel), sent before the answer, numbered like an update: the next service gives it to the asker that comes back |
 | `_gorynych/steer_accepted` | notification, host → conductor, `{sessionId, messageId, promptId?, origin, prompt, outcome}` | an accepted `_session/steering` result, numbered and kept in the host's existing replay buffer before its answer: the next conductor journals it once, before the owning turn's end marker ([Adapter hosts](#adapter-hosts)) |
@@ -2055,6 +2056,37 @@ answer that follows marks nothing again. A conductor that goes before it read th
 restart, a crash) leaves the end to the next one, which finds the report after its cursor. So a
 turn that ends while no conductor is there is marked once, by the next one, and a client on the
 link gets its prompt's answer from the mark.
+
+**The insertion of a plain v2 prompt.** The conductor selects a live route
+that negotiated v2 and advertises `gorynych/promptAcceptance`. It rechecks
+that route before sending the request and accepting the result. The host
+projection strips the local attempt ID and the private flag before forwarding
+the prompt. Only a response for that RPC with a nonempty `messageId`
+produces the numbered `user_message_chunk`. The update's private prompt ID
+correlates the local turn. The message ID comes directly from the adapter.
+The private projection rejects a simultaneous `idempotencyKey` before
+dispatch. An adapter may answer a retry with a retained ID without
+starting a turn. In that case the retry body cannot be published as a
+new message and there may be no new terminal state to wait for.
+
+Updates can precede the response. The projection holds up to 512 early
+updates and 1 MiB per pending prompt across the root and its children.
+A complete early single text block for the returned ID takes precedence
+over the submitted text. Otherwise the live view uses the submitted block.
+The adapter's retained content is authoritative on native reopen. The
+foreground tracker and permission requests continue while the response
+is pending. Overflow marks the cache incomplete and reports a terminal
+error to the live reader. An idle with no evidence tying the completed
+work to the response cannot be credited to that prompt.
+
+During a restart the returning host can replay the numbered acceptance
+to a new conductor without a waiting caller. The mark at the end of the
+turn reports its outcome separately. Failure to write the local history
+after acceptance leaves the ID valid. A full v2 replay refuses a known
+hole before sending any frames. Normal bounded retention keeps its
+existing semantics. A full history replacement or deletion clears the
+hole marker. Failure to persist the marker protects only the current
+process. An ACK alone does not guarantee durable native history.
 
 **The acceptance of a steer.** A `_session/steering` result the agent accepted (`injected`, or a
 contract-violating `startedNewTurn` despite the opt-in) is kept before its answer: the host writes

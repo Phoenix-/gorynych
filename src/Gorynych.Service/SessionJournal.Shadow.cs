@@ -193,9 +193,10 @@ public sealed partial class SessionJournal
         catch (Exception e) { StopShadow(e); }
     }
 
-    void EnsureShadowTrimmed()
+    void EnsureShadowTrimmed(bool gap = false)
     {
-        if (!File.Exists(TrimmedPath)) File.WriteAllText(TrimmedPath, "");
+        if (gap) WriteTrimmedMarker(true);
+        else if (!File.Exists(TrimmedPath)) File.WriteAllText(TrimmedPath, "");
     }
 
     void AbortShadow(SessionJournal? journal)

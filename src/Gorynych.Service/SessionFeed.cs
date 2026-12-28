@@ -1461,10 +1461,27 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         finally { pendingKeyedPrompts.TryRemove(key, out _); }
     }
 
+    // The turn gate admits only one such request. The client can leave after
+    // dispatch. Its route, and the evidence that ends the wait, must still match.
+    internal sealed record AdapterPrompt(string PromptId, HostLink Route, V2Insertion Insertion)
+    {
+        public bool Revoked; // AgentHost route lock, including reopen on the same connection
+    }
+    internal volatile AdapterPrompt? PendingAdapterPrompt;
+
+    internal void MarkReplayGap()
+    {
+        try { Journal.MarkReplayGap(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        { ServiceLog.Warn($"{SessionId}: could not mark a journal gap ({e.GetType().Name})"); }
+    }
+
     internal sealed class V2Insertion(Action? checkReservation = null,
         Action<SessionJournal.PromptReceiptState>? commitReceipt = null)
     {
         public TaskCompletionSource Acknowledged { get; } = NewSignal();
+        public string? MessageId { get; set; }
+        public bool ForwardedForAcceptance { get; set; }
         public bool JournalAttempted { get; private set; }
         public bool Journaled { get; private set; }
         public bool Keyed => commitReceipt is not null;
@@ -1502,7 +1519,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     /// <summary>Commits the entire v2 submission, with the same journal rows for v1 watchers.</summary>
     internal async Task PublishV2PromptAsync(List<JsonObject> blocks, Action remember, V2Insertion insertion,
-        Func<bool> cancelled, CancellationToken ct)
+        Func<bool> cancelled, CancellationToken ct, string? confirmedId = null)
     {
         await gate.WaitAsync(ct);
         try
@@ -1513,9 +1530,30 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 ct.ThrowIfCancellationRequested();
                 if (Retired || cancelled())
                     throw new JsonRpcException(JsonRpcException.RequestCancelled, "The prompt did not reach insertion.");
+                if (confirmedId is not null)
+                {
+                    // Insertion happened at the adapter. A cache failure can
+                    // affect replay, never the truth of this response.
+                    insertion.MessageId = confirmedId;
+                    insertion.Acknowledged.TrySetResult();
+                }
                 insertion.BeforeAppend();
-                model = Journal.AppendModel(blocks);
-                insertion.AfterAppend();
+                try
+                {
+                    model = Journal.AppendModel(blocks);
+                    insertion.AfterAppend();
+                }
+                catch (Exception e) when (confirmedId is not null && e is IOException or UnauthorizedAccessException)
+                {
+                    ServiceLog.Warn($"{SessionId}: could not cache accepted input ({e.GetType().Name})");
+                    MarkReplayGap();
+                    // A failed append can have assigned a position which the next write will reuse.
+                    var writer = new JournalUpdateFormat.Writer();
+                    foreach (var block in blocks)
+                        if (block["_meta"] is JsonObject meta && meta.Remove(GorynychProtocol.MetaPosition) && meta.Count == 0)
+                            block.Remove("_meta");
+                    model = blocks.Select(block => writer.Encode(block)).ToArray();
+                }
             }
             for (var index = 0; index < blocks.Count; index++)
                 RememberConductorStart(blocks[index], model[index] as JsonObject);
@@ -1573,8 +1611,11 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 // The position was assigned before the failed write and may be assigned again
                 // after the journal reloads, so do not advertise it on this unjournaled update.
                 ServiceLog.Warn($"{SessionId}: journal append failed; delivering the update without it: {e.Message}");
+                // A missing row on either the root or a child makes a full replay
+                // of this adapter-owned prompt impossible, even after its ACK.
+                if (PendingAdapterPrompt is not null) MarkReplayGap();
                 // A missing step would make a nonempty interval look empty on restart.
-                if (root && JournalEvent.IsAgentStepRow(update))
+                else if (root && JournalEvent.IsAgentStepRow(update))
                 {
                     try { Journal.MarkTrimmed(); }
                     catch (Exception markerError) when (markerError is IOException or UnauthorizedAccessException)

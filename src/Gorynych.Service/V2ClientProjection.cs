@@ -21,6 +21,7 @@ internal static class V2ClientProjection
     [
         GorynychProtocol.CapLink, GorynychProtocol.MetaReplayFrom, GorynychProtocol.MetaPosition, GorynychProtocol.MetaSessionState,
         GorynychProtocol.MetaPromptId, GorynychProtocol.MetaPrompts, GorynychProtocol.MetaTurn,
+        UpstreamV2Connection.PromptAcceptance,
         GorynychProtocol.MetaAgentTurn, GorynychProtocol.MetaStopReason, GorynychProtocol.MetaError,
         GorynychProtocol.MetaSteered, GorynychProtocol.MetaMessageId, GorynychProtocol.MetaLocalCommand,
         GorynychProtocol.MetaHostSeq, GorynychProtocol.MetaHistoryMark, GorynychProtocol.MetaForegroundState, Hosts.NativeHostShadow.Key,
