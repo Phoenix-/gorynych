@@ -79,17 +79,19 @@ public sealed partial class ClientV2FaceTests
         // A child's later idle cannot close the parent's foreground interval.
         var feed = service.Feed(Session);
         await LinkHarness.Until(() => feed.Clients().Length == 2, "both readers active").WaitAsync(ct);
-        var closing = feed.QuiesceNativeAsync(feed.Clients()[0], ct);
+        var closing = FollowLab.Close(second, ct);
+        await LinkHarness.Until(() => feed.Clients().Any(client => client.IsClosingV2(Session)),
+            "client started session/close").WaitAsync(ct);
         var last = FollowRow("""{"sessionUpdate":"state_update","state":"idle","background":[]}""");
         await SendRecordedUpdate(adapter, WorkerId, last);
         await LinkHarness.Until(() => second.RoutedRows.Count > joined.Length, "second child idle").WaitAsync(ct);
         Assert.IsFalse(closing.IsCompleted);
         await SendRecordedUpdate(adapter, Session, last);
-        using (await closing.WaitAsync(ct))
-        {
-            await LinkHarness.Until(() => second.RoutedRows.Count == joined.Length + 2, "root idle delivered").WaitAsync(ct);
-            Assert.AreEqual(Session, second.RoutedRows.Last().SessionId);
-        }
+        await closing.WaitAsync(ct);
+        Assert.AreEqual(joined.Length + 2, second.RoutedRows.Count);
+        Assert.AreEqual(Session, second.RoutedRows.Last().SessionId);
+        Assert.IsTrue(JsonNode.DeepEquals(last, second.RoutedRows.Last().Update));
+        Assert.HasCount(1, feed.Clients());
         Assert.IsFalse(File.Exists(journal));
         CollectionAssert.AreEqual(new[] { "initialize", "session/resume" }, adapter.Calls.ToArray());
     }
