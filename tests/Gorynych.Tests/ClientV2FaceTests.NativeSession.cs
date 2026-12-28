@@ -389,6 +389,65 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task NativeSessionCloseAfterAckCannotUseThePriorIdle(bool senderCloses)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab();
+        await using var sender = await lab.Connect(ct);
+        await using var watcher = await lab.Connect(ct);
+        await lab.Create(sender, ct);
+        await FollowLab.Open(watcher, ct);
+        await lab.Active(2, ct);
+        var closingReader = senderCloses ? sender : watcher;
+        var other = senderCloses ? watcher : sender;
+        var cancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var page = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var wake = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lab.Source!.NotificationHandler = (method, _) =>
+        {
+            if (method == "session/cancel") cancel.TrySetResult();
+            return Task.CompletedTask;
+        };
+        lab.Answer = (_, _) => Task.FromResult<JsonNode?>(new JsonObject { ["messageId"] = "inserted" });
+        var reply = await sender.Rpc.SendRequestAsync("session/prompt", Prompt("work"), ct);
+        Assert.AreEqual("inserted", (string?)reply?["messageId"]);
+        lab.Hosts.WireOf(lab.Hosts[lab.Name]).HoldBackFromService(line =>
+        {
+            if (!line.Contains(NativeHostRead.Key)) return false;
+            if (line.Contains("\"changed\"")) wake.TrySetResult();
+            return line.Contains("\"rows\"") && page.TrySetResult();
+        });
+        var closing = FollowLab.Close(closingReader, ct);
+        try
+        {
+            await cancel.Task.WaitAsync(ct);
+            await page.Task.WaitAsync(ct);
+            // The page sampled by close still ends in the idle state that
+            // preceded the insertion. The native source now starts the turn.
+            await lab.State("running");
+            await lab.Message("user_message", "inserted", "work");
+            await wake.Task.WaitAsync(ct);
+        }
+        finally { await lab.Hosts.LetGoAsync(); }
+        await LinkHarness.Until(() => other.Rows.Any(r => (string?)r["messageId"] == "inserted"),
+            "other reader has the new foreground").WaitAsync(ct);
+        await LinkHarness.Until(() => closing.IsCompleted ||
+            closingReader.Rows.Any(r => (string?)r["messageId"] == "inserted"), "foreground or premature close").WaitAsync(ct);
+        var premature = closing.IsCompleted;
+        await lab.Emit(FollowRow("""{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled","background":[]}"""));
+        await closing.WaitAsync(ct);
+        Assert.IsFalse(premature);
+        Assert.AreEqual("cancelled", (string?)closingReader.Rows.Last()["stopReason"]);
+        Assert.AreEqual(1, closingReader.Rows.Count(row => (string?)row["messageId"] == "inserted"));
+        await lab.Active(1, ct);
+        Assert.AreEqual(1, lab.Calls.Count);
+        lab.NoJournal();
+    }
+
+    [TestMethod]
     [DataRow("collision")]
     [DataRow("overflow")]
     [DataRow("no-state")]

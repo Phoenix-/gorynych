@@ -1138,8 +1138,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     public string SessionId { get; } = sessionId;
     public SessionJournal Journal { get; } = journal;
-    volatile bool nativeHistoryOnly;
-    internal bool NativeHistoryOnly { get => nativeHistoryOnly; init => nativeHistoryOnly = value; }
+    internal bool NativeHistoryOnly { get; init; }
     public int PendingRequests => Volatile.Read(ref pendingRequests);
 
     public ClientConnection[] Clients()
@@ -1472,6 +1471,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     internal sealed record AdapterPrompt(string PromptId, HostLink Route, V2Insertion Insertion)
     {
         public bool Revoked; // AgentHost route lock, including reopen on the same connection
+        internal Task? NativeTurn { get; init; }
     }
     internal volatile AdapterPrompt? PendingAdapterPrompt;
 

@@ -12,8 +12,6 @@ internal sealed partial class SessionFeed
     // reader holds only an index and never delays a peer or a host pull.
     NativeStream? native; // membership, frames and offsets under clientsGate
 
-    internal void EnableNativeHistory() => nativeHistoryOnly = true;
-
     internal bool HasNativeSubscription(ClientConnection client, HostLink link, bool requireCreated = false)
     {
         lock (clientsGate)
@@ -56,7 +54,16 @@ internal sealed partial class SessionFeed
             stream = native ?? throw Conductor.NativeHistoryUnavailable();
             reader = stream.Readers.GetValueOrDefault(client) ?? throw Conductor.NativeHistoryUnavailable();
         }
+        // A prompt can already be acknowledged while its first running
+        // update is still in flight. Join exactly the dispatched request
+        // that preceded cancellation, even if it ends during the first pull.
+        var turn = PendingAdapterPrompt?.NativeTurn;
         await stream.RefreshAsync(ct);
+        if (turn is not null)
+        {
+            await turn.WaitAsync(ct);
+            await stream.RefreshAsync(ct);
+        }
         while (true)
         {
             Task changed;
@@ -109,7 +116,7 @@ internal sealed partial class SessionFeed
         RegisterNativeAsync(client, new(this, link, epoch, start, result, created: false), first: true, ct);
 
     internal async Task AttachNewNativeAsync(ClientConnection client, HostLink link, NativeHostRead.NewStart start,
-        CancellationToken ct, Action<Func<Task>>? afterAnswer = null)
+        CancellationToken ct, Action<Func<Task>> afterAnswer)
     {
         if (start.Link != link || start.Connection == Guid.Empty || start.Position < 0)
             throw Conductor.NativeHistoryUnavailable();
@@ -118,8 +125,7 @@ internal sealed partial class SessionFeed
         var reader = await RegisterNativeAsync(client, stream, first: true, ct);
         // No replay marker on session/new. Drain from index zero, including
         // notifications the host observed before we even knew the new ID.
-        if (afterAnswer is null) await reader.ActivateAsync();
-        else afterAnswer(reader.ActivateAsync);
+        afterAnswer(reader.ActivateAsync);
     }
 
     async Task<NativeReader> RegisterNativeAsync(ClientConnection client, NativeStream stream, bool first,

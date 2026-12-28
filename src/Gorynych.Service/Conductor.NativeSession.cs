@@ -82,11 +82,12 @@ public sealed partial class Conductor
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = attempt },
         };
         bool Withdrawn() => cancelled() || Draining || !feed.HasNativeSubscription(client, link, requireCreated: true);
+        var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await feed.TurnGate.WaitAsync(ct);
         try
         {
             if (Withdrawn()) throw new JsonRpcException(JsonRpcException.RequestCancelled, "No active submission.");
-            var pending = new SessionFeed.AdapterPrompt(attempt, link, insertion);
+            var pending = new SessionFeed.AdapterPrompt(attempt, link, insertion) { NativeTurn = ended.Task };
             feed.PendingAdapterPrompt = pending;
             Task<JsonNode?> turn;
             await feed.ForwardGate.WaitAsync(ct);
@@ -102,6 +103,7 @@ public sealed partial class Conductor
         {
             feed.PendingAdapterPrompt = null;
             feed.TurnGate.Release();
+            ended.TrySetResult();
         }
     }
 
