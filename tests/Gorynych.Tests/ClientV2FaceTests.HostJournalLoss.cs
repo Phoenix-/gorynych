@@ -111,6 +111,7 @@ public sealed partial class ClientV2FaceTests
                 DataDirectory = dir, ServiceId = "host-loss", AcpV2 = true, WriteV2JournalRecords = versioned,
                 Hosts = hosts, HostToken = InProcessHosts.Token,
                 NativeHistoryRootForTests = restart && native is not null ? Session : null,
+                FollowNativeHistoryForTests = restart && native?.Follow == true,
                 VerifyHostJournalForTests = verify && (restart || check?.Mode != "legacy" && native?.HasCheckpoint != false),
                 JournalShadow = check?.Mode == "shadow", JournalMaxEntries = check?.Mode is "dropped" or "limit" ? 16 : 5000,
                 JournalMaxBytes = check?.Mode == "bytes" ? 16 * 1024 : SessionJournal.DefaultMaxJournalBytes,
@@ -222,7 +223,7 @@ public sealed partial class ClientV2FaceTests
                 await native.ExerciseAsync(() => Start(restart: true), path, agent, hostId, cursor, marks, oldFirst, ct);
                 Assert.AreEqual(1, hosts.Launches);
                 Assert.AreEqual(count, prompts);
-                Assert.AreEqual(2, resumes);
+                Assert.AreEqual(native.ExpectedResumes, resumes);
                 lock (agent.Methods)
                 {
                     Assert.AreEqual(count + 1, agent.Methods.Count(m => m == "session/prompt"));

@@ -96,7 +96,7 @@ public sealed partial class ClientV2FaceTests
     }
 
     static async Task DiscoverNativeHistoryAsync(string adapter, List<JsonObject> first, List<JsonObject> next,
-        byte[]? cached, string root = Session)
+        byte[]? cached, string root = Session, bool follow = false)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = limit.Token;
@@ -133,6 +133,7 @@ public sealed partial class ClientV2FaceTests
         {
             DataDirectory = dir, ServiceId = "external", AcpV2 = true, Hosts = hosts, HostToken = InProcessHosts.Token,
             NativeHistoryRootForTests = root, VerifyHostJournalForTests = true,
+            FollowNativeHistoryForTests = follow,
         }, [adapterHost]))
         {
             hosts.Service = service;
@@ -143,9 +144,27 @@ public sealed partial class ClientV2FaceTests
             Assert.IsTrue(service.Store.Get(root) is { Listed: true, HostSeen: null, JournalCheckpoint: null });
             await b.Rpc.SendRequestAsync("session/resume", NativeHistoryCase.Request(root), ct);
             NativeHistoryCase.Exact(a, first, root);
-            NativeHistoryCase.Exact(b, next, root);
+            if (follow)
+            {
+                NativeHistoryCase.Exact(b, first, root);
+                var feed = service.Feed(root);
+                await LinkHarness.Until(() => feed.Clients().Length == 2, "external readers").WaitAsync(ct);
+                Assert.AreEqual(1, resumes);
+                await a.Rpc.SendRequestAsync("session/close", new JsonObject { ["sessionId"] = root }, ct);
+                await b.Rpc.SendRequestAsync("session/close", new JsonObject { ["sessionId"] = root }, ct);
+                Assert.IsEmpty(feed.Clients());
+                // Both readers left. A later client starts at the harness
+                // again, including work done outside this service.
+                await using var reopened = await ConnectAsync(service, 2, ct);
+                await reopened.Rpc.SendRequestAsync("session/resume", NativeHistoryCase.Request(root), ct);
+                NativeHistoryCase.Exact(reopened, next, root);
+            }
+            else
+            {
+                NativeHistoryCase.Exact(b, next, root);
+                Assert.IsEmpty(service.Feed(root).Clients());
+            }
             Assert.AreEqual(2, resumes);
-            Assert.IsEmpty(service.Feed(root).Clients());
             lock (source.Methods)
             {
                 Assert.Contains("session/list", source.Methods);
@@ -225,9 +244,11 @@ public sealed partial class ClientV2FaceTests
         Assert.ThrowsExactly<JsonRpcException>(() => Conductor.NativeHistoryRows(Session, rows));
     }
 
-    sealed class NativeHistoryCase(string mode, bool checkpoint = false)
+    sealed class NativeHistoryCase(string mode, bool checkpoint = false, bool follow = false)
     {
         internal bool HasCheckpoint => checkpoint;
+        internal bool Follow => follow;
+        internal int ExpectedResumes => follow && mode != "unavailable" ? 1 : 2;
         internal readonly NativeIngress Ingress = new(mode == "evicted" ? 4 : 128, 128 * 1024);
         int reads;
 
@@ -357,16 +378,32 @@ public sealed partial class ClientV2FaceTests
                         var response = await open;
                         Assert.IsNull(response?["_meta"]?[GorynychProtocol.MetaPosition]);
                         Assert.IsNull(response?["_meta"]?[NativeHostRead.Key]);
-                        Exact(reader, Source(n));
+                        Exact(reader, Source(follow ? 1 : n));
                     }
-                    Assert.IsEmpty(feed.Clients());
+                    var subscribed = follow && mode != "unavailable";
+                    if (subscribed)
+                        await LinkHarness.Until(() => feed.Clients().Length == n, "active native readers").WaitAsync(ct);
+                    else Assert.IsEmpty(feed.Clients());
                     var denied = await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
                         reader.Rpc.SendRequestAsync("session/prompt", Prompt("work"), ct));
-                    Assert.AreEqual(-32002, denied.Code);
-                    Assert.AreEqual(n, reads);
+                    Assert.AreEqual(subscribed ? JsonRpcException.InvalidParams : -32002, denied.Code);
+                    Assert.AreEqual(subscribed ? 1 : n, reads);
                 }
                 if (!oldFirst) await RejectPositions();
                 if (mode == "changes") Exact(first, Source(1));
+                if (follow && mode != "unavailable")
+                {
+                    var route = service.Agent(agent.Name).RouteOf(Session)!;
+                    Assert.IsTrue(feed.Clients().All(c => feed.HasNativeSubscription(c, route)));
+                    var patch = Row("""{"sessionUpdate":"agent_message","messageId":"offline","content":[{"type":"text","text":"late"}]}""");
+                    Ingress.Append(new(Session, null, patch));
+                    var expected = Source(1);
+                    expected.Add(patch);
+                    await LinkHarness.Until(() => first.Rows.Count >= expected.Count && second.Rows.Count >= expected.Count,
+                        "both readers caught up after restart").WaitAsync(ct);
+                    Exact(first, expected);
+                    Exact(second, expected);
+                }
                 Assert.AreEqual(receipt.MessageId, service.LookupPromptReceipt(Session, key));
             }
 
