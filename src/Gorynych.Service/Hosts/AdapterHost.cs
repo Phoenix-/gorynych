@@ -1794,7 +1794,10 @@ public sealed class AdapterHost
                         ["_meta"] = new JsonObject { [GorynychProtocol.MetaReportId] = f.Value.ReportId,
                             [GorynychProtocol.MetaHostTurnKind] = f.Value.TurnKind,
                             [GorynychProtocol.MetaReportDelivery] = f.Value.Delivery?.DeepClone() } }).ToArray()),
-                ["buffered"] = new JsonArray(buffer.Select(b => b.SessionId).Distinct(StringComparer.Ordinal).Select(s => (JsonNode)s).ToArray()),
+                // Replay compares every dropped sequence with the conductor's cursor.
+                // A closed session may have lost its last buffered frame but still need that comparison.
+                ["buffered"] = new JsonArray(buffer.Select(b => b.SessionId).Union(dropped.Keys, StringComparer.Ordinal)
+                    .Select(s => (JsonNode)s).ToArray()),
                 ["requests"] = asked.Count,
                 ["_meta"] = new JsonObject { [GorynychProtocol.CapHostReportNote] = new JsonObject { ["failure"] = noteReceiptFailure } },
                 ["seq"] = seq,
