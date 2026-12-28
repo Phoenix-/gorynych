@@ -199,12 +199,17 @@ internal sealed class UpstreamV2Session
         lock (gate) replayComplete = false;
     }
 
-    public Task BeginReplay()
+    bool nativeFollow, previousFollow;
+    public bool NativeFollow { get { lock (gate) return nativeFollow; } }
+
+    public Task BeginReplay(bool follow = false)
     {
         lock (gate)
         {
             if (replay is not null)
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "This session is already replaying.");
+            previousFollow = nativeFollow;
+            nativeFollow = follow;
             updates = new UpstreamV2Updates();
             replayComplete = false;
             chunked.Clear();
@@ -212,10 +217,11 @@ internal sealed class UpstreamV2Session
         }
     }
 
-    public void EndReplay()
+    public void EndReplay(bool accepted = true)
     {
         lock (gate)
         {
+            if (!accepted) nativeFollow = previousFollow;
             replay = null;
             pendingMessage = null;
         }

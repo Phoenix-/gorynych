@@ -334,10 +334,11 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     {
         var sessionId = (string)parameters["sessionId"]!;
         if (v2Steering) await FinishSteerBufferAsync(session);
-        var replay = session.BeginReplay();
         // Private load option on the test host link only. Do not send it to the agent.
         var requestStart = RequestsNativeHistory(parameters);
         var follow = requestStart && UpdateMetadata.Text(parameters["_meta"]?[Hosts.NativeHostRead.Key]) == "follow";
+        var replay = session.BeginReplay(follow);
+        bool accepted = false;
         if (requestStart) parameters["_meta"]!.AsObject().Remove(Hosts.NativeHostRead.Key);
         NativeIngress.Cursor? after = null;
         var acceptReplay = Ingress?.BeginReplay(sessionId, out after, follow);
@@ -380,6 +381,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                     ["connection"] = start.Connection.ToString("D"), ["position"] = start.Position,
                 };
             }
+            accepted = true;
             return opened;
         }
         catch
@@ -387,7 +389,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             if (opening) ForgetSession(sessionId);
             throw;
         }
-        finally { session.EndReplay(); }
+        finally { session.EndReplay(accepted); }
     }
 
     void ForgetSession(string id)
@@ -678,6 +680,15 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             var root = owner ?? id;
             if (openSessions.ContainsKey(root) && !openSessions.ContainsKey(child))
                 subagents.Announce(id, child, root);
+        }
+        // The native subscription owns this child through its root. A
+        // down-converted copy with only the child's address would look like
+        // a separate session to the conductor and create a second journal.
+        if (owner is not null && batch is null &&
+            sessions.TryGetValue(owner, out var direct) && direct.NativeFollow)
+        {
+            session.ObserveBoundary(update);
+            return;
         }
         if (owner is null && batch is null && !session.Reopening &&
             UpdateMetadata.Text(update["sessionUpdate"]) is "user_message" or "user_message_chunk" &&

@@ -8,53 +8,58 @@ namespace Gorynych.Service;
 // the opening. Nothing from a partly validated pull is published.
 internal sealed partial class NativeTranscript(string root, bool follow, bool created = false, bool work = false)
 {
-    internal sealed record Frame(string Kind, JsonObject Value);
+    internal sealed record Frame(string Session, string Kind, JsonObject Value);
     readonly bool includeWork = work && follow && !created;
     readonly bool isNew = created;
-    bool marked = created, hasState;
+    readonly HashSet<string> marked = new(StringComparer.Ordinal);
+    readonly Dictionary<string, string> parents = new(StringComparer.Ordinal);
+    bool hasState;
     long bytes;
     int count;
 
     internal void ValidateOpening()
     {
-        if (!marked || !isNew && !hasState) throw Conductor.NativeHistoryUnavailable();
+        // Every marker has a known, distinct session. Children can finish
+        // earlier or later than their parent, including an empty replay.
+        if (!isNew && (marked.Count != parents.Count + 1 || !hasState))
+            throw Conductor.NativeHistoryUnavailable();
     }
 
     internal Frame? Project(NativeSessionUpdate item)
     {
         var row = item.Update;
         var kind = UpdateMetadata.Text(row["sessionUpdate"]);
-        if (item.SessionId != root || item.OwnerSessionId is not null ||
+        var session = item.SessionId;
+        if ((session == root ? item.OwnerSessionId is not null
+                : item.OwnerSessionId != root || !parents.ContainsKey(session)) ||
             item.ForegroundInterval is not null && (!follow || item.History) ||
-            row["_meta"] is not (null or JsonObject) || SubagentRouting.IsPreview(row) || kind is null)
+            row["_meta"] is not (null or JsonObject) || SubagentRouting.SessionOf(row) is not null || kind is null)
             throw Conductor.NativeHistoryUnavailable();
 
+        bool complete = isNew || marked.Contains(session);
         if (item.History)
         {
-            if (marked) throw Conductor.NativeHistoryUnavailable();
+            if (complete) throw Conductor.NativeHistoryUnavailable();
             // An asynchronous usage sample from an earlier opening cannot
             // describe history. This reader also offers no fork operations.
             if (kind is "usage_update" or "cursor_update") return null;
-            ValidatePatch(kind, row, history: true);
+            ValidatePatch(session, kind, row, history: true);
         }
-        else if (!marked)
+        else if (!complete)
         {
             if (kind != "replay_complete") throw Conductor.NativeHistoryUnavailable();
-            marked = true;
+            marked.Add(session);
         }
         else if (kind == "state_update")
         {
-            var state = UpdateMetadata.Text(row["state"]);
-            if (state != "idle" && !(follow && state == "running") ||
-                row["background"] is not (null or JsonArray { Count: 0 }))
-                throw Conductor.NativeHistoryUnavailable();
-            hasState = true;
+            CheckState(row, child: session != root);
+            if (session == root) hasState = true;
         }
         else if (kind is not ("session_info_update" or "usage_update" or "config_option_update" or "available_commands_update"))
         {
             if (!follow) throw Conductor.NativeHistoryUnavailable();
             if (kind == "cursor_update") return null;
-            if (kind != "notice") ValidatePatch(kind, row, history: false);
+            if (kind != "notice") ValidatePatch(session, kind, row, history: false);
         }
 
         var visible = V2ClientProjection.Update(item, history: false) ?? throw Conductor.NativeHistoryUnavailable();
@@ -63,52 +68,67 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
         if (follow && (++count > NativeIngress.FollowMaxRows ||
             (bytes += Encoding.UTF8.GetByteCount(visible.ToJsonString())) > NativeIngress.FollowMaxBytes))
             throw Conductor.NativeHistoryUnavailable();
-        return new(kind, visible);
+        return new(session, kind, visible);
+    }
+
+    void CheckState(JsonObject row, bool child)
+    {
+        var state = UpdateMetadata.Text(row["state"]);
+        if (state != "idle" && !(follow && state == "running") && !(child && state == "unknown") ||
+            row["background"] is not (null or JsonArray { Count: 0 }))
+            throw Conductor.NativeHistoryUnavailable();
     }
 
     // Only the first reader consumes the adapter's literal replay. For a
     // later reader on this same opening build a fresh boundary, keeping all
     // message patches in order and current session data outside history.
-    internal static IEnumerable<JsonObject> Snapshot(Frame[] frames)
+    readonly record struct Control(string Session, string Kind, string? Child);
+
+    internal static IEnumerable<Frame> Snapshot(string root, Frame[] frames)
     {
-        var current = new Dictionary<string, (int Order, JsonObject Row)>();
-        var clear = new HashSet<string>();
-        var hasContent = new HashSet<Entity>();
-        JsonObject? marker = null;
+        var current = new Dictionary<Control, (int Order, JsonObject Row)>();
+        var clear = new HashSet<Control>();
+        var hasContent = new HashSet<(string, Entity)>();
+        var markers = new Dictionary<string, Frame>(StringComparer.Ordinal);
         for (int i = 0; i < frames.Length; i++)
         {
-            var (kind, row) = frames[i];
+            var (session, kind, row) = frames[i];
+            var key = new Control(session, kind, kind == "subagent_update" ? (string?)row["sessionId"] : null);
             switch (kind)
             {
                 case "replay_complete":
-                    marker = row;
+                    markers.Add(session, frames[i]);
                     break;
                 case "notice":
                     break;
                 case "state_update":
                 case "config_option_update":
                 case "available_commands_update":
-                    current[kind] = (i, row);
+                    current[key] = (i, row);
                     break;
+                case "subagent_update" when !markers.ContainsKey(session):
+                    yield return frames[i];
+                    break;
+                case "subagent_update":
                 case "session_info_update":
                 case "usage_update":
-                    if (!current.TryGetValue(kind, out var previous)) previous = (i, new());
-                    // Both are upserts. Omitted fields survive (including
+                    if (!current.TryGetValue(key, out var previous)) previous = (i, new());
+                    // These are upserts. Omitted fields survive (including
                     // usage.cost), _meta patches only its top-level keys.
-                    foreach (var (key, value) in row)
+                    foreach (var (field, value) in row)
                     {
-                        if (key == "_meta" && value is JsonObject patch)
+                        if (field == "_meta" && value is JsonObject patch)
                         {
-                            var meta = (previous.Row[key] ??= new JsonObject()).AsObject();
-                            foreach (var (name, field) in patch) meta[name] = field?.DeepClone();
+                            var meta = (previous.Row[field] ??= new JsonObject()).AsObject();
+                            foreach (var (name, patchValue) in patch) meta[name] = patchValue?.DeepClone();
                         }
                         else
                         {
-                            if (key == "_meta") clear.Add(kind);
-                            previous.Row[key] = value?.DeepClone();
+                            if (field == "_meta") clear.Add(key);
+                            previous.Row[field] = value?.DeepClone();
                         }
                     }
-                    current[kind] = (i, previous.Row);
+                    current[key] = (i, previous.Row);
                     break;
                 default:
                     // A joining reader gets replay semantics even for rows
@@ -117,25 +137,29 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
                     var entity = Entity.From(kind, row);
                     if (kind != entity.Kind)
                     {
-                        if (hasContent.Add(entity)) yield return entity.Reset();
+                        if (hasContent.Add((session, entity))) yield return new(session, entity.Kind, entity.Reset());
                     }
-                    else if (row.ContainsKey(entity.Field)) hasContent.Add(entity);
-                    yield return row;
+                    else if (row.ContainsKey(entity.Field)) hasContent.Add((session, entity));
+                    yield return frames[i];
                     break;
             }
         }
-        yield return marker ?? new JsonObject { ["sessionUpdate"] = "replay_complete" };
-        foreach (var (kind, entry) in current.OrderBy(e => e.Value.Order))
+        // A newly created session has no upstream replay. All other
+        // markers, including each child's, were required at the reply.
+        if (markers.Count == 0)
+            yield return new(root, "replay_complete", new() { ["sessionUpdate"] = "replay_complete" });
+        foreach (var marker in markers.Values) yield return marker;
+        foreach (var (key, entry) in current.OrderBy(e => e.Value.Order))
         {
             // A whole-map clear followed by a patch cannot be expressed as
             // one upsert to a client that still has its earlier metadata.
-            if (clear.Contains(kind) && entry.Row["_meta"] is JsonObject)
+            if (clear.Contains(key) && entry.Row["_meta"] is JsonObject)
             {
                 var reset = entry.Row.DeepClone().AsObject();
                 reset["_meta"] = null;
-                yield return reset;
+                yield return new(key.Session, key.Kind, reset);
             }
-            yield return entry.Row;
+            yield return new(key.Session, key.Kind, entry.Row);
         }
     }
 }

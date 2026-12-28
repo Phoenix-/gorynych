@@ -267,7 +267,7 @@ internal sealed partial class SessionFeed
                     next = cursor;
                     if (rows.Count == 0) return;
                     Frames.AddRange(rows);
-                    if (rows.LastOrDefault(f => f.Kind == "state_update") is { } state)
+                    if (rows.LastOrDefault(f => f.Session == feed.SessionId && f.Kind == "state_update") is { } state)
                         Running = UpdateMetadata.Text(state.Value["state"]) == "running";
                     SignalUnderGate();
                 }
@@ -326,7 +326,7 @@ internal sealed partial class SessionFeed
         {
             try
             {
-                var history = LiteralReplay ? Prefix.Select(f => f.Value) : NativeTranscript.Snapshot(Prefix);
+                var history = LiteralReplay ? Prefix : NativeTranscript.Snapshot(feed.SessionId, Prefix);
                 foreach (var row in history) await WriteAsync(row, ct);
                 Prefix = [];
                 // Check for a gap during client I/O, then finish a fixed
@@ -336,8 +336,8 @@ internal sealed partial class SessionFeed
                 lock (feed.clientsGate) end = stream.Frames.Count;
                 while (Next < end)
                 {
-                    JsonObject row;
-                    lock (feed.clientsGate) row = stream.Frames[Next++].Value;
+                    NativeTranscript.Frame row;
+                    lock (feed.clientsGate) row = stream.Frames[Next++];
                     await WriteAsync(row, ct);
                 }
                 ct.ThrowIfCancellationRequested();
@@ -387,8 +387,8 @@ internal sealed partial class SessionFeed
             finally { feed.ForwardGate.Release(); }
         }
 
-        Task WriteAsync(JsonObject row, CancellationToken ct) =>
-            feed.SendNativeRowAsync(Client, row.DeepClone(), Current, ct);
+        Task WriteAsync(NativeTranscript.Frame row, CancellationToken ct) =>
+            feed.SendNativeRowAsync(Client, row.Value.DeepClone(), Current, ct, row.Session);
 
         async Task DrainAsync()
         {
@@ -396,12 +396,12 @@ internal sealed partial class SessionFeed
             {
                 while (true)
                 {
-                    JsonObject? row = null;
+                    NativeTranscript.Frame? row = null;
                     Task? changed = null;
                     lock (feed.clientsGate)
                     {
                         if (!CurrentUnderGate) return;
-                        if (!Paused && Next < stream.Frames.Count) row = stream.Frames[Next].Value;
+                        if (!Paused && Next < stream.Frames.Count) row = stream.Frames[Next];
                         else changed = stream.Changed.Task;
                     }
                     if (changed is not null)

@@ -124,10 +124,11 @@ internal sealed partial class SessionFeed
 
     // One writer can be queued behind a different operation on this RPC.
     // Recheck the opening inside the JSON-RPC write gate, without host I/O.
-    async Task SendNativeRowAsync(ClientConnection client, JsonNode row, Func<bool> current, CancellationToken ct)
+    async Task SendNativeRowAsync(ClientConnection client, JsonNode row, Func<bool> current, CancellationToken ct,
+        string? session = null)
     {
         ct.ThrowIfCancellationRequested();
-        var write = client.Rpc.SendGuardedNotificationAsync(AcpMethods.Client.SessionUpdate, Notification(row),
+        var write = client.Rpc.SendGuardedNotificationAsync(AcpMethods.Client.SessionUpdate, Notification(row, session),
             () => !ct.IsCancellationRequested && !Retired && current());
         if (await WriteClientAsync(client, write) && await write) return;
         ct.ThrowIfCancellationRequested();
