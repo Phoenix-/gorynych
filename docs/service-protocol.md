@@ -2088,9 +2088,12 @@ replay from the start without using or replacing the old file. It accepts no pri
 position. Its [subscription extension](native-session-integration.md) shares one native
 replay and a live tail. A further test option accepts tools, terminals, compactions
 and child sessions with explicit replay boundaries on the same connection.
-A separate creation option permits adapter-confirmed unkeyed text
-input only on the new opening. These experiments run only in tests. The default service
-still assumes both stores stayed together.
+Separate options allow adapter-confirmed unkeyed text on the new opening
+or on one selected existing root. The host advertises `guardPrompt` inside
+`_meta["gorynych/nativeRead"]` on a private page. The conductor returns the
+root, connection and position under that key for the host to check at the
+upstream write gate. The cursor stays private to this exchange. These experiments
+run only in tests. The default service still assumes both stores stayed together.
 
 **The end of a turn.** Before it answers a `session/prompt`, the host reports how it ended:
 `_gorynych/turn_ended {sessionId, turn, promptId?, result | error}`, numbered. The conductor marks
