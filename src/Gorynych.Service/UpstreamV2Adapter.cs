@@ -145,7 +145,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         {
             if (request.Method == AcpMethods.Agent.SessionPrompt && UpdateMetadata.Text(request.Params?["sessionId"]) is { } id)
             {
-                if (Ingress?.OwnsNewKeys(id) == true)
+                if (Ingress?.IsKeyRoot(id) == true)
                     (nativeWrites ??= new()).Arrived(request.Sequence);
                 else promptWrites.TryAdd(id, new PromptWrite(request.Sequence));
             }
@@ -154,7 +154,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         {
             if (method == AcpMethods.Agent.SessionCancel && UpdateMetadata.Text(args?["sessionId"]) is { } id)
             {
-                if (nativeWrites is not null && Ingress?.OwnsNewKeys(id) == true)
+                if (nativeWrites is not null && Ingress?.IsKeyRoot(id) == true)
                     await nativeWrites.ThroughLatest();
                 else if (promptWrites.TryGetValue(id, out var write)) await write.Written.Task;
             }
@@ -237,7 +237,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         {
             try
             {
-                if (nativeWrites is not null && Ingress?.OwnsNewKeys(sessionId) == true)
+                if (nativeWrites is not null && Ingress?.IsKeyRoot(sessionId) == true)
                 {
                     await nativeWrites.Before(request.Sequence);
                     if (Ingress.IsKeyedSubmission(request.Method, parameters))

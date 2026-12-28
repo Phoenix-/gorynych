@@ -310,6 +310,8 @@ public sealed partial class ClientV2FaceTests
             Assert.IsEmpty(second.Rows);
             Assert.IsFalse(pending.IsCompleted);
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => NativeKeySend(second, "early", ct));
+            var (connection, position) = lab.Ingress.Boundary();
+            await NativeKeyHostMustRefuse(lab, new(connection, Session, position), ct);
             Assert.IsEmpty(lab.Calls);
         }
         finally { release.TrySetResult(); }
@@ -348,7 +350,24 @@ public sealed partial class ClientV2FaceTests
         Assert.AreEqual(1, lab.Resumes);
         foreach (var key in new[] { "one", "two" })
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => NativeKeySend(first, key, ct));
+        var cursor = lab.Feed.ActiveNativeReader(lab.Feed.Clients().Single())!.InputCursor();
+        await NativeKeyHostMustRefuse(lab, cursor, ct);
         Assert.AreEqual(1, lab.Calls.Count);
         lab.NoJournal();
+    }
+
+    // Exercise the private hop directly. A current, fully retained range
+    // must not grant an old or provisional opening the right to submit.
+    static async Task NativeKeyHostMustRefuse(NativeSessionLab lab, NativeIngress.Cursor cursor, CancellationToken ct)
+    {
+        Assert.IsTrue(lab.Ingress.Covers(cursor));
+        var args = Keyed(Session, "probe", "the same");
+        args["_meta"] = new JsonObject { [NativeHostRead.Key] = NativeHostRead.PromptCursor(cursor) };
+        var calls = lab.Calls.Count;
+        var attempt = lab.Route.Rpc.SendRequestAsync("session/prompt", args, ct);
+        await LinkHarness.Until(() => attempt.IsCompleted || lab.Calls.Count != calls,
+            "private submission refused or dispatched").WaitAsync(ct);
+        Assert.AreEqual(calls, lab.Calls.Count);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => attempt);
     }
 }

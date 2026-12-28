@@ -9,19 +9,33 @@ internal sealed partial class NativeIngress
 {
     // Both sides of the test host must share this one claimed ingress.
     // The stream's creation cursor comes from the actual host RPC.
-    string? newKeyRoot;
+    internal sealed class NewKeys(string root)
+    {
+        internal readonly string Root = root;
+        internal volatile bool Active; // written only under the stream's clientsGate
+    }
+
+    NewKeys? newKeys;
 
     internal bool CanBindNewKeys(Guid opening) =>
-        connection == opening && Volatile.Read(ref claimed) == 1 && Volatile.Read(ref newKeyRoot) is null;
+        connection == opening && Volatile.Read(ref claimed) == 1 && Volatile.Read(ref newKeys) is null;
 
-    internal bool BindNewKeys(Guid opening, string root) =>
-        CanBindNewKeys(opening) && Interlocked.CompareExchange(ref newKeyRoot, root, null) is null;
+    internal NewKeys PrepareNewKeys(Guid opening, string root)
+    {
+        var scope = new NewKeys(root);
+        if (!CanBindNewKeys(opening) || Interlocked.CompareExchange(ref newKeys, scope, null) is not null)
+            throw Conductor.NativeHistoryUnavailable();
+        return scope;
+    }
 
-    internal bool OwnsNewKeys(string root) => root == Volatile.Read(ref newKeyRoot);
+    // Keep classifying attempts for this root even after revocation. A
+    // delayed request must never fall back to ordinary prompt processing.
+    internal bool IsKeyRoot(string root) => Volatile.Read(ref newKeys)?.Root == root;
+    internal bool OwnsNewKeys(string root) => Volatile.Read(ref newKeys) is { Active: true } scope && scope.Root == root;
 
     internal bool IsKeyedSubmission(string method, JsonNode? parameters) =>
         method == AcpMethods.Agent.SessionPrompt && parameters is JsonObject obj && obj.ContainsKey("idempotencyKey") &&
-        UpdateMetadata.Text(obj["sessionId"]) is { } root && OwnsNewKeys(root);
+        UpdateMetadata.Text(obj["sessionId"]) is { } root && IsKeyRoot(root);
 }
 
 internal sealed partial class UpstreamV2Connection

@@ -21,10 +21,11 @@ deployment switch or client extension.
 * Reject a reused root, a pre-existing catalog entry, a journal, a trim marker
   or a prompt receipt file. The file check reads only metadata. It can veto a
   creation. An empty directory alone cannot grant permission.
-* Bind the new root only after writing the successful creation response.
-  A direct ACP v2 client must have an active subscription on that same live
-  opening. A second client may join it. Losing the last reader ends the
-  grant. A subsequent [resume from the beginning](https://agentclientprotocol.com/protocol/v2/session-setup)
+* Prepare a disabled grant for that root. Activate it when the creator
+  becomes a reader after writing the successful creation response. A direct
+  ACP v2 client must have an active subscription on that same live opening.
+  A second client may join it. Losing the last reader revokes the grant at
+  the host as well. A valid cursor alone cannot reactivate it. A subsequent [resume from the beginning](https://agentclientprotocol.com/protocol/v2/session-setup)
   cannot restore it, even on the same host RPC with a matching transcript.
 * Accept one plain text block. Keep commands, steering, the resumable bridge
   and requests with extra payload outside this experiment. The ordinary v2

@@ -47,15 +47,7 @@ public sealed partial class Conductor
             if (store.Update(id, host.Name, r => { r.Cwd = FolderPath.Normalize(request.Cwd); r.Draft = false; },
                     durable: true) is not { Deleted: false } record || record.Agent != host.Name)
                 throw NativeHistoryUnavailable();
-            // Bind after the successful response and before the creator
-            // becomes active and opens the subscription to other clients.
-            if (keys is not null)
-                afterAnswer(() =>
-                {
-                    if (!keys.BindNewKeys(start.Connection, id)) throw NativeHistoryUnavailable();
-                    return Task.CompletedTask;
-                });
-            await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer);
+            await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer, keys?.PrepareNewKeys(start.Connection, id));
             if (options.Answering is { } hold) await hold(id);
             return response;
         }
