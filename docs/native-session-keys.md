@@ -14,34 +14,72 @@ deployment switch or client extension.
 
 ## Scope of a write
 
-* Select `FollowNativeHistoryForTests` and `NativeNewAdapterForTests` with
-  `claude-acp` or `codex-acp` in an isolated conductor. Supply the dedicated
-  in-process host's own `NativeIngress` as `NativePromptKeysForTests`. The
-  connection ID must match the one read from the host before `session/new`.
-* Reject a reused root, a pre-existing catalog entry, a journal, a trim marker
-  or a prompt receipt file. The file check reads only metadata. It can veto a
-  creation. An empty directory alone cannot grant permission.
-* Prepare a disabled grant for that root. Activate it when the creator
-  becomes a reader after writing the successful creation response. A direct
-  ACP v2 client must have an active subscription on that same live opening.
-  A second client may join it. Losing the last reader revokes the grant at
-  the host as well. A valid cursor alone cannot reactivate it. A subsequent
-  [resume from the beginning](https://agentclientprotocol.com/protocol/v2/session-setup)
-  cannot restore it, even on the same host RPC with a matching transcript.
+* Use an isolated conductor with `FollowNativeHistoryForTests = true`,
+  `NativeNewAdapterForTests` set to `claude-acp` or `codex-acp`, and
+  `NativePromptKeysForTests = true`. The dedicated host and its upstream v2
+  projection share one `NativeIngress`. The conductor only uses the host RPC.
+* The host must have no live or unloaded roots. The conductor rejects a
+  reused root, a pre-existing catalog entry, a journal, a trim marker or a
+  prompt receipt file. Checking file metadata can veto a creation. An empty
+  directory alone cannot grant permission.
+* A direct ACP v2 client must have an active subscription on the original
+  live opening. A second client may join it after the creator's successful
+  response. Losing the last active reader ends permission even if a different
+  client is partway through replay.
 * Accept one plain text block. Keep commands, steering, the resumable bridge
   and requests with extra payload outside this experiment. The ordinary v2
   parser checks key length and type. Omitted or null keys use the unkeyed
-  path. A rejected keyed request never falls back to local receipt handling.
+  path.
+
+## Private exchange with the host
+
+The conductor and host exchange control data for `_gorynych/host_state`,
+`session/new` and `session/prompt` under
+`_meta["gorynych/nativeRead"]`. The projection strips the private fields
+before writing to the adapter. The conductor removes them from the client
+response. Neither public endpoint needs a new capability.
+
+1. The conductor asks for `beforeNew` with `promptKeys`. The host returns a
+   source connection ID, a starting position and a fresh `keyOpening` bound
+   to this conductor connection. A host that only returns a cursor cannot
+   participate.
+2. On `session/new`, the projection consumes that reservation once. It binds
+   the actual adapter response's root to the same source and returns the
+   opening ID. An adapter-supplied field cannot confirm the reservation.
+   The conductor checks the reply and the local catalog before registering
+   the creator.
+3. Only after writing the successful reply to the creator does the conductor
+   request `activateKeys`. A keyed sender waits for the matching `activeKeys`
+   response. The one-time activation is shared by the readers.
+4. For each explicit attempt, [the conductor](../src/Gorynych.Service/Conductor.NativeKeys.cs)
+   refreshes the source and requests `authorizeKey` for the opening and the
+   reader's exact root, connection and position. Only one permission can
+   be outstanding. The next replaces it. The conductor checks the route,
+   reader and cancellation again at the private write, under the same
+   ordering gate as `session/cancel`.
+5. [The host](../src/Gorynych.Service/Hosts/NativeHostRead.Keys.cs) consumes
+   the matching `keyPermit` once on its ordered RPC reader. It checks the
+   retained range again. The upstream projection verifies ownership and
+   coverage under the adapter write gate. Those range checks consume no
+   history. Each explicit retry requires a fresh permission.
+
+[The host's state](../src/Gorynych.Service/NativeIngress.Keys.cs) holds
+one opening and at most one unused permission. It contains no prompt key,
+body or receipt. A failed creation can send `revokeKeys` with the opening
+ID even if the conductor never received the new root ID. The conductor
+withdraws local permission immediately on teardown. The remote revoke is
+best effort with a one-second limit. Losing the host connection invalidates
+the opening at the host independently. A later connection to the same host
+and a [resume from the beginning](https://agentclientprotocol.com/protocol/v2/session-setup)
+cannot restore the permission.
+
+With the experimental key option set, the conductor also rejects keyed
+submissions on an unselected feed. This matters when the catalog survives
+a restart and the old root opens through the compatibility reader. The
+request cannot allocate a service receipt. Looking up an existing service
+receipt remains a separate read.
 
 ## Response and history
-
-[The conductor](../src/Gorynych.Service/Conductor.NativeKeys.cs) refreshes the
-source and checks the original route, subscription, cancellation and retained
-range at the host write gate. A delayed wakeup cannot make an already evicted
-range valid. The host advertises cursor checks on the page. A private
-`_meta["gorynych/nativeRead"]` carries the root, connection and position to
-the host. The projection removes this field and verifies coverage again at
-the adapter write gate. Both checks are local and never consume a page.
 
 [The upstream connection](../src/Gorynych.Service/UpstreamV2Connection.NativeKeys.cs)
 orders prompt writes ahead of a following `session/cancel`. Pending requests
@@ -83,6 +121,16 @@ lost replies, stale routes, old files, ingress gaps on each side of the
 private host connection and closing a reader. A scripted adapter that
 forgets a key can return a fresh opaque ID on the next explicit attempt.
 
+[Host tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeSessionKeyHost.cs)
+use the private RPC over test pipes. They replay an already consumed frame,
+delay creation, activation and permission replies, and restart the conductor
+with the original host and catalog. They check the number of calls received
+by the adapter and the absence of local prompt receipts. Both the selected
+native reader and an unselected compatibility reader reject the old and a
+fresh key after restart. A captured internal prompt fails on both the
+private host link and the public client connection. A client can still
+retry with the original ACP parameters on a valid opening.
+
 [NativeSessionKeysLive](../tests/Gorynych.Tests/ClientV2FaceTests.NativeSessionKeysLive.cs)
 requires `GORYNYCH_LIVE=1` and one profile per process. Set
 `GORYNYCH_LIVE_NATIVE_KEYS` to `codex-acp` with `GORYNYCH_CODEX_DIALOGUE_ENTRY`
@@ -96,8 +144,9 @@ session and requests two short replies.
 | First cold read | 0 | 1 | 4 |
 | Second cold read | 0 | 1 | 4 |
 
-Both installed adapters produced this result twice in isolation. Codex used
-`2.17.0-gorynych.1` and Claude used `0.119.2-gorynych.2`. Two different keys
+In the earlier in-process experiment both installed adapters produced this
+result twice in isolation. Codex used `2.17.0-gorynych.1` and Claude used
+`0.119.2-gorynych.2`. Two different keys
 with the same text produced distinct user IDs. The other reader retried the
 first submission. The test intercepted the second acknowledgment on its
 way to the client and broke that connection. A surviving reader explicitly
