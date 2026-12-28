@@ -417,7 +417,7 @@ internal sealed class ClientConnection
         }
         try
         {
-            await conductor.ForwardNotificationAsync(method, @params, sid, method == AcpMethods.Agent.SessionCancel ? "client" : "service");
+            await conductor.ForwardNotificationAsync(method, @params, sid, method == AcpMethods.Agent.SessionCancel ? "client" : "service", this);
         }
             catch (Exception e) when (e is IOException or JsonRpcException) { ServiceLog.Warn($"{method} for {sid}: {e.Message}"); }
     }

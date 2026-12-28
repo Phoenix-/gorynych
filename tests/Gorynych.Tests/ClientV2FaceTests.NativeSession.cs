@@ -448,6 +448,106 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    [DataRow("revoked")]
+    [DataRow("cancelled")]
+    [DataRow("current")]
+    public async Task NativeSessionChecksTheReaderAtTheActualWrite(string mode)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var read = CancellationTokenSource.CreateLinkedTokenSource(limit.Token);
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab();
+        var wire = new Wire(lab.Service, "queued output");
+        await using var first = await lab.Connect(ct, wire);
+        await lab.Create(first, ct);
+        await lab.Active(1, ct);
+        var client = lab.Feed.Clients().Single();
+        var writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sent = 0;
+        wire.AfterWriteToLink(async line =>
+        {
+            if (line.Contains("before-read") && writing.TrySetResult()) await release.Task.WaitAsync(ct);
+            if (line.Contains("after-read")) Interlocked.Increment(ref sent);
+        });
+        var blocked = client.Rpc.SendNotificationAsync("_test/before-read", new JsonObject());
+        var current = true;
+        Task output;
+        try
+        {
+            await writing.Task.WaitAsync(ct);
+            var row = FollowRow("""{"sessionUpdate":"agent_message","messageId":"after-read","content":[]}""");
+            output = lab.Feed.SendNativeHistoryAsync(client, [row], () => Volatile.Read(ref current), read.Token);
+            Assert.IsFalse(output.IsCompleted);
+            if (mode == "revoked") Volatile.Write(ref current, false);
+            if (mode == "cancelled") read.Cancel();
+        }
+        finally { release.TrySetResult(); }
+        await blocked.WaitAsync(ct);
+        if (mode == "current") await output.WaitAsync(ct);
+        else
+        {
+            try { await output.WaitAsync(ct); Assert.Fail("Unexpected delivery."); }
+            catch (Exception e) when (e is IOException or OperationCanceledException) { }
+        }
+        Assert.AreEqual(mode == "current" ? 1 : 0, Volatile.Read(ref sent));
+        Assert.IsFalse(client.Rpc.IsClosed);
+    }
+
+    [TestMethod]
+    [DataRow("close", true)]
+    [DataRow("cancel", true)]
+    [DataRow("close", false)]
+    [DataRow("cancel", false)]
+    public async Task NativeSessionCancellationCannotReachAReopenedRoute(string action, bool revoke)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab();
+        await using var first = await lab.Connect(ct);
+        await lab.Create(first, ct);
+        await lab.Active(1, ct);
+        var route = lab.Route;
+        var wire = lab.Hosts.WireOf(lab.Hosts[lab.Name]);
+        var writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancels = 0;
+        wire.AfterWriteToLink(async line =>
+        {
+            if (line.Contains("before-cancel") && writing.TrySetResult()) await release.Task.WaitAsync(ct);
+            if (line.Contains("session/cancel")) Interlocked.Increment(ref cancels);
+        });
+        var blocked = route.Rpc.SendNotificationAsync("_test/before-cancel", new JsonObject());
+        Task closing = Task.CompletedTask;
+        try
+        {
+            await writing.Task.WaitAsync(ct);
+            if (action == "close") closing = FollowLab.Close(first, ct);
+            else await first.Rpc.SendNotificationAsync("session/cancel", new JsonObject { ["sessionId"] = Session });
+            await LinkHarness.Until(() => lab.Feed.ForwardGate.CurrentCount == 0, "cancel waiting to write").WaitAsync(ct);
+            if (revoke)
+            {
+                lab.Host.MarkClosed(Session, route.Rpc);
+                lab.Host.MarkLive(Session, route.Rpc);
+                Assert.AreSame(route, lab.Route);
+            }
+        }
+        finally { release.TrySetResult(); }
+        await blocked.WaitAsync(ct);
+        if (revoke && action == "close")
+        {
+            try { await closing.WaitAsync(ct); Assert.Fail("The previous route has gone."); }
+            catch (Exception ex) when (ex is IOException or JsonRpcException) { }
+        }
+        else await closing.WaitAsync(ct);
+        await lab.Feed.ForwardGate.WaitAsync(ct);
+        lab.Feed.ForwardGate.Release();
+        Assert.AreEqual(revoke ? 0 : 1, Volatile.Read(ref cancels));
+        Assert.IsNull(lab.Service.Store.Get(Session)!.Hold, "Native control must not create a mailbox hold.");
+        lab.NoJournal();
+    }
+
+    [TestMethod]
     [DataRow("collision")]
     [DataRow("overflow")]
     [DataRow("no-state")]

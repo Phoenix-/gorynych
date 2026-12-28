@@ -20,6 +20,17 @@ internal sealed partial class SessionFeed
                 !client.IsClosingV2(SessionId) && !client.Rpc.IsClosed;
     }
 
+    internal Task CancelNativeAsync(ClientConnection client, string origin)
+    {
+        NativeReader reader;
+        lock (clientsGate)
+        {
+            if (native?.Readers.GetValueOrDefault(client) is not { Active: true } active) return Task.CompletedTask;
+            reader = active;
+        }
+        return reader.CancelAsync(origin);
+    }
+
     internal void WakeNative(JsonRpcConnection source)
     {
         lock (clientsGate)
@@ -360,13 +371,24 @@ internal sealed partial class SessionFeed
             return Task.CompletedTask;
         }
 
-        async Task WriteAsync(JsonObject row, CancellationToken ct)
+        internal async Task CancelAsync(string origin)
         {
-            ct.ThrowIfCancellationRequested();
-            if (!Current() || !await feed.SendPreparedAsync(Client, AcpMethods.Client.SessionUpdate,
-                    feed.Notification(row.DeepClone())))
-                throw new IOException("The native subscription was lost.");
+            if (!Current()) return;
+            feed.CancelV2Prompts();
+            await feed.ForwardGate.WaitAsync();
+            try
+            {
+                await stream.Link.Rpc.SendGuardedNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject
+                {
+                    ["sessionId"] = feed.SessionId,
+                    ["_meta"] = new JsonObject { ["gorynych/cancelOrigin"] = origin },
+                }, Current);
+            }
+            finally { feed.ForwardGate.Release(); }
         }
+
+        Task WriteAsync(JsonObject row, CancellationToken ct) =>
+            feed.SendNativeRowAsync(Client, row.DeepClone(), Current, ct);
 
         async Task DrainAsync()
         {

@@ -118,12 +118,19 @@ internal sealed partial class SessionFeed
     internal async Task SendNativeHistoryAsync(ClientConnection client, List<JsonObject> rows,
         Func<bool> current, CancellationToken ct)
     {
-        foreach (var row in rows)
-        {
-            ct.ThrowIfCancellationRequested();
-            if (Retired || !current() || !await SendPreparedAsync(client, AcpMethods.Client.SessionUpdate, Notification(row)))
-                throw new IOException("The native history route closed during replay.");
-        }
+        foreach (var row in rows) await SendNativeRowAsync(client, row, current, ct);
         if (Retired || !current()) throw new IOException("The native history route closed during replay.");
+    }
+
+    // One writer can be queued behind a different operation on this RPC.
+    // Recheck the opening inside the JSON-RPC write gate, without host I/O.
+    async Task SendNativeRowAsync(ClientConnection client, JsonNode row, Func<bool> current, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var write = client.Rpc.SendGuardedNotificationAsync(AcpMethods.Client.SessionUpdate, Notification(row),
+            () => !ct.IsCancellationRequested && !Retired && current());
+        if (await WriteClientAsync(client, write) && await write) return;
+        ct.ThrowIfCancellationRequested();
+        throw new IOException("The native history route closed during publication.");
     }
 }

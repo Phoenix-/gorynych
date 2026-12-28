@@ -177,7 +177,7 @@ public sealed partial class Conductor : IAsyncDisposable
 
     internal void CancelV2Prompts(string sessionId)
     {
-        if (feeds.TryGetValue(sessionId, out var feed)) feed.CancelV2Prompts();
+        if (feeds.TryGetValue(sessionId, out var feed) && !feed.NativeHistoryOnly) feed.CancelV2Prompts();
     }
     readonly ConcurrentDictionary<ClientConnection, byte> clients = new();
     readonly MachinePeers machinePeers;
@@ -5018,12 +5018,20 @@ public sealed partial class Conductor : IAsyncDisposable
     internal Task CancelSessionAsync(string sessionId, JsonNode? parameters) =>
         ForwardNotificationAsync(AcpMethods.Agent.SessionCancel, parameters, sessionId, "client");
 
-    internal async Task ForwardNotificationAsync(string method, JsonNode? @params, string sessionId, string cancelOrigin = "service")
+    internal async Task ForwardNotificationAsync(string method, JsonNode? @params, string sessionId,
+        string cancelOrigin = "service", ClientConnection? sender = null)
     {
         var userCancel = method == AcpMethods.Agent.SessionCancel && cancelOrigin == "client";
         if (store.Get(sessionId) is not { } record || userCancel && record.PendingSpawn) return;
         var host = HostOf(record);
         var feed = Feed(sessionId);
+        if (feed.NativeHistoryOnly && sender is not null)
+        {
+            // A native client controls only the opening it actually joined.
+            // There is no mailbox request or compatibility hold to update.
+            if (method == AcpMethods.Agent.SessionCancel) await feed.CancelNativeAsync(sender, cancelOrigin);
+            return;
+        }
         await feed.ForwardGate.WaitAsync();
         try
         {
@@ -5148,8 +5156,8 @@ public sealed partial class Conductor : IAsyncDisposable
         var feed = Feed(sessionId);
         if (feed.HasBackgroundWork && feed.Clients().Any(watcher => watcher != client))
             throw BackgroundCloseUnavailable();
-        feed.CancelV2Prompts();
-        try { await ForwardNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = sessionId }, sessionId, "service"); }
+        if (!feed.NativeHistoryOnly) feed.CancelV2Prompts();
+        try { await ForwardNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = sessionId }, sessionId, "service", client); }
         catch (IOException) when (store.Get(sessionId) is not { } current || HostOf(current).RouteOf(sessionId) is null)
         {
             // The loss path supplies the final state if the connection closed while cancelling.
