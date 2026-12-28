@@ -8,14 +8,15 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
-    static Conductor ContinuationHost(string dir, string cwd, string root, IAgentAdapter adapter, NativeIngress ingress)
+    static Conductor ContinuationHost(string dir, string cwd, string root, IAgentAdapter adapter, NativeIngress ingress,
+        bool readOnly = false)
     {
         var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
         var service = new Conductor(new ConductorOptions
         {
             DataDirectory = dir, ServiceId = "native-continue", AcpV2 = true, FollowNativeHistoryForTests = true,
             Hosts = hosts, HostToken = InProcessHosts.Token, NativeHistoryRootForTests = root,
-            NativeContinueAdapterForTests = adapter.Name, ReplayNativeWorkForTests = true,
+            NativeContinueAdapterForTests = readOnly ? null : adapter.Name, ReplayNativeWorkForTests = true,
         }, [adapter]);
         hosts.Service = service;
         service.Store.Update(root, adapter.Name, r => { r.Draft = false; r.Cwd = cwd; }, durable: true);

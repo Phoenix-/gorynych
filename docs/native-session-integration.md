@@ -361,6 +361,60 @@ also reuse a previously idle child in another turn, check the gap between a
 terminal outcome and list removal, and reject a malformed reference. No
 client can address a child as a new root.
 
+### Continuing a real external session with one child
+
+[NativeContinuationExternalChildLive](../tests/Gorynych.Tests/ClientV2FaceTests.NativeContinuationChildLive.cs)
+starts with a short turn outside the service. Two direct v2 clients open the
+same root. The second asks for one built-in child to return a random word.
+A third reader joins after the parent's reply. The cold pass starts a new
+service and adapter with the original working directory and no submission
+permission. Each pass makes one upstream `session/resume` for all three clients.
+Only the first pass can call `session/prompt`. No local transcript is needed.
+
+[The independent checks](../tests/Gorynych.Tests/ClientV2FaceTests.NativeContinuationChildChecks.cs)
+compare each live frame from the first user update or running state, whichever
+comes first. Allow removal of unsupported controls. For a joining client
+check the replay marker on each address and account for the initial empty
+body before replaying a first append. Compare ordered text, kinds, IDs,
+sender and recipient addresses and both message references across openings.
+Replayed tool updates and current state can differ from the live view.
+
+| Installed adapter | Source frames including opening | Live frames per existing client | Frames on join | Messages across both addresses | Cold source frames |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Claude ACP 0.119.2-gorynych.2, Haiku | 32 | 24 | 23 | 8 | 22 |
+| Codex ACP 2.17.0-gorynych.1, Luna | 52 | 41 on recorded replay | 36 on recorded replay | 7 | 28 |
+
+Claude delivered the answer to both clients, the joining reader and three
+cold readers. Its child replied through a session message. On Codex, both
+clients received the word before the original reader rejected the final
+parent state. After `closeAgent`, Codex had reported the child as `unknown`
+and kept its ID in the foreground idle's background list. Replaying all
+52 source frames through the revised reader gave both clients the whole
+turn and let a third join. This used a scripted reply boundary. No second
+child was requested. A separate real cold resume gave all three readers
+the same seven messages, including the child's answer. The adapter now
+reported an empty parent list and an unknown child. Both cold checks made
+zero submissions. These observations cover two completed tasks.
+
+Run the live fixture only with explicit permission for the model calls.
+Set `GORYNYCH_LIVE=1`, `GORYNYCH_LIVE_NATIVE_CHILD` to the adapter name
+and the matching `GORYNYCH_CLAUDE_PROCESSING_ENTRY` or
+`GORYNYCH_CODEX_DIALOGUE_ENTRY`. For an existing recording, select only
+`NativeContinuationExternalChildColdReadOnly` with `GORYNYCH_LIVE=1`, the
+entry, `GORYNYCH_COLD_CHILD_ADAPTER` and `GORYNYCH_COLD_CHILD_RECORDING`
+(the test directory name under `gorynych-tests` in the temp folder).
+It writes a separate result directory.
+
+For offline checks, use `CLAUDE` or `CODEX` for `<AGENT>` below.
+
+* `GORYNYCH_RECORDED_<AGENT>_CHILD_SOURCE` points to the original
+  `manifest.json` and `native-1.jsonl` directory. Replay these updates with a
+  scripted adapter even if the original client output was incomplete.
+* `GORYNYCH_RECORDED_<AGENT>_CHILD_COLD` adds a directory containing pass
+  two. Compare the recorded source with that cold pass and all three readers.
+* `GORYNYCH_RECORDED_<AGENT>_CHILD_CONTINUATION` checks a single directory
+  with both complete passes, including the original clients' live output.
+
 ### Two clients on long recordings
 
 [NativeFollowRecordedOpen](../tests/Gorynych.Tests/ClientV2FaceTests.NativeFollowRecorded.cs)
@@ -455,5 +509,6 @@ The live probes cover clean completed turns on short sessions. The experiment do
 establish survival of an abrupt stop, complete coverage of a native archive,
 support for arbitrary content, per-key ownership after migration, or a
 seamless transition across a lost live cursor. The pilot remains off.
-Before a pilot, exercise permissions and detached work over the full session
-lifecycle and verify the owner of every submission kind on the chosen route.
+Before a pilot, exercise permissions, detached tools and terminals, and
+recovery of background work after host loss. Verify the owner of every
+submission kind on the chosen route.
