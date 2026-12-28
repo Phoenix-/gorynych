@@ -580,6 +580,44 @@ public sealed partial class SessionJournal
         return true;
     }
 
+    // At idle unload use the rows the conductor actually had. Re-reading
+    // a damaged file here could acknowledge a different transcript.
+    internal string? UnloadDigest()
+    {
+        lock (gate)
+        {
+            if (lines is not { Count: > 0 } || activeTail || unmarkedGap ||
+                loadedLength <= 0 || loadedLength > maxJournalBytes) return null;
+            try { return ReplayGap ? null : UnloadHash(output => WriteJournalLines(output, lines)); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        }
+    }
+
+    // Do not load, repair or compact an evicted session just to decide
+    // whether the saved host cursor still describes this primary file.
+    internal bool MatchesUnload(string digest)
+    {
+        lock (gate)
+        {
+            using var held = JournalLock();
+            if (ReplayGap || !File.Exists(path)) return false;
+            using var input = OpenJournal(FileAccess.Read, FileShare.Read, snapshot: true);
+            return input.Length > 0 && input.Length <= maxJournalBytes && UnloadHash(input.CopyTo) == digest;
+        }
+    }
+
+    // Ordinary prefix retention is allowed. Losing or gaining its marker
+    // invalidates the comparison just like a change to the primary bytes.
+    string UnloadHash(Action<Stream> write)
+    {
+        using var hash = SHA256.Create();
+        using var output = new CryptoStream(Stream.Null, hash, CryptoStreamMode.Write);
+        output.WriteByte(Trimmed ? (byte)1 : (byte)0);
+        write(output);
+        output.FlushFinalBlock();
+        return Convert.ToHexString(hash.Hash!);
+    }
+
     /// <summary>The place in a host's stream of the newest entry from that host, 0 when it has none.</summary>
     public long LastHostSeq(string hostId)
     {

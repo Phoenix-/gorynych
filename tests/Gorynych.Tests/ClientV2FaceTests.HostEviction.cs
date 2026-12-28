@@ -7,22 +7,41 @@ namespace Gorynych.Tests;
 public sealed partial class ClientV2FaceTests
 {
     [TestMethod]
-    [DataRow(false, false)]
-    [DataRow(true, false)]
-    [DataRow(false, true)]
-    [DataRow(true, true)]
-    public async Task UnloadedHostHistoryUsesTheSavedCursorAfterFullBufferEviction(bool versioned, bool missing)
+    [DataRow(false, "intact")]
+    [DataRow(true, "intact")]
+    [DataRow(false, "missing")]
+    [DataRow(true, "missing")]
+    [DataRow(false, "absent")]
+    [DataRow(true, "absent")]
+    [DataRow(false, "prefix")]
+    [DataRow(true, "prefix")]
+    [DataRow(false, "suffix")]
+    [DataRow(true, "suffix")]
+    [DataRow(false, "edit")]
+    [DataRow(true, "edit")]
+    [DataRow(false, "retained")]
+    [DataRow(true, "retained")]
+    [DataRow(false, "shadow")]
+    [DataRow(false, "shadow-edit")]
+    [DataRow(false, "lost-marker")]
+    [DataRow(true, "lost-marker")]
+    public async Task UnloadedHostHistoryUsesTheSavedCursorAfterFullBufferEviction(bool versioned, string file)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = limit.Token;
         const string other = "still-open";
         var created = 0;
+        var closeLeaked = false;
         var agent = new ScriptedAdapter("codex-acp", async (transport, req, _) =>
         {
             if (req.Method == "initialize") return AdapterReceiptInit();
             if (req.Method == "session/new")
                 return new JsonObject { ["sessionId"] = ++created == 1 ? Session : other };
-            if (req.Method == "session/close") return new JsonObject();
+            if (req.Method == "session/close")
+            {
+                closeLeaked |= req.Params?["_meta"] is not null;
+                return new JsonObject();
+            }
             Task Emit(string row) => transport.Rpc.SendNotificationAsync("session/update", new JsonObject
             {
                 ["sessionId"] = (string)req.Params!["sessionId"]!, ["update"] = JsonNode.Parse(row),
@@ -51,7 +70,7 @@ public sealed partial class ClientV2FaceTests
             var service = new Conductor(new ConductorOptions
             {
                 DataDirectory = dir, ServiceId = "evicted", AcpV2 = true, WriteV2JournalRecords = versioned,
-                Hosts = hosts, HostToken = InProcessHosts.Token,
+                Hosts = hosts, HostToken = InProcessHosts.Token, JournalShadow = file.StartsWith("shadow", StringComparison.Ordinal),
                 UnloadAfter = TimeSpan.Zero, CleanupQuietPeriod = TimeSpan.Zero,
             }, [adapter]);
             if (loseHistory)
@@ -78,6 +97,7 @@ public sealed partial class ClientV2FaceTests
                 await LinkHarness.Until(() => HostTests.EndMarks(first, Session) == 1, "recorded end").WaitAsync(ct);
                 await LinkHarness.Until(() => closed.Rows.Any(row => (string?)row["stopReason"] == "end_turn"), "idle").WaitAsync(ct);
                 AssertReceiptTranscript(closed.Rows);
+                if (file is "retained" or "lost-marker") first.Feed(Session).Journal.MarkTrimmed();
             }
 
             var host = first.Agent(agent.Name);
@@ -88,25 +108,68 @@ public sealed partial class ClientV2FaceTests
             var id = host.RouteOf(other)!.HostId!;
             var report = hosts[agent.Name].Host.Report();
             Assert.IsFalse(report["sessions"]!.AsArray().Any(s => (string?)s == Session));
+            Assert.IsFalse(report["buffered"]!.AsArray().Any(s => (string?)s == Session));
+            var checks = report["_meta"]!["gorynych/host"]!["unloaded"]!.AsObject();
+            var through = (long)checks[Session]!["through"]!;
+            Assert.IsGreaterThan(0L, through);
+            Assert.AreEqual(first.Feed(Session).HostCursor(id), through);
+            Assert.AreEqual(64, ((string)checks[Session]!["sha256"]!).Length);
+            Assert.IsFalse(checks.ContainsKey(other));
             var cursor = first.Feed(Session).Journal.LastHostSeq(id);
             Assert.IsGreaterThan(0L, cursor);
-            Assert.IsFalse(first.Feed(Session).Journal.Trimmed);
+            Assert.AreEqual(file is "retained" or "lost-marker", first.Feed(Session).Journal.Trimmed);
+            Assert.IsFalse(first.Feed(Session).Journal.ReplayGap);
             await HostTests.RestartAsync(first);
             await HostTests.GoneAsync(first, null, hosts);
             gone = true;
-            await using var second = Start(missing);
+            Assert.IsFalse(closeLeaked);
+            var path = Path.Combine(dir, "journal", SessionJournal.FileNameFor(Session));
+            var original = File.ReadAllBytes(path);
+            Assert.IsGreaterThan(1, original.Count(b => b == '\n'));
+            switch (file)
+            {
+                case "absent": File.Delete(path); break;
+                case "prefix": File.WriteAllBytes(path, original[..(Array.IndexOf(original, (byte)'\n') + 1)]); break;
+                case "suffix": File.WriteAllBytes(path, original[(Array.IndexOf(original, (byte)'\n') + 1)..]); break;
+                case "lost-marker": File.Delete(path + ".trimmed"); break;
+                case "shadow-edit":
+                case "edit":
+                    var timestamp = File.GetLastWriteTimeUtc(path);
+                    var index = original.AsSpan().IndexOf("reply"u8);
+                    Assert.IsGreaterThanOrEqualTo(0, index);
+                    original[index] = (byte)'R';
+                    File.WriteAllBytes(path, original);
+                    File.SetLastWriteTimeUtc(path, timestamp);
+                    break;
+            }
+            await using var second = Start(file == "missing");
             await LinkHarness.Until(() => second.Agent(agent.Name).IsLive(other), "reconnected").WaitAsync(ct);
             var journal = second.Feed(Session).Journal;
-            Assert.AreEqual(missing ? 0L : cursor, journal.LastHostSeq(id));
-            Assert.AreEqual(missing, journal.ReplayGap, "Eviction is a gap only when the saved cursor falls short.");
-            Assert.AreEqual(missing, journal.Trimmed);
-            if (missing) return;
+            var damaged = file is not ("intact" or "retained" or "shadow");
+            Assert.AreEqual(damaged, journal.ReplayGap, "Only an unchanged journal can cover an unloaded session.");
+            Assert.AreEqual(damaged || file == "retained", journal.Trimmed);
+            Assert.AreEqual(2, agent.Methods.Count(m => m == "session/prompt"));
+            if (damaged) return;
+            Assert.AreEqual(cursor, journal.LastHostSeq(id));
+            Assert.IsFalse(second.Agent(agent.Name).IsLive(Session));
+            Assert.IsNull(second.HostCursors(id, [])[Session]);
+            Assert.AreEqual(through, (long)second.HostCursors(id, [], unloaded: checks)[Session]!);
+            Assert.IsNull(second.HostCursors("different-host", [], unloaded: checks)[Session]);
+            checks[Session]!["through"] = through + 1;
+            Assert.IsNull(second.HostCursors(id, [], unloaded: checks)[Session]);
+            checks[Session]!["through"] = through;
+            checks[Session]!["sha256"] = new string('0', 64);
+            Assert.IsNull(second.HostCursors(id, [], unloaded: checks)[Session]);
             await using var reader = await ConnectAsync(second, 2, ct);
             await reader.Rpc.SendRequestAsync("session/resume", new JsonObject
             {
                 ["sessionId"] = Session, ["replayFrom"] = new JsonObject { ["type"] = "start" },
             }, ct);
             AssertReceiptTranscript(reader.Rows);
+            // Progressive replay can finish before the adapter opens the session.
+            await LinkHarness.Until(() => second.Agent(agent.Name).IsLive(Session), "session reopened").WaitAsync(ct);
+            var reopened = hosts[agent.Name].Host.Report();
+            Assert.IsNull(reopened["_meta"]!["gorynych/host"]!["unloaded"]![Session]);
             Assert.AreEqual(2, agent.Methods.Count(m => m == "session/prompt"));
         }
         finally

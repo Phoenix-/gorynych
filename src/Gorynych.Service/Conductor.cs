@@ -921,7 +921,8 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>For each session, its place in the host's stream: what the host sends again must follow it.</summary>
-    internal JsonObject HostCursors(string hostId, IEnumerable<string> sessions, ReportInventorySnapshot? snapshot = null)
+    internal JsonObject HostCursors(string hostId, IEnumerable<string> sessions, ReportInventorySnapshot? snapshot = null,
+        JsonObject? unloaded = null)
     {
         var after = new JsonObject();
         HashSet<string>? replayParents = null;
@@ -958,6 +959,27 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
                 { Volatile.Write(ref reportRecoveryFailure, "Report replay inventory failed: " + e.Message); after[sessionId] = 0; }
+            }
+        // Fully evicted idle sessions have no replay frames and no route.
+        // Never extend a replay acknowledgement from a SQLite receipt alone.
+        if (unloaded is not null && replayParents is not null)
+            foreach (var (id, value) in unloaded)
+            {
+                if (after.ContainsKey(id) || removed.ContainsKey(id) || replayParents.Contains(id) ||
+                    value is not JsonObject saved || saved["through"] is not JsonValue at ||
+                    !at.TryGetValue<long>(out var through) || through <= 0 ||
+                    UpdateMetadata.Text(saved["sha256"]) is not { Length: 64 } digest ||
+                    store.Get(id) is not { Deleted: false } record) continue;
+                var stamp = FormattableString.Invariant($"{hostId}/{through}");
+                feeds.TryGetValue(id, out var current);
+                if (current?.LastTakenFromHost != stamp && record.HostSeen != stamp &&
+                    record.OtherHostSeen?.Contains(stamp) != true) continue;
+                try
+                {
+                    if ((current?.Journal ?? NewJournal(id)).MatchesUnload(digest)) after[id] = through;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                { ServiceLog.Warn($"{id}: cannot check the unloaded journal: {e.Message}"); }
             }
         return after;
     }
@@ -5574,7 +5596,8 @@ public sealed partial class Conductor : IAsyncDisposable
     /// session is left to that host, where it opens again, and elsewhere only once that host has gone
     /// (<see cref="AgentHost.Pin"/>).
     /// </summary>
-    async Task<bool> CloseInAgentAsync(AgentHost host, JsonRpcConnection rpc, string sessionId, CancellationToken ct, CancellationToken deadline = default)
+    async Task<bool> CloseInAgentAsync(AgentHost host, JsonRpcConnection rpc, string sessionId, CancellationToken ct,
+        CancellationToken deadline = default, SessionFeed? idle = null)
     {
         if (host.RouteOf(sessionId) is not { } on) return true;
         rpc = on.Rpc;
@@ -5584,7 +5607,15 @@ public sealed partial class Conductor : IAsyncDisposable
             if (on.CanClose)
             {
                 using var both = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline);
-                await rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, new JsonObject { ["sessionId"] = sessionId }, both.Token);
+                var request = new JsonObject { ["sessionId"] = sessionId };
+                if (idle is not null && on.HostId is { } hostId &&
+                    on.Info.Meta?[GorynychProtocol.MetaHost]?["unloadDigest"] is JsonValue cap &&
+                    cap.TryGetValue<bool>(out var enabled) && enabled &&
+                    SessionJournal.TryParseHostSeq(idle.LastTakenFromHost, out var owner, out var through) &&
+                    owner == hostId && through > 0 && idle.Journal.UnloadDigest() is { } digest)
+                    request["_meta"] = new JsonObject { [GorynychProtocol.MetaHost] = new JsonObject
+                        { ["through"] = through, ["sha256"] = digest } };
+                await rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, request, both.Token);
             }
             else await rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = sessionId });
         }
@@ -6768,7 +6799,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (feeds.TryGetValue(sessionId, out var feed) && feed.HasBackgroundWork) return;
         if (store.Get(sessionId) is not { } record || !agents.TryGetValue(record.Agent, out var host)) return;
         if (host.RouteOf(sessionId) is not { CanClose: true } on) return;
-        await CloseInAgentAsync(host, on.Rpc, sessionId, cleanupStop.Token);
+        await CloseInAgentAsync(host, on.Rpc, sessionId, cleanupStop.Token, idle: feed);
         ServiceLog.Info($"{record.Agent} {sessionId}: unloaded from its agent, {why(host)}");
     }
 
