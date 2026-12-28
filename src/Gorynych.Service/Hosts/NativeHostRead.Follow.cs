@@ -6,26 +6,32 @@ namespace Gorynych.Service.Hosts;
 
 internal static partial class NativeHostRead
 {
-    internal sealed record NewStart(HostLink Link, Guid Connection, long Position);
+    internal sealed record NewStart(HostLink Link, Guid Connection, long Position, Guid? KeyOpening = null);
 
     // The host does not know the new ID yet. Take a source boundary before
     // session/new, then filter the retained suffix by the ID in its response.
-    internal static async Task<NewStart> BeforeNewAsync(HostLink link, CancellationToken ct)
+    internal static async Task<NewStart> BeforeNewAsync(HostLink link, CancellationToken ct, bool keys = false)
     {
         if (!link.NativeRead || link.Rpc.IsClosed) throw Unavailable();
-        var result = await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostState,
-            Envelope(new() { ["beforeNew"] = true }), ct);
+        var request = new JsonObject { ["beforeNew"] = true };
+        if (keys) request["promptKeys"] = true;
+        var result = await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostState, Envelope(request), ct);
         if (link.Rpc.IsClosed || result?["_meta"]?[Key] is not JsonObject value ||
             !Guid.TryParseExact(UpdateMetadata.Text(value["connection"]), "D", out var connection) ||
             connection == Guid.Empty || value["position"] is not JsonValue at ||
             !at.TryGetValue<long>(out var position) || position < 0)
             throw Unavailable();
-        return new(link, connection, position);
+        if (!keys) return new(link, connection, position);
+        if (Id(value["keyOpening"]) is not { } opening) throw Unavailable();
+        return new(link, connection, position, opening);
     }
 
-    internal static JsonObject NewBoundary(NativeIngress ingress)
+    internal static JsonObject NewBoundary(NativeIngress ingress, CancellationToken? owner = null)
     {
         var (connection, position) = ingress.Boundary();
+        if (owner is { } lost)
+            return ingress.ReserveNewKeys(lost, position) is { } opening
+                ? Envelope(Creation(opening, connection, position)) : new();
         return Envelope(new() { ["connection"] = connection.ToString("D"), ["position"] = position });
     }
 

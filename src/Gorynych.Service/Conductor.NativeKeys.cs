@@ -7,15 +7,15 @@ namespace Gorynych.Service;
 
 public sealed partial class Conductor
 {
-    // One fresh session on one dedicated in-process v2 host. No transcript,
+    // One fresh session on one dedicated v2 host. No transcript,
     // successful resume or lookup grants permission to forward a key.
     async Task<JsonNode?> SendNativeKeyAsync(SessionFeed feed, ClientConnection client, JsonRpcRequest request,
-        string key, NativeIngress owner, CancellationToken ct)
+        string key, CancellationToken ct)
     {
         if (Draining) throw Restarting();
         var root = feed.SessionId;
-        if (nativeNewRoot != root || !owner.OwnsNewKeys(root) ||
-            feed.ActiveNativeReader(client) is not { Created: true } sender)
+        if (nativeNewRoot != root || feed.ActiveNativeReader(client) is not { Created: true } sender ||
+            sender.KeyOpening is not { } opening)
             throw new JsonRpcException(JsonRpcException.InvalidParams, "No adapter-owned keys on this opening.");
 
         var prompt = request.ParamsAs<PromptRequest>();
@@ -47,14 +47,14 @@ public sealed partial class Conductor
                 if (cancelled() || feed.ActiveNativeReader(client) != sender)
                     throw new JsonRpcException(JsonRpcException.RequestCancelled, "No active submission.");
                 await sender.RefreshAsync(ct);
-                var after = sender.InputCursor();
+                var permit = await sender.RequestKeyWriteAsync(opening, ct);
                 bool Admit() => !IsStopping(host.Name) && host.OnCurrentRoute(root, link.Rpc, current =>
                     current == link && !current.Stopping && !cancelled() && !Draining &&
-                    (admitted = feed.BeginNativeKey(client, sender, owner, after)) is not null, false);
+                    (admitted = feed.BeginNativeKey(client, sender, opening)) is not null, false);
                 response = await link.Rpc.StartForwardRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject
                 {
                     ["sessionId"] = root, ["prompt"] = blocks.DeepClone(), ["idempotencyKey"] = key,
-                    ["_meta"] = new JsonObject { [NativeHostRead.Key] = NativeHostRead.PromptCursor(after) },
+                    ["_meta"] = new JsonObject { [NativeHostRead.Key] = permit },
                 }, Admit, ct, canWithdraw: () => !client.Rpc.IsClosed);
             }
             finally { feed.ForwardGate.Release(); }

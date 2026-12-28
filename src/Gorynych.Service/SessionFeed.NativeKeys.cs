@@ -6,20 +6,19 @@ internal sealed partial class SessionFeed
 {
     // The host route lock precedes clientsGate. Capture this particular
     // opening, even if the same client and host RPC are later reused.
-    internal NativeStream? BeginNativeKey(ClientConnection client, NativeReader sender,
-        NativeIngress owner, NativeIngress.Cursor after)
+    internal NativeStream? BeginNativeKey(ClientConnection client, NativeReader sender, Guid opening)
     {
         lock (clientsGate)
         {
             if (native is not { Created: true } stream || ActiveNativeReader(client) != sender ||
-                !stream.GuardsInput || !owner.OwnsNewKeys(SessionId) || !owner.Covers(after)) return null;
+                !stream.GuardsInput || stream.KeyOpening != opening || stream.AwaitingCreator) return null;
             return (stream.KeyWrites ??= new()).TryStart() ? stream : null;
         }
     }
 
     internal bool CurrentNativeKey(NativeStream stream)
     {
-        lock (clientsGate) return stream.CurrentUnderGate;
+        lock (clientsGate) return stream.CurrentUnderGate && stream.KeyOpening is not null;
     }
 
     internal void EndNativeKey(NativeStream stream, string? id)

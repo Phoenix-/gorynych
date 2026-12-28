@@ -57,7 +57,7 @@ public sealed partial class ClientV2FaceTests
                 }
             });
             var adapter = new V2Upstream(source, observe: item => Raw.Enqueue(item.Update.DeepClone().AsObject()), ingress: Ingress);
-            Hosts = new InProcessHosts(_ => adapter) { Ingress = Ingress };
+            Hosts = new InProcessHosts(_ => adapter) { Ingress = keySource ?? Ingress };
             Journal = Path.Combine(Dir, "journal", SessionJournal.FileNameFor(Session));
             Service = new Conductor(new ConductorOptions
             {
@@ -65,7 +65,7 @@ public sealed partial class ClientV2FaceTests
                 NativeNewAdapterForTests = existing is null ? name : null, FollowNativeHistoryForTests = true, Answering = answering,
                 NativeHistoryRootForTests = existing is null ? null : Session, NativeContinueAdapterForTests = existing,
                 ReplayNativeWorkForTests = existing is not null && work,
-                NativePromptKeysForTests = keySource ?? (keys ? Ingress : null),
+                NativePromptKeysForTests = keys,
             }, [adapter]);
             Hosts.Service = Service;
             if (existing is not null)

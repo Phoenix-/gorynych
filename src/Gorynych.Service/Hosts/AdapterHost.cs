@@ -1421,7 +1421,9 @@ public sealed class AdapterHost
                     meta[NativeHostRead.Key] is JsonObject read)
                 {
                     var root = Text(read["root"]);
-                    var beforeNew = read.Count == 1 && read["beforeNew"] is JsonValue before &&
+                    var keys = read.Count == 2 && read["promptKeys"] is JsonValue flag &&
+                        flag.TryGetValue<bool>(out var askKeys) && askKeys;
+                    var beforeNew = (read.Count == 1 || keys) && read["beforeNew"] is JsonValue before &&
                         before.TryGetValue<bool>(out var requested) && requested;
                     bool allowed;
                     lock (state) allowed = current == connection && !connection.IsLost &&
@@ -1429,8 +1431,20 @@ public sealed class AdapterHost
                     var reply = new JsonObject();
                     Task<bool>? changed = null;
                     if (allowed && options.Ingress is { } ingress)
-                        reply = beforeNew ? NativeHostRead.NewBoundary(ingress) :
-                            NativeHostRead.Reply(ingress, root!, read, out changed);
+                    {
+                        if (beforeNew && keys)
+                        {
+                            lock (state)
+                                if (current == connection && live.Count == 0 && unloaded.Count == 0 &&
+                                    options.Adapter is "codex-acp" or "claude-acp" &&
+                                    UpstreamV2Projection.ReportsPromptAcceptance(initialize?["_meta"]))
+                                    reply = NativeHostRead.NewBoundary(ingress, connection.Lost.Token);
+                        }
+                        else if (beforeNew) reply = NativeHostRead.NewBoundary(ingress);
+                        else if (read.ContainsKey("authorizeKey") || read.ContainsKey("revokeKeys") || read.ContainsKey("activateKeys"))
+                            reply = NativeHostRead.KeyControl(ingress, connection.Lost.Token, root!, read);
+                        else reply = NativeHostRead.Reply(ingress, root!, read, out changed);
+                    }
                     await TryWriteAsync(connection, Response(id, reply));
                     if (changed is not null) _ = AnnounceNativeChangeAsync(connection, root!, changed);
                     return;
@@ -1480,6 +1494,16 @@ public sealed class AdapterHost
               try
               {
                 if (stopping.IsCancellationRequested) throw new InvalidOperationException("The host is stopping");
+                var receiptOnly = false;
+                if (method == AcpMethods.Agent.SessionPrompt && options.Ingress is { } retained && @params is not null &&
+                    (@params.ContainsKey("idempotencyKey") || @params["_meta"] is JsonObject inputMeta &&
+                        inputMeta[NativeHostRead.Key] is JsonObject guard && guard.ContainsKey("keyPermit")))
+                {
+                    if (current != connection || sessionId is null || !live.Contains(sessionId) ||
+                        !NativeHostRead.TakeKeyWrite(retained, connection.Lost.Token, sessionId, @params))
+                        throw new InvalidOperationException("The private prompt permission is missing or stale.");
+                    receiptOnly = true;
+                }
                 var history = IsHistoryOperation(method);
                 long? idleAdmission = null;
                 if (idleAdmissionGate && sessionId is not null && (sharedIdleAdmission || claudeInputAdmission))
@@ -1529,7 +1553,7 @@ public sealed class AdapterHost
                 {
                 Connection = connection, ConductorId = id.DeepClone(), Method = method, SessionId = sessionId, IdleAdmission = idleAdmission,
                 Unload = unload,
-                ReceiptOnly = options.Ingress?.IsKeyedSubmission(method, @params) == true,
+                ReceiptOnly = receiptOnly,
                 ClaudeObservationAdmission = observationAdmission,
                 ClaudeObservationEpoch = observationCapabilityEpoch ?? connection.ClaudeObservationEpoch, PeerRoute = peerRoute, PromptId = observationPrompt ?? Text(@params?["_meta"]?[GorynychProtocol.MetaPromptId]), ReportId = reportId, Capture = capture, RequireBoundCapture = requireBoundCapture,
                 NoteStatusReport = noteStatusReport, NoteAttempt = noteAttempt, NoteDigest = noteDigest,
