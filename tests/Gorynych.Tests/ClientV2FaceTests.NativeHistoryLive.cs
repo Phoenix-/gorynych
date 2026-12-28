@@ -10,7 +10,16 @@ public sealed partial class ClientV2FaceTests
     [TestMethod]
     [DataRow("codex-acp", "GORYNYCH_CODEX_DIALOGUE_ENTRY", "GORYNYCH_TEST_CODEX_HISTORY")]
     [DataRow("claude-acp", "GORYNYCH_CLAUDE_PROCESSING_ENTRY", "GORYNYCH_TEST_CLAUDE_HISTORY")]
-    public async Task NativeHistoryLiveReadOnly(string name, string variable, string history)
+    public Task NativeHistoryLiveReadOnly(string name, string variable, string history) =>
+        CheckNativeOpeningLive(name, variable, history, follow: false);
+
+    [TestMethod]
+    [DataRow("codex-acp", "GORYNYCH_CODEX_DIALOGUE_ENTRY", "GORYNYCH_TEST_CODEX_HISTORY")]
+    [DataRow("claude-acp", "GORYNYCH_CLAUDE_PROCESSING_ENTRY", "GORYNYCH_TEST_CLAUDE_HISTORY")]
+    public Task NativeFollowLiveReadOnly(string name, string variable, string history) =>
+        CheckNativeOpeningLive(name, variable, history, follow: true);
+
+    static async Task CheckNativeOpeningLive(string name, string variable, string history, bool follow)
     {
         if (Environment.GetEnvironmentVariable("GORYNYCH_LIVE") != "1" ||
             Environment.GetEnvironmentVariable(variable) is not { Length: > 0 } entry ||
@@ -56,11 +65,73 @@ public sealed partial class ClientV2FaceTests
             {
                 DataDirectory = dir, ServiceId = "native-history-live", AcpV2 = true, Hosts = hosts,
                 HostToken = InProcessHosts.Token, NativeHistoryRootForTests = root, VerifyHostJournalForTests = true,
+                FollowNativeHistoryForTests = follow,
             }, [adapter]))
             {
                 hosts.Service = service;
                 service.Store.Update(root, name, record => { record.Cwd = cwd; record.Draft = false; }, durable: true);
-                for (int reader = 1; reader <= 2; reader++)
+                if (follow)
+                {
+                    await using var a = await ConnectAsync(service, 2, ct, agent: name);
+                    await using var b = await ConnectAsync(service, 2, ct, agent: name);
+                    Task Open(V2Wire wire) => wire.Rpc.SendRequestAsync("session/resume", NativeHistoryCase.Request(root), ct);
+                    await Task.WhenAll(Open(a), Open(b)).WaitAsync(ct);
+                    var feed = service.Feed(root);
+                    var link = service.Agent(name).RouteOf(root)!;
+                    await LinkHarness.Until(() => feed.Clients().Length == 2 &&
+                        feed.Clients().All(client => feed.HasNativeSubscription(client, link)), "both live readers").WaitAsync(ct);
+
+                    // Compare the actual upstream ACP frames with both readers.
+                    // Multiple partial information updates can describe one
+                    // current value. Compare their effect on a client as well
+                    // as every transcript patch, marker and current state.
+                    var native = adapter.Native.ToArray();
+                    Assert.IsTrue(native.All(f => f.SessionId == root && f.OwnerSessionId is null));
+                    static string? Type(JsonObject row) => (string?)row["sessionUpdate"];
+                    static bool Literal(JsonObject row) => Type(row) is not ("usage_update" or "cursor_update" or "session_info_update");
+                    var expected = native.Select(f => f.Update).Where(Literal).ToArray();
+                    static JsonObject ClientInfo(IEnumerable<JsonObject> rows)
+                    {
+                        var info = new JsonObject();
+                        var metadata = new JsonObject { ["test/retained"] = true };
+                        foreach (var row in rows.Where(row => Type(row) == "session_info_update"))
+                        {
+                            foreach (var field in row.Where(p => p.Key != "_meta")) info[field.Key] = field.Value?.DeepClone();
+                            if (!row.TryGetPropertyValue("_meta", out var meta)) continue;
+                            if (meta is null) metadata.Clear();
+                            else foreach (var (key, value) in meta.AsObject())
+                                if (value is null) metadata.Remove(key);
+                                else metadata[key] = value.DeepClone();
+                        }
+                        info["_meta"] = metadata;
+                        return info;
+                    }
+                    var info = ClientInfo(native.Select(f => f.Update));
+                    static string Describe(IEnumerable<JsonObject> frames) => string.Join(" ", frames.Select(r =>
+                        Type(r) + (Type(r) == "session_info_update" ? "[" + string.Join(",", r.Select(p => p.Key)) + "]" :
+                            Type(r) == "state_update" ? "=" + (string?)r["state"] : "")));
+                    Console.WriteLine($"source={Describe(native.Select(f => f.Update))}");
+                    Console.WriteLine($"first={Describe(a.Rows)}");
+                    Console.WriteLine($"client={Describe(b.Rows)}");
+                    Assert.HasCount(1, expected.Where(r => Type(r) == "replay_complete"));
+                    Assert.IsTrue(expected.Any(r => Type(r) == "state_update" && (string?)r["state"] == "idle"));
+                    foreach (var reader in new[] { a, b })
+                    {
+                        var rows = reader.RoutedRows.ToArray();
+                        Assert.IsTrue(rows.All(r => r.SessionId == root));
+                        Assert.IsTrue(JsonNode.DeepEquals(info, ClientInfo(rows.Select(r => r.Update))), "Session metadata");
+                        Assert.IsFalse(rows.TakeWhile(r => Type(r.Update) != "replay_complete")
+                            .Any(r => Type(r.Update) is "session_info_update" or "usage_update" or "state_update"));
+                        var actual = rows.Select(r => r.Update).Where(Literal).ToArray();
+                        Assert.HasCount(expected.Length, actual);
+                        for (var i = 0; i < actual.Length; i++)
+                            Assert.IsTrue(JsonNode.DeepEquals(expected[i], actual[i]), $"Different native frame {i}");
+                        CollectionAssert.AreEqual(retained, UserIds(actual));
+                    }
+                    Console.WriteLine($"{name} pass={pass} follow native={native.Length} a={a.Rows.Count} b={b.Rows.Count} " +
+                        $"user={retained.Length} calls={string.Join(",", adapter.Calls)}");
+                }
+                else for (int reader = 1; reader <= 2; reader++)
                 {
                     await using var wire = await ConnectAsync(service, 2, ct, agent: name);
                     int start = adapter.Native.Count;
@@ -87,7 +158,7 @@ public sealed partial class ClientV2FaceTests
                     Assert.IsTrue(wire.Rows.Any(row => Kind(row) == "state_update" && (string?)row["state"] == "idle"));
                     Assert.IsEmpty(service.Feed(root).Clients());
                 }
-                Assert.HasCount(2, adapter.Calls.Where(method => method == "session/resume"));
+                Assert.HasCount(follow ? 1 : 2, adapter.Calls.Where(method => method == "session/resume"));
                 Assert.IsFalse(adapter.Calls.Any(method => method is not ("initialize" or "session/resume" or "session/close")));
                 Assert.IsEmpty(adapter.Replies);
             }

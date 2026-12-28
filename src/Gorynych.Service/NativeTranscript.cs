@@ -98,6 +98,7 @@ internal sealed class NativeTranscript(string root, bool follow, bool created = 
     internal static IEnumerable<JsonObject> Snapshot(Frame[] frames)
     {
         var current = new Dictionary<string, (int Order, JsonObject Row)>();
+        var clear = new HashSet<string>();
         JsonObject? marker = null;
         for (int i = 0; i < frames.Length; i++)
         {
@@ -110,14 +111,28 @@ internal sealed class NativeTranscript(string root, bool follow, bool created = 
                 case "notice":
                     break;
                 case "state_update":
-                case "usage_update":
                 case "config_option_update":
                 case "available_commands_update":
                     current[kind] = (i, row);
                     break;
                 case "session_info_update":
+                case "usage_update":
                     if (!current.TryGetValue(kind, out var previous)) previous = (i, new());
-                    foreach (var (key, value) in row) previous.Row[key] = value?.DeepClone();
+                    // Both are upserts. Omitted fields survive (including
+                    // usage.cost), _meta patches only its top-level keys.
+                    foreach (var (key, value) in row)
+                    {
+                        if (key == "_meta" && value is JsonObject patch)
+                        {
+                            var meta = (previous.Row[key] ??= new JsonObject()).AsObject();
+                            foreach (var (name, field) in patch) meta[name] = field?.DeepClone();
+                        }
+                        else
+                        {
+                            if (key == "_meta") clear.Add(kind);
+                            previous.Row[key] = value?.DeepClone();
+                        }
+                    }
                     current[kind] = (i, previous.Row);
                     break;
                 default:
@@ -126,6 +141,17 @@ internal sealed class NativeTranscript(string root, bool follow, bool created = 
             }
         }
         yield return marker ?? new JsonObject { ["sessionUpdate"] = "replay_complete" };
-        foreach (var entry in current.Values.OrderBy(e => e.Order)) yield return entry.Row;
+        foreach (var (kind, entry) in current.OrderBy(e => e.Value.Order))
+        {
+            // A whole-map clear followed by a patch cannot be expressed as
+            // one upsert to a client that still has its earlier metadata.
+            if (clear.Contains(kind) && entry.Row["_meta"] is JsonObject)
+            {
+                var reset = entry.Row.DeepClone().AsObject();
+                reset["_meta"] = null;
+                yield return reset;
+            }
+            yield return entry.Row;
+        }
     }
 }

@@ -264,4 +264,47 @@ public sealed partial class ClientV2FaceTests
         Assert.IsFalse(wire.Rpc.IsClosed);
         NativeHistoryCase.Exact(wire, lab.Script.Source(1));
     }
+
+    [TestMethod]
+    public async Task NativeFollowReportsCurrentInformationAndUsageAfterTheMarker()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new FollowLab();
+        var original = lab.Script.Source(1);
+        await using var first = await ConnectAsync(lab.Service, 2, ct);
+        await using var next = await ConnectAsync(lab.Service, 2, ct);
+        await FollowLab.Open(first, ct);
+        await lab.ActiveAsync(1, ct);
+        JsonObject[] changes =
+        [
+            FollowRow("""{"sessionUpdate":"session_info_update","_meta":{"test/a":1,"test/b":2,"test/object":{"a":"old"}}}"""),
+            FollowRow("""{"sessionUpdate":"usage_update","used":4,"size":128,"cost":{"amount":10,"currency":"USD"},"_meta":{"test/a":1}}"""),
+            FollowRow("""{"sessionUpdate":"session_info_update","title":null,"_meta":{"test/b":null,"test/object":{"z":null}}}"""),
+            FollowRow("""{"sessionUpdate":"notice","message":"transient"}"""),
+            FollowRow("""{"sessionUpdate":"usage_update","used":17,"size":128,"_meta":{"test/b":3}}"""),
+        ];
+        foreach (var row in changes) await lab.EmitAsync(row);
+        await LinkHarness.Until(() => first.Rows.Count == original.Count + changes.Length, "live metadata").WaitAsync(ct);
+        NativeHistoryCase.Exact(first, [..original, ..changes]);
+        await FollowLab.Open(next, ct);
+        NativeHistoryCase.Exact(next,
+        [
+            ..original.Take(7), original[^1],
+            FollowRow("""{"sessionUpdate":"session_info_update","title":null,"_meta":{"test/a":1,"test/b":null,"test/object":{"z":null}}}"""),
+            FollowRow("""{"sessionUpdate":"usage_update","used":17,"size":128,"cost":{"amount":10,"currency":"USD"},"_meta":{"test/a":1,"test/b":3}}"""),
+        ]);
+        var clear = FollowRow("""{"sessionUpdate":"session_info_update","_meta":null}""");
+        var patch = FollowRow("""{"sessionUpdate":"session_info_update","_meta":{"test/c":"new"}}""");
+        await lab.EmitAsync(clear);
+        await lab.EmitAsync(patch);
+        await LinkHarness.Until(() => first.Rows.Count == original.Count + changes.Length + 2, "metadata reset").WaitAsync(ct);
+        await using var last = await ConnectAsync(lab.Service, 2, ct);
+        await FollowLab.Open(last, ct);
+        var info = last.Rows.Where(r => (string?)r["sessionUpdate"] == "session_info_update").ToArray();
+        Assert.HasCount(2, info);
+        Assert.IsTrue(info[0].ContainsKey("_meta") && info[0]["_meta"] is null);
+        Assert.IsTrue(JsonNode.DeepEquals(patch["_meta"], info[1]["_meta"]));
+        Assert.AreEqual(1, lab.Resumes);
+    }
 }
