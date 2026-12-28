@@ -14,10 +14,10 @@ internal sealed partial class SessionFeed
 
     internal void EnableNativeHistory() => nativeHistoryOnly = true;
 
-    internal bool HasNativeSubscription(ClientConnection client, HostLink link)
+    internal bool HasNativeSubscription(ClientConnection client, HostLink link, bool requireCreated = false)
     {
         lock (clientsGate)
-            return native is { } stream && stream.Link == link && stream.CurrentUnderGate &&
+            return native is { } stream && (!requireCreated || stream.Created) && stream.Link == link && stream.CurrentUnderGate &&
                 stream.Readers.TryGetValue(client, out var reader) && reader.Active &&
                 !client.IsClosingV2(SessionId) && !client.Rpc.IsClosed;
     }

@@ -1,0 +1,128 @@
+using System.Text.Json.Nodes;
+using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
+using Gorynych.Service.Hosts;
+
+namespace Gorynych.Service;
+
+public sealed partial class Conductor
+{
+    // One opt-in creation in an isolated conductor. Neither a catalog row
+    // nor a later resume grants write access. No key ownership is inferred.
+    volatile string? nativeNewRoot;
+    volatile JsonRpcConnection? openingNative;
+    int nativeNewStarted;
+
+    async Task<NewSessionResponse> NewNativeAsync(AgentHost host, ClientConnection client,
+        NewSessionRequest request, Action<Func<Task>> afterAnswer, CancellationToken ct)
+    {
+        if (Interlocked.Exchange(ref nativeNewStarted, 1) != 0)
+            throw new JsonRpcException(JsonRpcException.InvalidRequest, "This test host allows one creation.");
+        var rpc = await host.OpenTargetAsync(null, ct);
+        try
+        {
+            if (host.Links.FirstOrDefault(l => l.Rpc == rpc) is not { NativeRead: true } link ||
+                !host.IsSoleOpening(link) || !UpstreamV2Projection.ReportsPromptAcceptance(link.Info.Meta))
+                throw NativeHistoryUnavailable();
+
+            openingNative = rpc;
+            var start = await NativeHostRead.BeforeNewAsync(link, ct);
+            if (IsStopping(host.Name) || !host.IsSoleOpening(link)) throw NativeHistoryUnavailable();
+            var response = await rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(
+                AcpMethods.Agent.SessionNew, request, ct);
+            var id = response.SessionId;
+            if (string.IsNullOrWhiteSpace(id) || removed.ContainsKey(id) || feeds.ContainsKey(id) ||
+                store.Get(id) is not null || !host.IsSoleOpening(link)) throw NativeHistoryUnavailable();
+
+            nativeNewRoot = id;
+            var feed = Feed(id);
+            if (!feed.NativeHistoryOnly || !host.MarkLiveFromOpen(id, rpc)) throw NativeHistoryUnavailable();
+            // The new native root must survive draft cleanup even if a prompt
+            // was dispatched and its reply was lost. Keep only the catalog.
+            if (store.Update(id, host.Name, r => { r.Cwd = FolderPath.Normalize(request.Cwd); r.Draft = false; },
+                    durable: true) is not { Deleted: false } record || record.Agent != host.Name)
+                throw NativeHistoryUnavailable();
+            await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer);
+            if (options.Answering is { } hold) await hold(id);
+            return response;
+        }
+        finally
+        {
+            openingNative = null;
+            host.DoneOpening(rpc);
+        }
+    }
+
+    async Task SendNativePromptAsync(SessionFeed feed, ClientConnection client, JsonRpcRequest request,
+        SessionFeed.V2Insertion insertion, CancellationToken ct)
+    {
+        var root = feed.SessionId;
+        if (Draining) throw Restarting();
+        var prompt = request.ParamsAs<PromptRequest>();
+        ValidatePromptMediaSize(prompt.Prompt);
+        if (prompt.SessionId != root || prompt.Prompt is not [TextContent { Text: var text }] ||
+            string.IsNullOrWhiteSpace(text) || text.TrimStart().StartsWith('/'))
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "Expected one plain text block.");
+
+        var cancelled = client.PromptCancellation(root, request.Sequence);
+        using var use = await UseAsync(root, ct, nativeStart: true);
+        var host = HostOf(use.Record);
+        if (use.Feed != feed || use.Record.Agent != options.NativeNewAdapterForTests ||
+            host.RouteOf(root) is not { NativeRead: true } link || !feed.HasNativeSubscription(client, link, requireCreated: true))
+            throw NativeHistoryUnavailable();
+
+        // This token pairs a host frame with an in-flight call. It never
+        // becomes a message ID and is stripped before reaching the adapter.
+        var attempt = Guid.NewGuid().ToString("N");
+        var parameters = new JsonObject
+        {
+            ["sessionId"] = root,
+            ["prompt"] = request.Params!["prompt"]!.DeepClone(),
+            ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = attempt },
+        };
+        bool Withdrawn() => cancelled() || Draining || !feed.HasNativeSubscription(client, link, requireCreated: true);
+        await feed.TurnGate.WaitAsync(ct);
+        try
+        {
+            if (Withdrawn()) throw new JsonRpcException(JsonRpcException.RequestCancelled, "No active submission.");
+            var pending = new SessionFeed.AdapterPrompt(attempt, link, insertion);
+            feed.PendingAdapterPrompt = pending;
+            Task<JsonNode?> turn;
+            await feed.ForwardGate.WaitAsync(ct);
+            try
+            {
+                turn = await ForwardForInsertionAsync(host, feed, pending, client,
+                    request with { Params = parameters }, Withdrawn, ct);
+            }
+            finally { feed.ForwardGate.Release(); }
+            await turn;
+        }
+        finally
+        {
+            feed.PendingAdapterPrompt = null;
+            feed.TurnGate.Release();
+        }
+    }
+
+    static void AcceptNativePrompt(AgentHost host, SessionFeed feed, JsonRpcConnection? source,
+        string? sourceHostId, JsonObject update, JsonNode receipt)
+    {
+        var pending = feed.PendingAdapterPrompt;
+        if (pending is null || sourceHostId is null || sourceHostId != pending.Route.HostId ||
+            UpdateMetadata.Text(update["messageId"]) is not { } id || string.IsNullOrWhiteSpace(id) ||
+            UpdateMetadata.Text(update["sessionUpdate"]) != "user_message_chunk" ||
+            !AcceptsInsertionFrame(host, feed, source, sourceHostId, false, pending,
+                UpdateMetadata.Text(update["_meta"]?[GorynychProtocol.MetaHostSeq]), update, receipt)) return;
+
+        // Only the numbered reply from this attempt acknowledges insertion.
+        // The native stream independently supplies the actual message body.
+        host.OnCurrentRoute(feed.SessionId, source, link =>
+        {
+            if (link != pending.Route || pending.Revoked || !ReferenceEquals(feed.PendingAdapterPrompt, pending) ||
+                pending.Insertion.Acknowledged.Task.IsCompleted) return false;
+            pending.Insertion.MessageId = id;
+            return pending.Insertion.Acknowledged.TrySetResult();
+        }, false);
+    }
+}

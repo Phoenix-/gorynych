@@ -46,6 +46,7 @@ public sealed class ConductorOptions
     // A single, idle catalog root in an isolated reader. No public selector.
     internal string? NativeHistoryRootForTests { get; init; }
     internal bool FollowNativeHistoryForTests { get; init; }
+    internal string? NativeNewAdapterForTests { get; init; }
     public int JournalMaxEntries { get; init; } = 5000;
     public long JournalMaxBytes { get; init; } = SessionJournal.DefaultMaxJournalBytes;
     internal bool WriteV2JournalRecords { get; init; } = SessionJournal.WriteV2RecordsByDefault;
@@ -982,6 +983,7 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if ((string?)report["sessionId"] is not { } sessionId || removed.ContainsKey(sessionId)) return;
         var feed = Feed(sessionId);
+        if (feed.NativeHistoryOnly) return;
         var hostSeq = (string?)report["_meta"]?[GorynychProtocol.MetaHostSeq];
         if (!hostSeqTaken && feed.HasSteeringInFlight &&
             !(hostSeq is not null && SessionJournal.TryParseHostSeq(hostSeq, out var existingHost, out var existingSequence) &&
@@ -1778,7 +1780,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 {
                     // An explicit reference read must not fall through to local
                     // history, even if a checkpoint matches the old journal.
-                    NativeHistoryOnly = options.NativeHistoryRootForTests == id,
+                    NativeHistoryOnly = options.NativeHistoryRootForTests == id || nativeNewRoot == id,
                     Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
                     LastClientLeft = () => IdleFromNow(id),
                     ReplayClock = options.Time,
@@ -1952,6 +1954,9 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         var sessionId = (string?)@params?["sessionId"];
         if (sessionId is null || removed.ContainsKey(sessionId)) return;
+        // Before session/new answers, only the host knows the new root.
+        // Its native ingress already has these rows, including early state.
+        if (source is not null && source == openingNative && method == AcpMethods.Client.SessionUpdate) return;
         var supportsSubagents = host.Name is "codex" or "claude" || host.Name == "codex-acp" && host.IsUpstreamV2(source);
         var root = supportsSubagents ? RootOfSubagent(sessionId) : null;
         var feed = Feed(root ?? sessionId);
@@ -1959,8 +1964,13 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             // Native readers take the stream before compatibility conversion.
             // Projected copies must never reach the old journal.
-            if (feed.NativeHistoryOnly) return;
             if (@params!["update"] is not JsonObject update) return;
+            if (feed.NativeHistoryOnly)
+            {
+                if (@params["_meta"]?[UpstreamV2Connection.PromptAcceptance] is { } acceptance && root is null)
+                    AcceptNativePrompt(host, feed, source, sourceHostId, update, acceptance);
+                return;
+            }
             if (host.Name == "claude-acp" && UpdateMetadata.Text(update["sessionUpdate"]) is "tool_call" or "tool_call_update")
             {
                 var known = UpstreamClaudeTerminal.NeedsToolName(update) && UpdateMetadata.Text(update["toolCallId"]) is { } callId
@@ -2638,6 +2648,14 @@ public sealed partial class Conductor : IAsyncDisposable
         var host = Agent((string?)request.Meta?[GorynychProtocol.MetaAgent] ?? client.AgentScope);
         using var operation = RegisterAgentOperation(host.Name);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
+        if (options.NativeNewAdapterForTests == host.Name && options.FollowNativeHistoryForTests)
+        {
+            if (!client.IsV2 || client.IsV2Bridge || initialAttributes is not null ||
+                request.Meta?[GorynychProtocol.MetaConfigOptions] is not null || options.NativeHistoryRootForTests is not null)
+                throw NativeHistoryUnavailable();
+            request.Meta = PeerMetaFor(host, request.Meta);
+            return await NewNativeAsync(host, client, request, afterAnswer, ct);
+        }
         // A client's explicit choices, then the service's defaults for what it did not choose. They
         // are Gorynych's own data and are never written to the harness's configuration.
         var choices = ConfigChoicesFor(host.Name,
@@ -3964,10 +3982,17 @@ public sealed partial class Conductor : IAsyncDisposable
     internal async Task<JsonNode?> PromptV2Async(ClientConnection client, JsonRpcRequest request, string sessionId,
         string? idempotencyKey, CancellationToken ct)
     {
-        // A read-only native subscription grants no authority to allocate,
-        // refresh or acknowledge a key through the compatibility journal.
+        // A native subscription grants no authority to allocate, refresh
+        // or acknowledge a key through the compatibility journal.
         if (feeds.TryGetValue(sessionId, out var selected) && selected.NativeHistoryOnly)
-            throw new JsonRpcException(JsonRpcException.InvalidParams, "This native history subscription is read-only.");
+        {
+            if (idempotencyKey is not null || nativeNewRoot != sessionId || client.IsV2Bridge)
+                throw new JsonRpcException(JsonRpcException.InvalidParams, "This native history subscription is read-only.");
+            var insertion = new SessionFeed.V2Insertion();
+            var turn = SendNativePromptAsync(selected, client, request, insertion, ct);
+            await AwaitV2InsertionAsync(client, turn, insertion);
+            return new JsonObject { ["messageId"] = insertion.MessageId };
+        }
 
         if (idempotencyKey is null)
         {
@@ -4006,6 +4031,11 @@ public sealed partial class Conductor : IAsyncDisposable
         CancellationToken ct)
     {
         var turn = PromptAsync(client, request, ct, messageId, insertion: insertion);
+        await AwaitV2InsertionAsync(client, turn, insertion);
+    }
+
+    async Task AwaitV2InsertionAsync(ClientConnection client, Task turn, SessionFeed.V2Insertion insertion)
+    {
         await Task.WhenAny(turn, insertion.Acknowledged.Task);
         if (!insertion.Acknowledged.Task.IsCompleted)
         {
