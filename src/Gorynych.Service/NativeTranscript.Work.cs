@@ -71,8 +71,7 @@ internal sealed partial class NativeTranscript
                 if (child == root) throw Conductor.NativeHistoryUnavailable();
                 parents.Add(child, session);
             }
-            if (!history && row["state"] is { } state)
-                CheckState(state as JsonObject ?? throw Conductor.NativeHistoryUnavailable(), child: true);
+            if (!history) ObserveMirror(child, row);
             return;
         }
         var entity = Entity.From(kind, row);
@@ -103,6 +102,8 @@ internal sealed partial class NativeTranscript
                 throw Conductor.NativeHistoryUnavailable();
             return;
         }
+
+        if (kind is "terminal_update" or "tool_call_update") ObserveWork(session, entity, row);
 
         // Omission preserves content, including initialization by an earlier
         // patch. Explicit null clears it. Tool rawInput and rawOutput are opaque.

@@ -63,7 +63,7 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
         }
         else if (kind == "state_update")
         {
-            CheckState(row, child: session != root);
+            CheckState(session, row);
             if (session == root) hasState = true;
         }
         else if (kind is not ("session_info_update" or "usage_update" or "config_option_update" or "available_commands_update"))
@@ -82,14 +82,6 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
             (bytes += Encoding.UTF8.GetByteCount(visible.ToJsonString())) > NativeIngress.FollowMaxBytes))
             throw Conductor.NativeHistoryUnavailable();
         return new(session, kind, visible) { LiveChild = liveChild };
-    }
-
-    void CheckState(JsonObject row, bool child)
-    {
-        var state = UpdateMetadata.Text(row["state"]);
-        if (state != "idle" && !(follow && state == "running") && !(child && state == "unknown") ||
-            row["background"] is not (null or JsonArray { Count: 0 }))
-            throw Conductor.NativeHistoryUnavailable();
     }
 
     // Only the first reader consumes the adapter's literal replay. For a
@@ -182,7 +174,11 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
         // announced during the native resume still requires its own marker.
         if (markers.Count == 0) yield return Frame.ReplayEnd(root);
         foreach (var marker in markers.Values) yield return marker;
-        foreach (var (key, entry) in current.OrderBy(e => e.Value.Order))
+        // A live mirror can follow the snapshot that first lists its child.
+        // On replay it must precede the parent's current state.
+        foreach (var (key, entry) in current
+            .OrderBy(e => e.Key.Kind == "state_update" && e.Value.Row["background"] is JsonArray { Count: > 0 })
+            .ThenBy(e => e.Value.Order))
         {
             // A whole-map clear followed by a patch cannot be expressed as
             // one upsert to a client that still has its earlier metadata.
