@@ -28,7 +28,7 @@ public sealed partial class ClientV2FaceTests
         internal HostLink Route => Host.RouteOf(Session)!;
 
         internal NativeSessionLab(string name = "codex-acp", int ring = 128, Func<string, Task>? answering = null,
-            string? existing = null, bool work = true)
+            string? existing = null, bool work = true, bool keys = false, NativeIngress? keySource = null)
         {
             Name = name;
             Ingress = new NativeIngress(ring, 128 * 1024);
@@ -65,6 +65,7 @@ public sealed partial class ClientV2FaceTests
                 NativeNewAdapterForTests = existing is null ? name : null, FollowNativeHistoryForTests = true, Answering = answering,
                 NativeHistoryRootForTests = existing is null ? null : Session, NativeContinueAdapterForTests = existing,
                 ReplayNativeWorkForTests = existing is not null && work,
+                NativePromptKeysForTests = keySource ?? (keys ? Ingress : null),
             }, [adapter]);
             Hosts.Service = Service;
             if (existing is not null)

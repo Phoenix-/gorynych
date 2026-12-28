@@ -279,7 +279,7 @@ public sealed class AdapterHost
         if (own is not null) { own.TrySetResult(message); return; }
         if (!released)
             lock (state)
-                if (forwarded.TryGetValue(key, out var arriving) && arriving.Method == AcpMethods.Agent.SessionPrompt)
+                if (forwarded.TryGetValue(key, out var arriving) && arriving.ExpectsTerminal)
                     arriving.TerminalReceived = true;
         Forwarded? request;
         await sendGate.WaitAsync();
@@ -294,12 +294,12 @@ public sealed class AdapterHost
             {
                 if (stopping.IsCancellationRequested) return;
                 if (!released && forwarded.TryGetValue(key, out var pending)
-                    && pending.Method == AcpMethods.Agent.SessionPrompt && pending.SessionId is { } pendingSession
+                    && pending.ExpectsTerminal && pending.SessionId is { } pendingSession
                     && DeferTerminal(message, key, pendingSession)) return;
                 if (!forwarded.TryGetValue(key, out request)) return;
                 forwarded.Remove(key);
                 Track(request, message);
-                if (request.Method == AcpMethods.Agent.SessionPrompt && request.SessionId is { } sessionId)
+                if (request.ExpectsTerminal && request.SessionId is { } sessionId)
                 {
                     var report = new JsonObject { ["sessionId"] = sessionId, ["turn"] = key };
                     if (request.PromptId is { } promptId) report["promptId"] = promptId;
@@ -450,7 +450,7 @@ public sealed class AdapterHost
         message["id"] = request.ConductorId.DeepClone();
         var answered = !request.Connection.IsLost && await TryWriteAsync(request.Connection, message);
         if (answered && IdleSupported(request.Connection) &&
-            request.Method == AcpMethods.Agent.SessionPrompt && request.SessionId is { } eligibleSession &&
+            request.ExpectsTerminal && request.SessionId is { } eligibleSession &&
             request.PromptId is { Length: > 0 and <= 256 } eligiblePrompt &&
             Text(message["result"]?["stopReason"]) == "end_turn" &&
             Text(message["result"]?["_meta"]?[GorynychProtocol.MetaHistoryMark]) is { Length: > 0 and <= 256 } nativeTurn)
@@ -466,7 +466,7 @@ public sealed class AdapterHost
             }
             finally { sendGate.Release(); }
         }
-        if (answered && ClaudeObservationSupported(request.Connection) && request.Method == AcpMethods.Agent.SessionPrompt &&
+        if (answered && ClaudeObservationSupported(request.Connection) && request.ExpectsTerminal &&
             request.TurnKind != "report" && request.SessionId is { } observedSession && request.PromptId is { Length: > 0 and <= 256 } observedPrompt &&
             Text(message["result"]?["stopReason"]) == "end_turn")
         {
@@ -1020,7 +1020,7 @@ public sealed class AdapterHost
             alone = Stopwatch.GetElapsedTime(aloneSince);
             quiet = Stopwatch.GetElapsedTime(lastOrphanActivity);
             if (alone < (busy ? options.OrphanBusy : options.OrphanIdle) || !busy && quiet < options.OrphanQuietPeriod) return false;
-            running = forwarded.Values.Where(f => f.Method == AcpMethods.Agent.SessionPrompt).Select(f => f.SessionId).OfType<string>()
+            running = forwarded.Values.Where(f => f.ExpectsTerminal).Select(f => f.SessionId).OfType<string>()
                 .Concat(activities.Where(pair => (bool?)pair.Value["agentTurn"] == true).Select(pair => pair.Key)).Distinct().ToList();
             orphanExitCommitted = true;
         }
@@ -1529,6 +1529,7 @@ public sealed class AdapterHost
                 {
                 Connection = connection, ConductorId = id.DeepClone(), Method = method, SessionId = sessionId, IdleAdmission = idleAdmission,
                 Unload = unload,
+                ReceiptOnly = options.Ingress?.IsKeyedSubmission(method, @params) == true,
                 ClaudeObservationAdmission = observationAdmission,
                 ClaudeObservationEpoch = observationCapabilityEpoch ?? connection.ClaudeObservationEpoch, PeerRoute = peerRoute, PromptId = observationPrompt ?? Text(@params?["_meta"]?[GorynychProtocol.MetaPromptId]), ReportId = reportId, Capture = capture, RequireBoundCapture = requireBoundCapture,
                 NoteStatusReport = noteStatusReport, NoteAttempt = noteAttempt, NoteDigest = noteDigest,
@@ -1817,7 +1818,7 @@ public sealed class AdapterHost
                 ["sessions"] = new JsonArray(live.Select(s => (JsonNode)s).ToArray()),
                 ["sessionStates"] = SessionConfigurations(),
                 ["sessionActivities"] = SessionActivities(),
-                ["turns"] = new JsonArray(forwarded.Where(f => f.Value.Method == AcpMethods.Agent.SessionPrompt && f.Value.SessionId is not null)
+                ["turns"] = new JsonArray(forwarded.Where(f => f.Value.ExpectsTerminal && f.Value.SessionId is not null)
                     .Select(f => (JsonNode)new JsonObject { ["sessionId"] = f.Value.SessionId, ["turn"] = f.Key, ["promptId"] = f.Value.PromptId,
                         ["_meta"] = new JsonObject { [GorynychProtocol.MetaReportId] = f.Value.ReportId,
                             [GorynychProtocol.MetaHostTurnKind] = f.Value.TurnKind,
@@ -2068,6 +2069,10 @@ public sealed class AdapterHost
         public required Connection Connection { get; init; }
         public required JsonNode ConductorId { get; init; }
         public required string Method { get; init; }
+        // A delegated v2 prompt reply reports insertion or a retained ID.
+        // Its lifetime says nothing about the foreground turn.
+        public bool ReceiptOnly { get; init; }
+        public bool ExpectsTerminal => Method == AcpMethods.Agent.SessionPrompt && !ReceiptOnly;
         public string? SessionId { get; init; }
         public string? PromptId { get; init; }
         public long? IdleAdmission { get; init; }

@@ -28,6 +28,7 @@ have a dedicated `NativeIngress`. The client connects over ACP v2.
 | That shared existing root and `ReplayNativeWorkForTests` | Replay tools, terminals, compactions, images and declared child sessions. Still read-only. |
 | That work reader and `NativeContinueAdapterForTests` matching the catalog entry | An active direct v2 subscriber can send one unkeyed text block to the root. |
 | `NativeNewAdapterForTests` and `FollowNativeHistoryForTests` | One creation in an isolated conductor. Plain unkeyed text input is allowed on the created opening. |
+| That creation with `NativePromptKeysForTests` | [Delegate keys to the adapter](native-session-keys.md) on the same live opening and dedicated in-process host. |
 
 Use a separate conductor for creation. A later opening, even on the same
 RPC, cannot inherit permission from a previous `session/new`. Knowing the
@@ -207,7 +208,7 @@ sessions can advance the position. The check consumes no page or notification.
 A frame already admitted can finish. This guard applies to both creation and
 continuation in the experiment.
 
-For one ordinary text block, the host reuses its adapter insertion response
+For one unkeyed text block, the host reuses its adapter insertion response
 path. An ephemeral attempt token associates the numbered host response with
 the pending request. It is stripped before the adapter call and never names
 a message. Check the original client subscription and route at dispatch.
@@ -226,7 +227,7 @@ text or arrives before the response. Equal text has no role in this association.
   Closing a reader waits for the dispatched turn and refreshes the stream
   before accepting idle. The previous idle can still be visible after the
   response to a new prompt. Deliver the terminal to the closing reader.
-* Reject a keyed submission before lookup, reservation or refresh on this path.
+* By default, reject a keyed submission before lookup, reservation or refresh.
   Preserve old receipts even if the visible transcript uses different IDs.
   Commands, Steer, application mail and other content types are outside the
   experiment.

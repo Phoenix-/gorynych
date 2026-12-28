@@ -28,6 +28,9 @@ public sealed partial class Conductor
 
             openingNative = rpc;
             var start = await NativeHostRead.BeforeNewAsync(link, ct);
+            var keys = options.NativePromptKeysForTests;
+            if (keys is not null && (host.Name is not ("codex-acp" or "claude-acp") || !keys.CanBindNewKeys(start.Connection)))
+                throw NativeHistoryUnavailable();
             if (IsStopping(host.Name) || !host.IsSoleOpening(link)) throw NativeHistoryUnavailable();
             var response = await rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(
                 AcpMethods.Agent.SessionNew, request, ct);
@@ -37,13 +40,14 @@ public sealed partial class Conductor
 
             nativeNewRoot = id;
             var feed = Feed(id);
-            if (!feed.NativeHistoryOnly || !host.MarkLiveFromOpen(id, rpc)) throw NativeHistoryUnavailable();
+            if (!feed.NativeHistoryOnly || keys is not null && feed.Journal.HasLegacyInputFilesForTests() ||
+                !host.MarkLiveFromOpen(id, rpc)) throw NativeHistoryUnavailable();
             // The new native root must survive draft cleanup even if a prompt
             // was dispatched and its reply was lost. Keep only the catalog.
             if (store.Update(id, host.Name, r => { r.Cwd = FolderPath.Normalize(request.Cwd); r.Draft = false; },
                     durable: true) is not { Deleted: false } record || record.Agent != host.Name)
                 throw NativeHistoryUnavailable();
-            await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer);
+            await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer, keys?.PrepareNewKeys(start.Connection, id));
             if (options.Answering is { } hold) await hold(id);
             return response;
         }

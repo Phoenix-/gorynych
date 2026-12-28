@@ -95,7 +95,8 @@ internal sealed partial class SessionFeed
             lock (clientsGate)
             {
                 if (!reader.CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
-                if (stream.Running != true && reader.Next == stream.Frames.Count)
+                if (stream.Running != true && reader.Next == stream.Frames.Count &&
+                    (stream.KeyWrites is null || stream.KeyWrites.CanClose(SessionId, stream.Frames)))
                 {
                     reader.Paused = true;
                     return new NativeClose(this, stream, reader);
@@ -141,12 +142,13 @@ internal sealed partial class SessionFeed
         RegisterNativeAsync(client, new(this, link, epoch, start, result, created: false, work), first: true, ct);
 
     internal async Task AttachNewNativeAsync(ClientConnection client, HostLink link, NativeHostRead.NewStart start,
-        CancellationToken ct, Action<Func<Task>> afterAnswer)
+        CancellationToken ct, Action<Func<Task>> afterAnswer, NativeIngress.NewKeys? keys)
     {
         if (start.Link != link || start.Connection == Guid.Empty || start.Position < 0)
             throw Conductor.NativeHistoryUnavailable();
         var stream = new NativeStream(this, link, RouteEvidenceEpoch,
-            new(start.Connection, SessionId, start.Position), new() { ["sessionId"] = SessionId }, created: true);
+            new(start.Connection, SessionId, start.Position), new() { ["sessionId"] = SessionId }, created: true)
+            { Keys = keys };
         var reader = await RegisterNativeAsync(client, stream, first: true, ct);
         // No replay marker on session/new. Drain from index zero, including
         // notifications the host observed before we even knew the new ID.
@@ -208,6 +210,8 @@ internal sealed partial class SessionFeed
         internal bool GuardsInput;
         internal readonly HostLink Link = link;
         internal readonly bool Created = created;
+        internal NativeIngress.NewKeys? Keys { get; init; }
+        internal NativeKeyWrites? KeyWrites;
         internal bool? Running;
         internal bool CanSnapshot;
         internal readonly JsonObject Result = result;
@@ -233,6 +237,7 @@ internal sealed partial class SessionFeed
         internal void StopUnderGate(bool failed)
         {
             if (feed.native != this) return;
+            if (Keys is not null) Keys.Active = false;
             feed.native = null;
             _ = lifetime.CancelAsync();
             SignalUnderGate();
@@ -420,6 +425,7 @@ internal sealed partial class SessionFeed
                 lock (feed.clientsGate)
                     if (CurrentUnderGate)
                     {
+                        if (stream.AwaitingCreator && stream.Keys is { } keys) keys.Active = true;
                         stream.AwaitingCreator = false;
                         Active = true;
                         feed.Attach(Client);

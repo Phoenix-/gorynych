@@ -49,6 +49,7 @@ public sealed class ConductorOptions
     internal bool ReplayNativeWorkForTests { get; init; }
     internal string? NativeNewAdapterForTests { get; init; }
     internal string? NativeContinueAdapterForTests { get; init; }
+    internal NativeIngress? NativePromptKeysForTests { get; init; }
     public int JournalMaxEntries { get; init; } = 5000;
     public long JournalMaxBytes { get; init; } = SessionJournal.DefaultMaxJournalBytes;
     internal bool WriteV2JournalRecords { get; init; } = SessionJournal.WriteV2RecordsByDefault;
@@ -4010,6 +4011,8 @@ public sealed partial class Conductor : IAsyncDisposable
         // or acknowledge a key through the compatibility journal.
         if (feeds.TryGetValue(sessionId, out var selected) && selected.NativeHistoryOnly)
         {
+            if (!client.IsV2Bridge && idempotencyKey is not null && options.NativePromptKeysForTests is { } owner)
+                return await SendNativeKeyAsync(selected, client, request, idempotencyKey, owner, ct);
             if (idempotencyKey is not null || client.IsV2Bridge)
                 throw new JsonRpcException(JsonRpcException.InvalidParams, "Native input requires a direct unkeyed prompt.");
             var insertion = new SessionFeed.V2Insertion();
