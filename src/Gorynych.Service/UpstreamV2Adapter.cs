@@ -370,8 +370,12 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 // a successful but incomplete response into a complete opening.
                 bool marked = false;
                 var pending = await upstream.StartRequestWithResultObserverAsync(V2.AcpMethods.Agent.SessionResume,
-                    parameters, _ => marked = replay.IsCompletedSuccessfully &&
-                        (!follow || after is { } cursor && Ingress!.SealFollowReply(cursor)), ct);
+                    parameters, _ =>
+                    {
+                        marked = replay.IsCompletedSuccessfully &&
+                            (!follow || after is { } cursor && Ingress!.SealFollowReply(cursor));
+                        if (follow && marked) session.NativeReplayAnswered();
+                    }, ct);
                 result = await pending;
                 if (!marked || result is not JsonObject)
                     throw new JsonRpcException(JsonRpcException.InternalError, "Incomplete native replay response.");
@@ -669,7 +673,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     {
         var owner = subagents.RootOf(id);
         var session = Session(id);
-        var ownerReplaying = owner is not null && sessions.TryGetValue(owner, out var parent) && parent.Reopening;
+        var ownerReplaying = owner is not null && sessions.TryGetValue(owner, out var parent) && parent.ReplayingChildren;
         var subscription = Shadow?.Current;
         if (Ingress is not null || ObserveNative is not null || ObserveBinding is not null || subscription is not null)
         {

@@ -66,13 +66,12 @@ internal sealed partial class NativeTranscript
             }
             else
             {
-                // Live discovery needs a separate admission path. A later
-                // reader must never invent a marker for an unknown child.
-                if (!history || child == root) throw Conductor.NativeHistoryUnavailable();
+                // The parent is already known. Even after its marker, a
+                // child announced before the reply needs its own real marker.
+                if (child == root) throw Conductor.NativeHistoryUnavailable();
                 parents.Add(child, session);
             }
-            if (!history && row["state"] is { } state)
-                CheckState(state as JsonObject ?? throw Conductor.NativeHistoryUnavailable(), child: true);
+            if (!history) ObserveMirror(child, row);
             return;
         }
         var entity = Entity.From(kind, row);
@@ -103,6 +102,8 @@ internal sealed partial class NativeTranscript
                 throw Conductor.NativeHistoryUnavailable();
             return;
         }
+
+        if (kind is "terminal_update" or "tool_call_update") ObserveWork(session, entity, row);
 
         // Omission preserves content, including initialization by an earlier
         // patch. Explicit null clears it. Tool rawInput and rawOutput are opaque.

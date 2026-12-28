@@ -162,7 +162,7 @@ internal sealed partial class SessionFeed
             await stream.RefreshAsync(ct, initial: first);
             lock (clientsGate)
             {
-                if (!reader.CurrentUnderGate || !first && stream.Running is null)
+                if (!reader.CurrentUnderGate || !first && (stream.Running is null || !stream.CanSnapshot))
                     throw Conductor.NativeHistoryUnavailable();
                 if (!first || !stream.Created)
                 {
@@ -193,6 +193,7 @@ internal sealed partial class SessionFeed
         internal readonly bool Created = created;
         internal NativeKeyWrites? KeyWrites;
         internal bool? Running;
+        internal bool CanSnapshot;
         internal readonly JsonObject Result = result;
         internal readonly List<NativeTranscript.Frame> Frames = [];
         internal readonly Dictionary<ClientConnection, NativeReader> Readers = [];
@@ -267,6 +268,7 @@ internal sealed partial class SessionFeed
                     cursor = batch.Next;
                 } while (cursor.Position < through);
                 transcript.ValidateOpening();
+                var canSnapshot = transcript.CanSnapshot;
                 if (!OnRoute()) throw Conductor.NativeHistoryUnavailable();
                 lock (feed.clientsGate)
                 {
@@ -274,6 +276,7 @@ internal sealed partial class SessionFeed
                     next = cursor;
                     if (rows.Count == 0) return;
                     Frames.AddRange(rows);
+                    CanSnapshot = canSnapshot;
                     if (rows.LastOrDefault(f => f.Session == feed.SessionId && f.Kind == "state_update") is { } state)
                         Running = UpdateMetadata.Text(state.Value["state"]) == "running";
                     SignalUnderGate();
@@ -347,8 +350,16 @@ internal sealed partial class SessionFeed
                 while (Next < end)
                 {
                     NativeTranscript.Frame row;
-                    lock (feed.clientsGate) row = stream.Frames[Next++];
+                    lock (feed.clientsGate) row = stream.Frames[Next];
+                    // An in-flight live list may still lack its child state
+                    // mirror. Deliver it and the rest as live after the reply.
+                    if (row.Kind == "state_update" && row.Value["background"] is JsonArray { Count: > 0 }) break;
+                    Next++;
                     await WriteAsync(row, ct);
+                    // The initial history is already on the wire. This
+                    // child's first update belongs to the live suffix, so
+                    // its replay for this one reader is empty.
+                    if (row.LiveChild is { } child) await WriteAsync(NativeTranscript.Frame.ReplayEnd(child), ct);
                 }
                 ct.ThrowIfCancellationRequested();
                 if (!Current()) throw Conductor.NativeHistoryUnavailable();
