@@ -127,7 +127,7 @@ public sealed partial class ClientV2FaceTests
     }
 
     // Independent text reduction. Headers replace content, chunks append.
-    static (string Kind, string Id, string Text)[] NativeMessages(IEnumerable<JsonObject> rows)
+    static (string Kind, string Id, string Text)[] NativeMessages(IEnumerable<JsonObject> rows, bool trim = true)
     {
         var messages = new Dictionary<(string Kind, string Id), string>();
         foreach (var row in rows)
@@ -144,6 +144,6 @@ public sealed partial class ClientV2FaceTests
                 messages[(kind, id)] = body is JsonArray blocks
                     ? string.Concat(blocks.Select(block => (string)block!["text"]!)) : "";
         }
-        return messages.Select(kv => (kv.Key.Kind, kv.Key.Id, kv.Value.Trim())).ToArray();
+        return messages.Select(kv => (kv.Key.Kind, kv.Key.Id, trim ? kv.Value.Trim() : kv.Value)).ToArray();
     }
 }

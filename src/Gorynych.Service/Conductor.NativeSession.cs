@@ -47,8 +47,8 @@ public sealed partial class Conductor
             if (store.Update(id, host.Name, r => { r.Cwd = FolderPath.Normalize(request.Cwd); r.Draft = false; },
                     durable: true) is not { Deleted: false } record || record.Agent != host.Name)
                 throw NativeHistoryUnavailable();
-            // Another client can already know the ID and join this opening.
-            // Only a successful session/new on the wire delegates the keys.
+            // Bind after the successful response and before the creator
+            // becomes active and opens the subscription to other clients.
             if (keys is not null)
                 afterAnswer(() =>
                 {
@@ -110,6 +110,7 @@ public sealed partial class Conductor
             // turn. Detect a gap in its source before submitting new work.
             if (!sender.Created && !Withdrawn()) await sender.RefreshAsync(ct);
             if (Withdrawn()) throw new JsonRpcException(JsonRpcException.RequestCancelled, "No active submission.");
+            parameters["_meta"]![NativeHostRead.Key] = NativeHostRead.PromptCursor(sender.InputCursor());
             var pending = new SessionFeed.AdapterPrompt(attempt, link, insertion) { NativeTurn = ended.Task };
             feed.PendingAdapterPrompt = pending;
             Task<JsonNode?> turn;

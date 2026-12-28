@@ -1,17 +1,19 @@
+using System.Text;
+
 namespace Gorynych.Service;
 
 internal sealed partial class SessionFeed
 {
     // The host route lock precedes clientsGate. Capture this particular
     // opening, even if the same client and host RPC are later reused.
-    internal NativeStream? BeginNativeKey(ClientConnection client, NativeReader sender, NativeIngress owner)
+    internal NativeStream? BeginNativeKey(ClientConnection client, NativeReader sender,
+        NativeIngress owner, NativeIngress.Cursor after)
     {
         lock (clientsGate)
         {
             if (native is not { Created: true } stream || ActiveNativeReader(client) != sender ||
-                !owner.CoversNewKey(stream.LastReadUnderGate)) return null;
-            (stream.KeyWrites ??= new()).Pending++;
-            return stream;
+                !stream.GuardsInput || !owner.OwnsNewKeys(SessionId) || !owner.Covers(after)) return null;
+            return (stream.KeyWrites ??= new()).TryStart() ? stream : null;
         }
     }
 
@@ -24,10 +26,9 @@ internal sealed partial class SessionFeed
     {
         lock (clientsGate)
         {
-            var writes = stream.KeyWrites!;
-            writes.Pending--;
-            if (id is not null) writes.Accepted.Add(id);
-            stream.SignalUnderGate();
+            if (stream.CurrentUnderGate && !stream.KeyWrites!.Finish(id))
+                stream.StopUnderGate(failed: true);
+            else stream.SignalUnderGate();
         }
     }
 
@@ -35,26 +36,44 @@ internal sealed partial class SessionFeed
     // here. All calls, even identical concurrent ones, go to the adapter.
     internal sealed class NativeKeyWrites
     {
-        internal int Pending;
-        internal readonly HashSet<string> Accepted = new(StringComparer.Ordinal);
+        int pending;
+        long bytes;
+        readonly HashSet<string> accepted = new(StringComparer.Ordinal);
+
+        // A broken peer may acknowledge inputs forever without emitting a
+        // single row. Bound even that case by the shared transcript budget.
+        internal bool TryStart()
+        {
+            if (pending + accepted.Count >= NativeIngress.FollowMaxRows) return false;
+            pending++;
+            return true;
+        }
+
+        internal bool Finish(string? id)
+        {
+            pending--;
+            if (id is null || !accepted.Add(id)) return true;
+            bytes += Encoding.UTF8.GetByteCount(id);
+            return bytes <= NativeIngress.FollowMaxBytes;
+        }
 
         internal bool CanClose(string root, List<NativeTranscript.Frame> frames)
         {
-            if (Pending != 0) return false;
+            if (pending != 0) return false;
             // An ACK can precede both running and the user echo. A retained
             // retry can refer to an earlier turn with no further updates.
             bool ended = false;
-            for (int i = frames.Count - 1; i >= 0 && Accepted.Count != 0; --i)
+            for (int i = frames.Count - 1; i >= 0 && accepted.Count != 0; --i)
             {
                 var row = frames[i];
                 if (row.Session != root) continue;
                 if (row.Kind == "state_update" && UpdateMetadata.Text(row.Value["state"]) == "idle" &&
                     row.Value["stopReason"] is not null) ended = true;
-                if (ended && row.Kind is "user_message" or "user_message_chunk" &&
-                    UpdateMetadata.Text(row.Value["messageId"]) is { } id)
-                    Accepted.Remove(id);
+                if (ended && row.Kind is ("user_message" or "user_message_chunk") &&
+                    UpdateMetadata.Text(row.Value["messageId"]) is { } id && accepted.Remove(id))
+                    bytes -= Encoding.UTF8.GetByteCount(id);
             }
-            return Accepted.Count == 0;
+            return accepted.Count == 0;
         }
     }
 }

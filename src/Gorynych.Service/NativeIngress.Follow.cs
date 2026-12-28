@@ -70,6 +70,24 @@ internal sealed partial class NativeIngress
         pending.Bytes += entry.Bytes;
     }
 
+    // Final read-only admission under the adapter write gate. Updates that
+    // are still readable are fine. A gap or a close/reopen invalidates the
+    // old subscription even if its change notification is still in flight.
+    internal bool Covers(Cursor after)
+    {
+        lock (gate)
+        {
+            long floor = position - retained.Count;
+            if (after.Connection != connection || string.IsNullOrWhiteSpace(after.Root) ||
+                after.Position < floor || after.Position > position) return false;
+            if (after.Position == position) return true;
+            foreach (var row in retained)
+                if (++floor > after.Position && row.Json is null && (row.Owner ?? row.Session) == after.Root)
+                    return false;
+            return true;
+        }
+    }
+
     // The watermark is sampled once for a whole paged read. Advances for
     // other roots count towards it and can produce an empty final page.
     internal Page Follow(Cursor after, long? through = null)

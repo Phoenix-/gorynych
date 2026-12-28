@@ -2,17 +2,118 @@ using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using Gorynych.Acp.JsonRpc;
 using Gorynych.Service;
+using Gorynych.Service.Hosts;
 
 namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
     [TestMethod]
-    [DataRow("forgotten")]
-    [DataRow("overflow")]
-    [DataRow("other")]
-    [DataRow("live")]
-    public async Task NativeSessionKeysCheckIngressAfterTheLastSuccessfulPull(string change)
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task NativeSessionKeysLetTheAdapterForgetAndReinsertWithAnotherOpaqueId(string adapter)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(adapter, keys: true);
+        await using var first = await lab.Connect(ct);
+        await using var second = await lab.Connect(ct);
+        await lab.Create(first, ct);
+        await FollowLab.Open(second, ct);
+        await lab.Active(2, ct);
+        var prefix = new string('a', 300);
+        var original = prefix + "-1";
+        var fresh = prefix + "-2";
+        lab.Answer = async (count, _) =>
+        {
+            // The scripted adapter forgets the first entry but retains the
+            // second. The conductor has no authority to decide either case.
+            var id = count == 1 ? original : fresh;
+            if (count < 3)
+            {
+                await lab.State("running");
+                await lab.Message("user_message", id, "the same");
+                await lab.State("idle");
+            }
+            return new JsonObject { ["messageId"] = id };
+        };
+        Assert.AreEqual(original, await NativeKeySend(first, "one", ct));
+        Assert.AreEqual(fresh, await NativeKeySend(second, "one", ct));
+        Assert.AreEqual(fresh, await NativeKeySend(first, "one", ct));
+        await FollowLab.Close(first, ct);
+        await FollowLab.Close(second, ct);
+        Assert.AreEqual(3, lab.Calls.Count);
+        foreach (var reader in new[] { first, second })
+            CollectionAssert.AreEqual(new[] { original, fresh }, NativeMessages(reader.Rows).Select(m => m.Id).ToArray());
+        lab.NoJournal();
+    }
+
+    [TestMethod]
+    public async Task NativeSessionKeysRequireTheOpeningCursorAtTheHost()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(keys: true);
+        await using var client = await lab.Connect(ct);
+        await lab.Create(client, ct);
+        await lab.Active(1, ct);
+        var cursor = lab.Feed.ActiveNativeReader(lab.Feed.Clients().Single())!.InputCursor();
+        var route = lab.Route;
+        lab.Answer = (_, _) => Task.FromResult<JsonNode?>(new JsonObject { ["messageId"] = "received" });
+        // Send directly to the real host, on the private hop. Losing the
+        // guard must not turn a keyed attempt into an ordinary submission.
+        foreach (var invalid in new NativeIngress.Cursor?[]
+        {
+            null,
+            cursor with { Root = "unrelated" },
+            cursor with { Connection = Guid.NewGuid() },
+            cursor with { Position = long.MaxValue },
+        })
+        {
+            var args = Keyed(Session, "guarded", "the same");
+            if (invalid is { } after)
+                args["_meta"] = new JsonObject { [NativeHostRead.Key] = NativeHostRead.PromptCursor(after) };
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => route.Rpc.SendRequestAsync("session/prompt", args, ct));
+            Assert.IsEmpty(lab.Calls);
+        }
+        Assert.AreEqual("received", await NativeKeySend(client, "guarded", ct));
+        Assert.IsTrue(JsonNode.DeepEquals(Keyed(Session, "guarded", "the same"), lab.Calls.Single()));
+        lab.NoJournal();
+    }
+
+    [TestMethod]
+    public void NativeSessionKeysBoundCloseEvidenceAndOnlyAcceptRootUserBeforeTerminal()
+    {
+        var writes = new SessionFeed.NativeKeyWrites();
+        NativeTranscript.Frame User(string root, string kind) => new(root, kind, new() { ["messageId"] = "received" });
+        var terminal = new NativeTranscript.Frame(Session, "state_update",
+            new() { ["state"] = "idle", ["stopReason"] = "end_turn" });
+        var user = User(Session, "user_message_chunk");
+        Assert.IsTrue(writes.TryStart());
+        Assert.IsFalse(writes.CanClose(Session, [user, terminal]));
+        Assert.IsTrue(writes.Finish("received"));
+        Assert.IsFalse(writes.CanClose(Session, [User("child", "user_message"), User(Session, "agent_message"), terminal, user]));
+        Assert.IsTrue(writes.CanClose(Session, [user, terminal]));
+
+        for (int i = 0; i < NativeIngress.FollowMaxRows; ++i) Assert.IsTrue(writes.TryStart());
+        Assert.IsFalse(writes.TryStart());
+        for (int i = 0; i < NativeIngress.FollowMaxRows; ++i) Assert.IsTrue(writes.Finish("received"));
+        Assert.IsTrue(writes.TryStart(), "A retained retry shares the same evidence.");
+        Assert.IsTrue(writes.Finish(null));
+        Assert.IsTrue(writes.CanClose(Session, [user, terminal]));
+    }
+
+    [TestMethod]
+    [DataRow("forgotten", false)]
+    [DataRow("overflow", false)]
+    [DataRow("other", false)]
+    [DataRow("live", false)]
+    [DataRow("forgotten", true)]
+    [DataRow("reopened", true)]
+    [DataRow("overflow", true)]
+    [DataRow("other", true)]
+    [DataRow("live", true)]
+    public async Task NativeSessionKeysCheckIngressAfterTheLastSuccessfulPull(string change, bool atHost)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = limit.Token;
@@ -29,18 +130,26 @@ public sealed partial class ClientV2FaceTests
             if (line.Contains("session/prompt")) Interlocked.Increment(ref sent);
             return Task.CompletedTask;
         });
-        wire.HoldBackFromService(line =>
+        void Change()
         {
-            // The complete page has already been encoded. Change the
-            // source just before the conductor receives that older page.
-            if (line.Contains("\"changed\"")) return true;
-            if (!line.Contains("\"through\"") || !line.Contains("\"gap\":false") ||
-                Interlocked.Exchange(ref changed, 1) != 0) return false;
+            if (Interlocked.Exchange(ref changed, 1) != 0) return;
             if (change == "forgotten") lab.Ingress.Forget(Session);
+            if (change == "reopened") lab.Ingress.BeginReplay(Session)();
             if (change == "other") lab.Ingress.Forget("unrelated");
             if (change is "overflow" or "live")
                 for (int i = 0; i < (change == "overflow" ? 3 : 1); ++i)
                     lab.Ingress.Append(new(Session, null, new JsonObject { ["sessionUpdate"] = "session_info_update" }));
+        }
+        // In the first window the last complete page is on its way back.
+        // In the second the conductor has already written the prompt.
+        wire.HoldBackFromService(line =>
+        {
+            if (!atHost && line.Contains("\"through\"") && line.Contains("\"gap\":false")) Change();
+            return line.Contains("\"changed\"");
+        });
+        wire.HoldBackFromLink(line =>
+        {
+            if (atHost && line.Contains("\"session/prompt\"")) Change();
             return false;
         });
         lab.Answer = (_, _) => Task.FromResult<JsonNode?>(new JsonObject { ["messageId"] = "received" });
@@ -53,8 +162,9 @@ public sealed partial class ClientV2FaceTests
         }
         finally { await lab.Hosts.LetGoAsync(); }
         Assert.AreEqual(1, Volatile.Read(ref changed));
-        Assert.AreEqual(allowed ? 1 : 0, Volatile.Read(ref sent));
+        Assert.AreEqual(allowed || atHost ? 1 : 0, Volatile.Read(ref sent));
         Assert.AreEqual(allowed ? 1 : 0, lab.Calls.Count);
+        if (allowed) Assert.IsTrue(JsonNode.DeepEquals(Keyed(Session, "after-pull", "the same"), lab.Calls.Single()));
         lab.NoJournal();
     }
 
@@ -196,14 +306,16 @@ public sealed partial class ClientV2FaceTests
         try
         {
             await ready.Task.WaitAsync(ct);
-            await FollowLab.Open(second, ct);
-            await lab.Active(1, ct);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => FollowLab.Open(second, ct));
+            Assert.IsEmpty(second.Rows);
             Assert.IsFalse(pending.IsCompleted);
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => NativeKeySend(second, "early", ct));
             Assert.IsEmpty(lab.Calls);
         }
         finally { release.TrySetResult(); }
         await pending;
+        await lab.Active(1, ct);
+        await FollowLab.Open(second, ct);
         await lab.Active(2, ct);
         Assert.AreEqual("received", await NativeKeySend(second, "early", ct));
         Assert.AreEqual(1, lab.Calls.Count);

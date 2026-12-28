@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.JsonRpc;
+using Gorynych.Service.Hosts;
 
 namespace Gorynych.Service;
 
@@ -18,28 +19,9 @@ internal sealed partial class NativeIngress
 
     internal bool OwnsNewKeys(string root) => root == Volatile.Read(ref newKeyRoot);
 
-    // A successful pull can be stale by the time the RPC writer is free.
-    // Recheck the live ring at admission, even if the wakeup is delayed.
-    // Do not advance the cursor, consume a page or disarm another reader.
-    internal bool CoversNewKey(Cursor cursor)
-    {
-        lock (gate)
-        {
-            long floor = position - retained.Count;
-            if (cursor.Connection != connection || !OwnsNewKeys(cursor.Root) ||
-                cursor.Position < floor || cursor.Position > position) return false;
-            if (cursor.Position == position) return true;
-            foreach (var row in retained)
-                if (++floor > cursor.Position && row.Json is null && (row.Owner ?? row.Session) == cursor.Root)
-                    return false;
-            return true;
-        }
-    }
-
     internal bool IsKeyedSubmission(string method, JsonNode? parameters) =>
-        method == AcpMethods.Agent.SessionPrompt && parameters is JsonObject { Count: 3 } &&
-        UpdateMetadata.Text(parameters["sessionId"]) is { } root && OwnsNewKeys(root) &&
-        parameters["prompt"] is JsonArray { Count: 1 } && UpdateMetadata.Text(parameters["idempotencyKey"]) is { Length: > 0 };
+        method == AcpMethods.Agent.SessionPrompt && parameters is JsonObject obj && obj.ContainsKey("idempotencyKey") &&
+        UpdateMetadata.Text(obj["sessionId"]) is { } root && OwnsNewKeys(root);
 }
 
 internal sealed partial class UpstreamV2Connection
@@ -83,11 +65,18 @@ internal sealed partial class UpstreamV2Connection
 
     async Task<JsonNode?> SubmitNativeKeyAsync(string sessionId, JsonRpcRequest request, CancellationToken ct)
     {
-        if (!IsV2) throw SessionFeed.UncertainKeyedPrompt();
+        if (!IsV2 || Ingress is not { } ingress || request.Params is not JsonObject { Count: 4 } parameters ||
+            parameters["_meta"] is not JsonObject { Count: 1 } meta ||
+            NativeHostRead.TakePromptCursor(meta, sessionId) is not { } after ||
+            parameters["prompt"] is not JsonArray { Count: 1 } ||
+            UpdateMetadata.Text(parameters["idempotencyKey"]) is not { Length: > 0 })
+            throw Conductor.NativeHistoryUnavailable();
+        parameters.Remove("_meta");
         // A hit can return only the previous ID. Do not start a local
         // foreground exchange or publish the caller's proposed content.
-        var response = await upstream.StartForwardRequestAsync(AcpMethods.Agent.SessionPrompt, request.Params,
-            () => openSessions.ContainsKey(sessionId), ct, canWithdraw: () => !local.IsClosed);
+        var response = await upstream.StartForwardRequestAsync(AcpMethods.Agent.SessionPrompt, parameters,
+            () => openSessions.ContainsKey(sessionId) && ingress.OwnsNewKeys(sessionId) && ingress.Covers(after),
+            ct, canWithdraw: () => !local.IsClosed);
         PromptWritten(sessionId, request.Sequence);
         return await response;
     }

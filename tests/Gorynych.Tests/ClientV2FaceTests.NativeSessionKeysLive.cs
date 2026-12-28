@@ -104,12 +104,12 @@ public sealed partial class ClientV2FaceTests
                 Assert.AreEqual(pass == 0 ? 4 : 0, adapter.Calls.Count(m => m == "session/prompt"));
                 Assert.AreEqual(pass == 0 ? 0 : 1, adapter.Calls.Count(m => m == "session/resume"));
                 Assert.DoesNotContain("_session/steering", adapter.Calls);
-                var native = NativeMessages(adapter.Native.Where(n => n.SessionId == root).Select(n => n.Update));
+                var native = NativeMessages(adapter.Native.Where(n => n.SessionId == root).Select(n => n.Update), trim: false);
                 CollectionAssert.AreEqual(new[] { ("user_message", text), ("agent_message", word),
-                    ("user_message", text), ("agent_message", word) }, native.Select(m => (m.Kind, m.Text)).ToArray());
+                    ("user_message", text), ("agent_message", word) }, native.Select(m => (m.Kind, m.Kind == "agent_message" ? m.Text.Trim() : m.Text)).ToArray());
                 CollectionAssert.AreEqual(accepted, native.Where(m => m.Kind == "user_message").Select(m => m.Id).ToArray());
                 foreach (var reader in new[] { first, replacement ?? second })
-                    CollectionAssert.AreEqual(native, NativeMessages(reader.Rows));
+                    CollectionAssert.AreEqual(native, NativeMessages(reader.Rows, trim: false));
                 var journal = Path.Combine(dir, "journal", SessionJournal.FileNameFor(root));
                 Assert.IsFalse(File.Exists(journal));
                 Assert.IsFalse(File.Exists(journal + ".prompt-receipts.json"));

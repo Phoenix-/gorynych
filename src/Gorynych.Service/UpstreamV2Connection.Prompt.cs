@@ -79,6 +79,7 @@ internal sealed partial class UpstreamV2Connection
         if (parameters.ContainsKey("idempotencyKey"))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Expected an unkeyed prompt.");
         var meta = parameters["_meta"]!.AsObject();
+        var after = Hosts.NativeHostRead.TakePromptCursor(meta, sessionId);
         meta.Remove(PromptAcceptance);
         meta.Remove(GorynychProtocol.MetaPromptId);
         meta.Remove(GorynychProtocol.MetaMessageId);
@@ -101,7 +102,8 @@ internal sealed partial class UpstreamV2Connection
             try
             {
                 var response = await upstream.StartForwardRequestAsync(AcpMethods.Agent.SessionPrompt, parameters,
-                    () => openSessions.ContainsKey(sessionId), ct, Accepted);
+                    () => openSessions.ContainsKey(sessionId) &&
+                        (after is null || Ingress?.Covers(after.Value) == true), ct, Accepted);
                 PromptWritten(sessionId, request.Sequence);
                 var result = await response;
                 if (result is not JsonObject reply || UpdateMetadata.Text(reply["messageId"]) is not { Length: > 0 } id ||

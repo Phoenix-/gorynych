@@ -54,7 +54,25 @@ internal static partial class NativeHostRead
         catch (Exception e) when (e is IOException or JsonRpcException or OperationCanceledException or ObjectDisposedException) { }
     }
 
-    internal static async Task<(NativeIngress.Batch Batch, long Through)> PageAsync(HostLink link,
+    internal static JsonObject PromptCursor(NativeIngress.Cursor after) => new()
+    {
+        ["root"] = after.Root, ["connection"] = after.Connection.ToString("D"), ["position"] = after.Position,
+    };
+
+    // The cursor is private to the projection in this host. Never expose
+    // it to the upstream ACP agent, or treat a malformed guard as absent.
+    internal static NativeIngress.Cursor? TakePromptCursor(JsonObject meta, string root)
+    {
+        if (!meta.Remove(Key, out var raw)) return null;
+        if (raw is not JsonObject { Count: 3 } obj || UpdateMetadata.Text(obj["root"]) != root ||
+            !Guid.TryParseExact(UpdateMetadata.Text(obj["connection"]), "D", out var connection) ||
+            connection == Guid.Empty || obj["position"] is not JsonValue at ||
+            !at.TryGetValue<long>(out var position) || position < 0)
+            throw Unavailable();
+        return new(connection, root, position);
+    }
+
+    internal static async Task<(NativeIngress.Batch Batch, long Through, bool GuardsInput)> PageAsync(HostLink link,
         NativeIngress.Cursor after, long? through, CancellationToken ct)
     {
         var request = new JsonObject
@@ -69,6 +87,8 @@ internal static partial class NativeHostRead
             through is { } expected && expected != end || end < batch.Next.Position ||
             end > batch.Next.Position && batch.Next.Position <= after.Position)
             throw Unavailable();
-        return (batch, end);
+        // Older read-only hosts may still answer pages on this link.
+        var guard = result["_meta"]![Key]!["guardPrompt"] is JsonValue flag && flag.TryGetValue<bool>(out var on) && on;
+        return (batch, end, guard);
     }
 }

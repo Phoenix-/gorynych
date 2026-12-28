@@ -96,7 +96,11 @@ internal static partial class NativeHostRead
             ["root"] = root, ["connection"] = batch.Next.Connection.ToString("D"),
             ["position"] = batch.Next.Position, ["gap"] = batch.Gap, ["rows"] = rows,
         };
-        if (page is not null) payload["through"] = page.Through;
+        if (page is not null)
+        {
+            payload["through"] = page.Through;
+            payload["guardPrompt"] = true;
+        }
         return Envelope(payload);
     }
 

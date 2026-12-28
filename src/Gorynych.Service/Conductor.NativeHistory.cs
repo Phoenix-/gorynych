@@ -19,6 +19,9 @@ public sealed partial class Conductor
         var feed = use.Feed;
         var record = use.Record;
         var root = record.SessionId;
+        // The catalog can become visible before creation has registered
+        // its reader. Do not start a competing upstream resume in that gap.
+        if (openingNative is not null && root == nativeNewRoot) throw NativeHistoryUnavailable();
         var host = HostOf(record);
         bool Ready() => !feed.Retired && !feed.AgentTurnRunning && !feed.HasBackgroundWork &&
             feed.Asking == 0 && feed.PendingRequests == 0 && feed.Clients().Length == 0 &&

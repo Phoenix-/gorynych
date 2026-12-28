@@ -36,7 +36,10 @@ deployment switch or client extension.
 [The conductor](../src/Gorynych.Service/Conductor.NativeKeys.cs) refreshes the
 source and checks the original route, subscription, cancellation and retained
 range at the host write gate. A delayed wakeup cannot make an already evicted
-range valid. The check is local and never consumes a page.
+range valid. The host advertises cursor checks on the page. A private
+`_meta["gorynych/nativeRead"]` carries the root, connection and position to
+the host. The projection removes this field and verifies coverage again at
+the adapter write gate. Both checks are local and never consume a page.
 
 [The upstream connection](../src/Gorynych.Service/UpstreamV2Connection.NativeKeys.cs)
 orders prompt writes ahead of a following `session/cancel`. Pending requests
@@ -56,7 +59,10 @@ for outstanding submissions, then checks each acknowledged user ID against
 the root transcript and a subsequent terminal state. An earlier turn can
 satisfy this check for a retained ID. This covers an acknowledgment that
 arrives before the first running state. The existing close deadline applies
-if the adapter never supplies the expected evidence.
+if the adapter never supplies the expected evidence. The transient set of
+acknowledged IDs and in-flight submissions has the same row limit as the
+shared transcript. A distinct ID counts once against its own 64 MiB UTF-8
+budget. The opening fails if the adapter exhausts that budget.
 
 ## Reproduction
 
@@ -69,7 +75,9 @@ dotnet test --project tests/Gorynych.Tests -c Release --filter "FullyQualifiedNa
 [Scripted inputs](../tests/Gorynych.Tests/ClientV2FaceTests.NativeSessionKeys.cs)
 and [opening boundaries](../tests/Gorynych.Tests/ClientV2FaceTests.NativeSessionKeysBoundary.cs)
 exercise concurrent retries, ordering with ordinary prompts, cancellation,
-lost replies, stale routes, old files, ingress gaps and closing a reader.
+lost replies, stale routes, old files, ingress gaps on each side of the
+private host connection and closing a reader. A scripted adapter that
+forgets a key can return a fresh opaque ID on the next explicit attempt.
 
 [NativeSessionKeysLive](../tests/Gorynych.Tests/ClientV2FaceTests.NativeSessionKeysLive.cs)
 requires `GORYNYCH_LIVE=1` and one profile per process. Set

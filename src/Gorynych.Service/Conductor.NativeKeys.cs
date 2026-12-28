@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.JsonRpc;
+using Gorynych.Service.Hosts;
 
 namespace Gorynych.Service;
 
@@ -36,9 +37,6 @@ public sealed partial class Conductor
         // The same adapter handles retries, including a retry of a still
         // pending request. Only the write is serialized with session/cancel.
         SessionFeed.NativeStream? admitted = null;
-        bool Admit() => !IsStopping(host.Name) && host.OnCurrentRoute(root, link.Rpc, current =>
-            current == link && !current.Stopping && !cancelled() && !Draining &&
-            (admitted = feed.BeginNativeKey(client, sender, owner)) is not null, false);
         string? accepted = null;
         try
         {
@@ -49,15 +47,20 @@ public sealed partial class Conductor
                 if (cancelled() || feed.ActiveNativeReader(client) != sender)
                     throw new JsonRpcException(JsonRpcException.RequestCancelled, "No active submission.");
                 await sender.RefreshAsync(ct);
+                var after = sender.InputCursor();
+                bool Admit() => !IsStopping(host.Name) && host.OnCurrentRoute(root, link.Rpc, current =>
+                    current == link && !current.Stopping && !cancelled() && !Draining &&
+                    (admitted = feed.BeginNativeKey(client, sender, owner, after)) is not null, false);
                 response = await link.Rpc.StartForwardRequestAsync(AcpMethods.Agent.SessionPrompt, new JsonObject
                 {
                     ["sessionId"] = root, ["prompt"] = blocks.DeepClone(), ["idempotencyKey"] = key,
+                    ["_meta"] = new JsonObject { [NativeHostRead.Key] = NativeHostRead.PromptCursor(after) },
                 }, Admit, ct, canWithdraw: () => !client.Rpc.IsClosed);
             }
             finally { feed.ForwardGate.Release(); }
 
             if (await response is not JsonObject reply ||
-                UpdateMetadata.Text(reply["messageId"]) is not { Length: > 0 and <= 256 } id ||
+                UpdateMetadata.Text(reply["messageId"]) is not { Length: > 0 } id ||
                 string.IsNullOrWhiteSpace(id) || !host.OnCurrentRoute(root, link.Rpc,
                     current => current == link && feed.CurrentNativeKey(admitted!), false))
                 throw SessionFeed.UncertainKeyedPrompt();
