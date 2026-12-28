@@ -26,7 +26,9 @@ that read. In particular it says nothing about whether work was executed.
 ## Isolated reader
 
 [Conductor.NativeHistory.cs](../src/Gorynych.Service/Conductor.NativeHistory.cs)
-is a one-shot diagnostic for a single explicitly selected root. There is no
+provides a one-shot diagnostic for a single explicitly selected root. The
+[subscription and input experiment](native-session-integration.md) extends
+this path with separate, explicit test options. There is no
 command-line switch, new storage schema or change to the default reader.
 The service still uses its catalog for discovery and coordination. It leaves
 the journal, receipts and any pre-existing checkpoint in place. It issues

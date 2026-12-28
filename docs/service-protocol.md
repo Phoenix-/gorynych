@@ -2085,8 +2085,10 @@ An [isolated checkpoint experiment](host-journal-loss.md#checking-a-clean-handof
 checks the primary file against the saved handoff and retires old positions on a verified
 rebuild. A separate [direct history experiment](native-history-open.md) opens a fresh ACP v2
 replay from the start without using or replacing the old file. It accepts no prior local
-position and offers no live subscription. Both experiments run only in tests. The default
-service still assumes both stores stayed together.
+position. Its [subscription extension](native-session-integration.md) shares one native
+replay and a live tail. A separate creation option permits adapter-confirmed unkeyed text
+input only on the new opening. These experiments run only in tests. The default service
+still assumes both stores stayed together.
 
 **The end of a turn.** Before it answers a `session/prompt`, the host reports how it ended:
 `_gorynych/turn_ended {sessionId, turn, promptId?, result | error}`, numbered. The conductor marks
