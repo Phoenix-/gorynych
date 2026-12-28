@@ -2115,9 +2115,12 @@ or on one selected existing root. The host advertises `guardPrompt` inside
 root, connection and position under that key for the host to check at the
 upstream write gate. The cursor stays private to this exchange. For one
 newly created opening a further [test option](native-session-keys.md)
-forwards the client's key unchanged. That response carries the adapter's
-message ID and generates no host turn end. The default service retains
-its own receipts and still assumes both stores stayed together.
+forwards the client's key unchanged. The host binds that creation to the
+conductor connection and issues a single-use permission per attempt through
+`_gorynych/host_state`. The response carries the adapter's message ID and
+generates no host turn end. Reconnecting to the same host grants no new
+permission. The default service retains its own receipts and still assumes
+both stores stayed together.
 
 **The end of a turn.** Before it answers a `session/prompt`, the host reports how it ended:
 `_gorynych/turn_ended {sessionId, turn, promptId?, result | error}`, numbered. The conductor marks

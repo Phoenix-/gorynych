@@ -67,6 +67,16 @@ isolated process now ignores compatibility copies from the outset. Client
 access still requires the specific selected root. The tests inspect disk
 after each service exit, including the run with no eligible reader.
 
+With `new-keys`, a direct creator sent the same text three times on each
+fixture. The first key was used twice and the second once. The adapter saw
+three explicit calls and produced two input IDs. Both readers saw the same
+two exchanges. The bridge could read the opening but could not submit a
+key. With `new`, even the direct creator could send only unkeyed input.
+After a service restart and again on an explicit read of the old root,
+neither mode permitted a key retry. No service receipt was written.
+The adapter host and service share no in-process objects in these tests.
+The process tests for keys use the fixtures.
+
 The process fixture also pauses a call after the adapter has emitted the
 input, on either side of the response. A service restart before the response
 leaves the caller with an error. When the client has already received the ID,

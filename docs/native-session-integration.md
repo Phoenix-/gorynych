@@ -28,7 +28,7 @@ have a dedicated `NativeIngress`. The client connects over ACP v2.
 | That shared existing root and `ReplayNativeWorkForTests` | Replay tools, terminals, compactions, images and declared child sessions. Still read-only. |
 | That work reader and `NativeContinueAdapterForTests` matching the catalog entry | An active direct v2 subscriber can send one unkeyed text block to the root. |
 | `NativeNewAdapterForTests` and `FollowNativeHistoryForTests` | One creation in an isolated conductor. Plain unkeyed text input is allowed on the created opening. |
-| That creation with `NativePromptKeysForTests` | [Delegate keys to the adapter](native-session-keys.md) on the same live opening and dedicated in-process host. |
+| That creation with `NativePromptKeysForTests` | [Delegate keys to the adapter](native-session-keys.md) on the same live opening using the dedicated host's private RPC. |
 
 Use a separate conductor for creation. A later opening, even on the same
 RPC, cannot inherit permission from a previous `session/new`. Knowing the

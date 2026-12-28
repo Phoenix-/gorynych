@@ -24,7 +24,7 @@ internal static class V2ClientProjection
         UpstreamV2Connection.PromptAcceptance,
         GorynychProtocol.MetaAgentTurn, GorynychProtocol.MetaStopReason, GorynychProtocol.MetaError,
         GorynychProtocol.MetaSteered, GorynychProtocol.MetaMessageId, GorynychProtocol.MetaLocalCommand,
-        GorynychProtocol.MetaHostSeq, GorynychProtocol.MetaHistoryMark, GorynychProtocol.MetaForegroundState, Hosts.NativeHostShadow.Key, Hosts.NativeHostRead.Key,
+        GorynychProtocol.MetaHostSeq, GorynychProtocol.MetaHistoryMark, GorynychProtocol.MetaForegroundState, Hosts.NativeHostShadow.Key,
         GorynychProtocol.MetaBackgroundWork, GorynychProtocol.MetaBackgroundKnown,
         GorynychProtocol.MetaSubagentSnapshot, GorynychProtocol.MetaSubagentLiveState, "gorynych/v1Diff", JournalTerminalDelta.Marker,
     ];

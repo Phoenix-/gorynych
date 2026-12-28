@@ -44,6 +44,13 @@ public sealed partial class ClientV2FaceTests
         lab.Answer = (_, _) => Task.FromResult<JsonNode?>(new JsonObject { ["messageId"] = "same" });
         Assert.AreEqual("same", await NativeKeySend(creator, "same-key", ct));
         var stale = writes.Single();
+        // Replaying the captured frame through the public ACP connection
+        // must not strip its private envelope and issue a new permission.
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
+            creator.Rpc.SendRequestAsync("session/prompt", stale.DeepClone(), ct));
+        Assert.AreEqual(JsonRpcException.InvalidParams, error.Code);
+        Assert.AreEqual(1, writes.Count);
+        Assert.AreEqual(1, lab.Calls.Count);
         async Task Replay()
         {
             var n = lab.Calls.Count;
@@ -78,12 +85,7 @@ public sealed partial class ClientV2FaceTests
         {
             upstream = parameters;
             reply["_meta"] = new JsonObject { [NativeHostRead.Key] = "agent", ["example/keep"] = "output" };
-            lab.Hosts.WireOf(lab.Hosts[lab.Name]).HoldBackFromService(line =>
-            {
-                if (line.Contains(NativeHostRead.Key) && JsonNode.Parse(line)?["result"]?["_meta"] is JsonObject meta &&
-                    NativeHostRead.Id(meta[NativeHostRead.Key]) is { } id) observed.TrySetResult(id);
-                return false;
-            });
+            CaptureOpening(lab, observed);
         };
         await using var creator = await lab.Connect(ct);
         var creating = creator.Rpc.SendRequestAsync("session/new", new JsonObject
@@ -306,12 +308,7 @@ public sealed partial class ClientV2FaceTests
         {
             Directory.CreateDirectory(Path.GetDirectoryName(lab.Journal)!);
             File.WriteAllText(lab.Journal + ".trimmed", "orphan");
-            lab.Hosts.WireOf(lab.Hosts[lab.Name]).HoldBackFromService(line =>
-            {
-                if (line.Contains(NativeHostRead.Key) && JsonNode.Parse(line)?["result"]?["_meta"] is JsonObject meta &&
-                    NativeHostRead.Id(meta[NativeHostRead.Key]) is { } id) observed.TrySetResult(id);
-                return false;
-            });
+            CaptureOpening(lab, observed);
         };
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => lab.Create(first, ct));
         var opening = await observed.Task.WaitAsync(ct);
@@ -319,5 +316,96 @@ public sealed partial class ClientV2FaceTests
         Assert.IsFalse(lab.Host.IsLive(Session));
         Assert.IsEmpty(lab.Calls);
         Assert.AreEqual("orphan", File.ReadAllText(lab.Journal + ".trimmed"));
+    }
+
+    [TestMethod]
+    [DataRow("activate")]
+    [DataRow("permit")]
+    public async Task NativeSessionKeysDelayedHostAnswerCannotSubmitAWithdrawnRequest(string stage)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(keys: true);
+        await using var first = await lab.Connect(ct);
+        await using var second = await lab.Connect(ct);
+        var delayed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checkedSource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int writes = 0;
+        lab.Creating = (_, _) =>
+        {
+            var wire = lab.Hosts.WireOf(lab.Hosts[lab.Name]);
+            wire.HoldBackFromService(line =>
+                line.Contains(stage == "permit" ? "\"keyPermit\"" : "\"activeKeys\"") && delayed.TrySetResult());
+            wire.AfterWriteToLink(line =>
+            {
+                if (line.Contains("\"session/prompt\"")) Interlocked.Increment(ref writes);
+                if (line.Contains("\"follow\":true") && lab.Feed.ForwardGate.CurrentCount == 0)
+                    checkedSource.TrySetResult();
+                return Task.CompletedTask;
+            });
+        };
+        lab.Answer = (_, _) => Task.FromResult<JsonNode?>(new JsonObject { ["messageId"] = "received" });
+        await lab.Create(first, ct);
+        await lab.Active(1, ct);
+        await FollowLab.Open(second, ct);
+        await lab.Active(2, ct);
+        using var withdraw = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var attempt = first.Rpc.ForwardRequestAsync("session/prompt", Keyed(Session, "held", "the same"),
+            () => true, withdraw.Token);
+        try
+        {
+            await Task.WhenAll(delayed.Task, checkedSource.Task).WaitAsync(ct);
+            Assert.IsFalse(attempt.IsCompleted);
+            withdraw.Cancel();
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => attempt.WaitAsync(ct));
+            Assert.AreEqual(JsonRpcException.RequestCancelled, error.Code);
+            Assert.AreEqual(0, Volatile.Read(ref writes));
+            Assert.IsEmpty(lab.Calls);
+        }
+        finally { await lab.Hosts.LetGoAsync(); }
+        Assert.AreEqual("received", await NativeKeySend(second, "held", ct));
+        Assert.AreEqual(1, Volatile.Read(ref writes));
+        Assert.AreEqual(1, lab.Calls.Count);
+        Assert.IsTrue(JsonNode.DeepEquals(Keyed(Session, "held", "the same"), lab.Calls.Single()));
+        lab.NoJournal();
+    }
+
+    static void CaptureOpening(NativeSessionLab lab, TaskCompletionSource<Guid> observed, bool delay = false)
+    {
+        lab.Hosts.WireOf(lab.Hosts[lab.Name]).HoldBackFromService(line =>
+            line.Contains(NativeHostRead.Key) && JsonNode.Parse(line)?["result"]?["_meta"] is JsonObject meta &&
+            NativeHostRead.Id(meta[NativeHostRead.Key]) is { } id && observed.TrySetResult(id) && delay);
+    }
+
+    [TestMethod]
+    public async Task NativeSessionKeysLostCreationAnswerCannotBeActivatedLater()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(keys: true);
+        await using var first = await lab.Connect(ct);
+        var observed = new TaskCompletionSource<Guid>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lab.Creating = (_, _) => CaptureOpening(lab, observed, delay: true);
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var opening = first.Rpc.ForwardRequestAsync("session/new", new JsonObject
+        {
+            ["cwd"] = lab.Dir, ["mcpServers"] = new JsonArray(),
+        }, () => true, cancel.Token);
+        Guid reserved;
+        try
+        {
+            reserved = await observed.Task.WaitAsync(ct);
+            cancel.Cancel();
+            var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => opening.WaitAsync(ct));
+            Assert.AreEqual(JsonRpcException.RequestCancelled, error.Code);
+        }
+        finally { await lab.Hosts.LetGoAsync(); }
+        var link = lab.Host.Links.Single();
+        Assert.IsFalse(await NativeHostRead.ActivateKeysAsync(link, Session, reserved));
+        Assert.IsFalse(lab.Host.IsLive(Session));
+        Assert.IsNull(lab.Service.Store.Get(Session));
+        Assert.IsEmpty(first.Rows);
+        Assert.IsEmpty(lab.Calls);
+        lab.NoJournal();
     }
 }
