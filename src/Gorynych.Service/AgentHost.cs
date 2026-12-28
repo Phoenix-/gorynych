@@ -74,6 +74,10 @@ internal sealed record HostHello(string HostId, string Slot, HostGeneration? Gen
 /// </summary>
 public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsyncDisposable
 {
+    // Only the conductor can promise the bridge a request never ran.
+    // Both an in-process adapter and a returning host may have executed it.
+    static readonly string[] RestartErrorKeys = [GorynychProtocol.MetaRestarting, GorynychProtocol.MetaRestart];
+
     readonly SemaphoreSlim startGate = new(1, 1);
     readonly Lock linksGate = new();
     readonly List<HostLink> links = [];                                                          // under linksGate
@@ -198,6 +202,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         var started = await adapter.StartAsync(ct);
         var rpc = new JsonRpcConnection(started.Input, started.Output, Name)
         {
+            LocalErrorDataKeys = RestartErrorKeys,
             RequestArrived = request => conductor.OnAgentRequestArrived(this, request),
             RequestDone = conductor.OnAgentRequestDone,
             Log = m => ServiceLog.Warn(m),
@@ -540,6 +545,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         }
         // A question counts from the moment it is read: the ones a host that comes back asks again come
         // before the answer to its replay, so before its sessions can move (Conductor.OnAgentRequestArrived).
+        rpc.LocalErrorDataKeys = RestartErrorKeys;
         rpc.RequestArrived = request => conductor.OnAgentRequestArrived(this, request);
         rpc.RequestDone = conductor.OnAgentRequestDone;
         rpc.RequestHandler = (req, token) => conductor.OnAgentRequestAsync(this, req, token, rpc);

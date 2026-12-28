@@ -1923,7 +1923,10 @@ answers method not found, and the command asks it to exit instead.
   from where its replay had got to. A `session/prompt` stays open (below). Anything else
   (`session/new`, `_gorynych/send_message`, …) ends with an error that says it may or may not have
   been carried out.
-- A request refused with `gorynych/restarting` goes again as it is: to the next service, or at
+- Only the service can refuse work for a restart. It strips `gorynych/restarting`
+  and `gorynych/restart` from adapter and host error data, preserving other
+  error details. An adapter error can follow an actual execution.
+- A request refused with `-32603` and `gorynych/restarting` goes again as it is: to the next service, or at
   once to the same one if it has called that restart off (`_gorynych/restart_aborted` with the
   same number), whether its notice came before the refusal or after.
 - What the client sends while there is no connection waits, in order. After
