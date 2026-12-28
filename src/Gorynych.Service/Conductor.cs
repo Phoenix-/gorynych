@@ -43,6 +43,8 @@ public sealed class ConductorOptions
     internal SessionDefaults? SessionDefaults { get; init; }
     public bool JournalShadow { get; init; }
     internal bool VerifyHostJournalForTests { get; init; }
+    // A single, idle catalog root in an isolated reader. No public selector.
+    internal string? NativeHistoryRootForTests { get; init; }
     public int JournalMaxEntries { get; init; } = 5000;
     public long JournalMaxBytes { get; init; } = SessionJournal.DefaultMaxJournalBytes;
     internal bool WriteV2JournalRecords { get; init; } = SessionJournal.WriteV2RecordsByDefault;
@@ -938,7 +940,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 try
                 {
                     var feed = Feed(sessionId);
-                    if (store.Get(sessionId) is { Deleted: false, Agent: "codex" or "claude" })
+                    if (!feed.NativeHistoryOnly && store.Get(sessionId) is { Deleted: false, Agent: "codex" or "claude" })
                         foreach (var update in feed.Journal.ReadAll())
                             if (SubagentRouting.Announcement(update) is { } child)
                                 subagents.Announce(SubagentRouting.SessionOf(update) ?? sessionId, child, sessionId);
@@ -959,10 +961,11 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <summary>A host kept fewer updates than the session missed: the journal lacks some, and says so.</summary>
     internal void HostTrimmed(AgentHost host, string sessionId, bool returningProjection)
     {
+        var feed = Feed(sessionId);
+        if (feed.NativeHistoryOnly) return;
         ServiceLog.Warn($"{host.Name} {sessionId}: its host had let go of updates this service had not journaled; the journal is marked trimmed");
         // An insertion can be among the numbered frames the host already
         // evicted. The surviving terminal cannot certify the missing prefix.
-        var feed = Feed(sessionId);
         if (returningProjection) feed.MarkReplayGap();
         else feed.Journal.MarkTrimmed();
     }
@@ -1772,13 +1775,16 @@ public sealed partial class Conductor : IAsyncDisposable
                 };
                 var feed = new SessionFeed(id, journal)
                 {
+                    // An explicit reference read must not fall through to local
+                    // history, even if a checkpoint matches the old journal.
+                    NativeHistoryOnly = options.NativeHistoryRootForTests == id,
                     Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
                     LastClientLeft = () => IdleFromNow(id),
                     ReplayClock = options.Time,
                     V2CurrentRoute = options.AcpV2 ? () => RouteForV2State(id) : null,
                 };
                 var saved = store.Get(id);
-                if (options.VerifyHostJournalForTests) feed.CheckHostJournal(saved);
+                if (options.VerifyHostJournalForTests && !feed.NativeHistoryOnly) feed.CheckHostJournal(saved);
                 feed.RestoreHostCursors(saved);
                 feed.CleanupActivity(options.Time.GetUtcNow());
                 return feed;
@@ -1943,6 +1949,9 @@ public sealed partial class Conductor : IAsyncDisposable
         var feed = Feed(root ?? sessionId);
         if (method == AcpMethods.Client.SessionUpdate)
         {
+            // The one-shot reader takes the native stream before compatibility
+            // conversion. Projected copies must never reach the old journal.
+            if (feed.NativeHistoryOnly) return;
             if (@params!["update"] is not JsonObject update) return;
             if (host.Name == "claude-acp" && UpdateMetadata.Text(update["sessionUpdate"]) is "tool_call" or "tool_call_update")
             {
@@ -3240,6 +3249,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var host = HostOf(record);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
         var feed = Feed(record.SessionId);
+        if (feed.NativeHistoryOnly) throw NativeHistoryUnavailable();
         if (feed.PendingJournalRepair is not null) throw SessionFeed.RecoveryUnavailable();
         var wasOpen = host.IsLive(record.SessionId);
         // Move an idle session first. Wait for an agent turn, but keep using the old host while
@@ -3804,7 +3814,10 @@ public sealed partial class Conductor : IAsyncDisposable
         var after = ReplayFrom(request.Meta?[GorynychProtocol.MetaReplayFrom]);
         // A resumable link coming back says what its client shows of the session's interactivity.
         if (request.Meta?[GorynychProtocol.MetaInteractivity] is not null) client.Knows(request.SessionId, ReadOnlyOf(request.Meta));
-        using var use = await UseClientSessionAsync(client, request.SessionId, request.Meta, ct, timing);
+        using var use = await UseClientSessionAsync(client, request.SessionId, request.Meta, ct, timing,
+            nativeStart: client.IsV2 && after == 0);
+        if (use.Feed.NativeHistoryOnly)
+            return await OpenNativeHistoryAsync(client, use, timing, ct);
         return await ResumeUnderUseAsync(client, request, use, after, afterAnswer, ct, timing);
     }
 
@@ -5158,7 +5171,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// this waits for its outcome; a session that is gone by then is not found.
     /// </summary>
     async Task<SessionUse> UseAsync(string sessionId, CancellationToken ct, string? requestedAgent = null,
-        bool preferCurrentOwnerIfBlocked = false, SessionOpenTiming? timing = null)
+        bool preferCurrentOwnerIfBlocked = false, SessionOpenTiming? timing = null, bool nativeStart = false)
     {
         var found = await FindAsync(sessionId, ct); // an unknown ID fails here, before a feed exists for it
         var feed = Feed(sessionId);
@@ -5168,6 +5181,8 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             var record = await FindAsync(sessionId, ct);
             if (feed.Retired) throw NotFound(sessionId);
+            if (feed.NativeHistoryOnly && (!nativeStart || requestedAgent is not null && requestedAgent != record.Agent))
+                throw new JsonRpcException(JsonRpcException.InvalidParams, "This reader requires ACP v2 replay from the start.");
             using (timing?.Measure(OpenPhase.Queue))
                 record = await SwitchDriverAsync(record, feed, requestedAgent, ct, preferCurrentOwnerIfBlocked);
             if (timing is not null) timing.Agent = record.Agent;
@@ -5184,10 +5199,12 @@ public sealed partial class Conductor : IAsyncDisposable
         }
     }
 
-    Task<SessionUse> UseClientSessionAsync(ClientConnection client, string sessionId, JsonObject? meta, CancellationToken ct, SessionOpenTiming? timing = null)
+    Task<SessionUse> UseClientSessionAsync(ClientConnection client, string sessionId, JsonObject? meta, CancellationToken ct,
+        SessionOpenTiming? timing = null, bool nativeStart = false)
     {
         var explicitAgent = (string?)meta?[GorynychProtocol.MetaAgent];
-        return UseAsync(sessionId, ct, explicitAgent ?? client.AgentScope, preferCurrentOwnerIfBlocked: explicitAgent is null, timing: timing);
+        return UseAsync(sessionId, ct, explicitAgent ?? client.AgentScope, preferCurrentOwnerIfBlocked: explicitAgent is null,
+            timing: timing, nativeStart: nativeStart);
     }
 
     static readonly string[][] SharedNativeFamilies = [["claude", "claude-acp"], ["codex", "codex-acp"]];
@@ -7469,7 +7486,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 // And the host it is open in, which the next service waits for before it opens it anywhere else.
                 var hostOf = openIn.TryGetValue(feed.SessionId, out var link) ? link.HostId : left is null ? null : record.HostOf;
                 var hostSlot = link is not null ? link.Slot : left is null ? null : record.HostSlot;
-                var checkpoint = options.VerifyHostJournalForTests && seen is not null
+                var checkpoint = options.VerifyHostJournalForTests && !feed.NativeHistoryOnly && seen is not null
                     ? feed.CheckpointForRestart(record.JournalCheckpoint) : record.JournalCheckpoint;
                 if (record.JournalCheckpoint != checkpoint || record.HostSeen != seen || !SameList(record.OtherHostSeen, others) ||
                     !SameList(record.HostPrompts, left) || record.HostOf != hostOf || record.HostSlot != hostSlot)

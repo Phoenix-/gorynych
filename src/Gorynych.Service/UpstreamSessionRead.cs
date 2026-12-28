@@ -186,6 +186,9 @@ internal sealed partial class UpstreamV2Connection
 
         async Task<JsonNode?> OpenAsync()
         {
+            // The isolated native history reader requires resume. A staged
+            // _session/read has no corresponding open in the native window.
+            var nativeHistory = request.Method == AcpMethods.Agent.SessionLoad && RequestsNativeHistory(parameters);
             // The upstream can accept a native open before finishing the cancelled read.
             // The two replays share the same session ID, so wait for the wire boundary.
             if (readStreams.TryGetValue(id, out var priorRead))
@@ -203,7 +206,7 @@ internal sealed partial class UpstreamV2Connection
                 if (existing is not null) RetireReader(existing);
                 return opened;
             }
-            catch (JsonRpcException e)
+            catch (JsonRpcException e) when (!nativeHistory)
             {
                 var holder = UpstreamWriterRefusal.Holder(name, e);
                 var cwd = UpdateMetadata.Text(parameters["cwd"]);

@@ -235,8 +235,8 @@ that cannot reset an old position automatically.
 
 For a legacy receipt, even a successful full adapter replay says nothing
 about the largest local mark issued before the loss. Hashing whatever
-JSONL survived the upgrade could certify a damaged copy. A useful next
-control is to open the adapter history from the beginning for a v2 reader
-without rewriting that file or accepting old numeric marks. Test it
-with a healthy file, a rolled-back one and no file at all. Keep any
-existing key receipts with their original owner.
+JSONL survived the upgrade could certify a damaged copy. The separate
+[direct ACP v2 reader](native-history-open.md) takes its history from the
+adapter on each explicit start, leaves the local files and key receipts
+alone and refuses old numeric marks. A matching checkpoint also cannot
+detect an external change in the harness.

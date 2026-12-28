@@ -2083,7 +2083,10 @@ can also name a different boundary in a rebuilt file. After a crash of the servi
 nothing at exit, a catch-up's updates may come once more.
 An [isolated checkpoint experiment](host-journal-loss.md#checking-a-clean-handoff-in-isolation)
 checks the primary file against the saved handoff and retires old positions on a verified
-rebuild. It runs only in tests. The default service still assumes both stores stayed together.
+rebuild. A separate [direct history experiment](native-history-open.md) opens a fresh ACP v2
+replay from the start without using or replacing the old file. It accepts no prior local
+position and offers no live subscription. Both experiments run only in tests. The default
+service still assumes both stores stayed together.
 
 **The end of a turn.** Before it answers a `session/prompt`, the host reports how it ended:
 `_gorynych/turn_ended {sessionId, turn, promptId?, result | error}`, numbered. The conductor marks

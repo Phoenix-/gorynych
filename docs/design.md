@@ -145,6 +145,10 @@ flowchart LR
   an optional adapter read reconciles stored turns, and a native open establishes the
   authoritative state for interaction. OMP skips the adapter read. The normal open gate
   still orders prompts and configuration changes behind native recovery.
+  For [full ACP v2 reads](native-history-open.md), the target behavior is the
+  same as for a session discovered in the harness for the first time. Local
+  checkpoints can validate cache bytes. Only the adapter can report what the
+  harness retains now. Migration must leave native archives untouched.
 - **Adapters are ACP agents.** An external one is an executable that speaks ACP over stdio
   (`kimi acp`); an own one (Claude and Codex) is an assembly with an ACP interface over an
   in-memory link, so moving it into its own process means only wrapping it in JSON-RPC.

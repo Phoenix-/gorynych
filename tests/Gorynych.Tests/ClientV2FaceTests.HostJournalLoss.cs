@@ -45,7 +45,7 @@ public sealed partial class ClientV2FaceTests
         RunHostJournalLoss(versioned, loaded, oldFirst, file, route, verify: true, upstream: adapter);
 
     static async Task RunHostJournalLoss(bool versioned, bool loaded, bool oldFirst, string file, string route, bool verify,
-        HostRecoveryCase? check = null, string upstream = "codex-acp")
+        HostRecoveryCase? check = null, string upstream = "codex-acp", NativeHistoryCase? native = null)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = limit.Token;
@@ -75,6 +75,7 @@ public sealed partial class ClientV2FaceTests
                     Interlocked.Increment(ref resumes);
                     if (route == "unavailable") throw new JsonRpcException(-32001, "Unavailable source");
                     Assert.AreEqual("start", (string?)req.Params?["replayFrom"]?["type"]);
+                    if (native is not null) return await native.RespondAsync(req.Params!, Emit);
                     if (check is not null) await check.HistoryAsync(Emit, User, Reply, ct);
                     else
                         for (int i = 1; i <= count; i++)
@@ -96,8 +97,11 @@ public sealed partial class ClientV2FaceTests
             await Emit("""{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[]}""");
             return new JsonObject { ["messageId"] = $"native-{n}" };
         });
-        var adapter = new V2Upstream(agent);
-        var hosts = new InProcessHosts(_ => adapter) { WriteV2JournalRecords = versioned, BufferBytes = route == "buffered" ? 1 << 20 : 1 };
+        var adapter = new V2Upstream(agent, ingress: native?.Ingress);
+        var hosts = new InProcessHosts(_ => adapter)
+        {
+            Ingress = native?.Ingress, WriteV2JournalRecords = versioned, BufferBytes = route == "buffered" ? 1 << 20 : 1,
+        };
         var dir = TestDirs.New();
         var path = Path.Combine(dir, "journal", SessionJournal.FileNameFor(Session));
         Conductor Start(bool restart = false)
@@ -105,7 +109,9 @@ public sealed partial class ClientV2FaceTests
             var service = new Conductor(new ConductorOptions
             {
                 DataDirectory = dir, ServiceId = "host-loss", AcpV2 = true, WriteV2JournalRecords = versioned,
-                Hosts = hosts, HostToken = InProcessHosts.Token, VerifyHostJournalForTests = verify && (restart || check?.Mode != "legacy"),
+                Hosts = hosts, HostToken = InProcessHosts.Token,
+                NativeHistoryRootForTests = restart && native is not null ? Session : null,
+                VerifyHostJournalForTests = verify && (restart || check?.Mode != "legacy" && native?.HasCheckpoint != false),
                 JournalShadow = check?.Mode == "shadow", JournalMaxEntries = check?.Mode is "dropped" or "limit" ? 16 : 5000,
                 JournalMaxBytes = check?.Mode == "bytes" ? 16 * 1024 : SessionJournal.DefaultMaxJournalBytes,
                 UnloadAfter = !loaded && !restart ? TimeSpan.Zero : TimeSpan.FromHours(1), CleanupQuietPeriod = TimeSpan.Zero,
@@ -210,6 +216,20 @@ public sealed partial class ClientV2FaceTests
             var changed = !digest.AsSpan().SequenceEqual(SHA256.HashData(restored));
             Assert.AreEqual(file is not ("intact" or "commands"), changed);
             Assert.AreEqual(file is "missing" or "rollback" or "suffix", restored.Length < saved.Length);
+
+            if (native is not null)
+            {
+                await native.ExerciseAsync(() => Start(restart: true), path, agent, hostId, cursor, marks, oldFirst, ct);
+                Assert.AreEqual(1, hosts.Launches);
+                Assert.AreEqual(count, prompts);
+                Assert.AreEqual(2, resumes);
+                lock (agent.Methods)
+                {
+                    Assert.AreEqual(count + 1, agent.Methods.Count(m => m == "session/prompt"));
+                    Assert.IsFalse(agent.Methods.Any(m => m.Contains("steer", StringComparison.Ordinal)));
+                }
+                return;
+            }
 
             await using var second = Start(restart: true);
             await LinkHarness.Until(() => second.Agent(agent.Name).IsLive(other), "reconnected").WaitAsync(ct);

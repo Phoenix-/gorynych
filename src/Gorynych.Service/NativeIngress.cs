@@ -74,9 +74,18 @@ internal sealed class NativeIngress
     // The marker consumes a position and shares the window's eviction budget.
     // Success can arrive after live updates. Mark the original start, never
     // the position at which the RPC response happened to be processed.
-    internal Action BeginReplay(string root)
+    internal Action BeginReplay(string root) => BeginReplay(root, out _);
+
+    // The full read begins immediately after this particular opening. Any
+    // intervening reopen or forget invalidates it through Read's gap check.
+    internal Action BeginReplay(string root, out Cursor? after)
     {
-        var marker = Retain(new(root, null, new()), null);
+        Entry? marker;
+        lock (gate)
+        {
+            marker = Retain(new(root, null, new()), null);
+            after = marker is null ? null : new(connection, root, position);
+        }
         return () =>
         {
             if (marker is not null)

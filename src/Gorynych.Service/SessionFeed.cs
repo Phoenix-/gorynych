@@ -41,20 +41,21 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     }
     PendingEarlyIdle? pendingEarlyIdle;
     bool strictIdleFromEarly;
-    long assignmentEvidenceEpoch;
+    // Invalidated for every removed route, even when the same RPC is reused.
+    long routeEvidenceEpoch;
     (string Id, string Generation, string Prompt, JsonRpcConnection Route)? initialAssignmentTurn;
-    internal long AssignmentEvidenceEpoch { get { lock (nativeActivityGate) return assignmentEvidenceEpoch; } }
+    internal long RouteEvidenceEpoch { get { lock (nativeActivityGate) return routeEvidenceEpoch; } }
     internal void InvalidateAssignmentEvidence(JsonRpcConnection source)
     {
-        lock (nativeActivityGate) { assignmentEvidenceEpoch++; if (initialAssignmentTurn?.Route == source) { initialAssignmentTurn = null; strictIdleEligible = false; } if (pendingEarlyIdle?.Route == source) pendingEarlyIdle = null; if (strictLoadedIdleRoute == source) { strictLoadedIdleRoute = null; strictIdleFromEarly = false; } }
+        lock (nativeActivityGate) { routeEvidenceEpoch++; if (initialAssignmentTurn?.Route == source) { initialAssignmentTurn = null; strictIdleEligible = false; } if (pendingEarlyIdle?.Route == source) pendingEarlyIdle = null; if (strictLoadedIdleRoute == source) { strictLoadedIdleRoute = null; strictIdleFromEarly = false; } }
     }
     internal void BeginEarlyIdleCandidate(long epoch, string id, string generation, string prompt, JsonRpcConnection source)
     {
-        lock (nativeActivityGate) if (assignmentEvidenceEpoch == epoch) pendingEarlyIdle = new(id, generation, prompt, source, epoch);
+        lock (nativeActivityGate) if (routeEvidenceEpoch == epoch) pendingEarlyIdle = new(id, generation, prompt, source, epoch);
     }
     internal void ObserveInitialAssignmentTurn(long epoch, long responseFence, string id, string generation, string prompt, JsonRpcConnection source, string? nativeTurn = null)
     {
-        lock (nativeActivityGate) if (assignmentEvidenceEpoch == epoch)
+        lock (nativeActivityGate) if (routeEvidenceEpoch == epoch)
         {
             initialAssignmentTurn = (id, generation, prompt, source); strictLoadedIdleRoute = null; strictIdleFromEarly = false;
             strictIdleEligible = responseFence >= 0 && assignmentActivityFence == responseFence && !AgentTurnRunning && Asking == 0 && PendingRequests == 0;
@@ -71,7 +72,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     {
         if (pending.Terminal && pending.Seen && !pending.Revoked && pending.NativeTurn is not null &&
             pending.TerminalTurn == pending.NativeTurn && pending.EarlyFence >= 0 && pending.EarlyFence == pending.ResponseFence &&
-            assignmentActivityFence == pending.ResponseFence && pending.Epoch == assignmentEvidenceEpoch && strictIdleEligible &&
+            assignmentActivityFence == pending.ResponseFence && pending.Epoch == routeEvidenceEpoch && strictIdleEligible &&
             initialAssignmentTurn is { } fact && fact.Route == pending.Route && fact.Prompt == pending.Prompt &&
             fact.Id == pending.Id && fact.Generation == pending.Generation && evidencePrompts <= 1 &&
             !AgentTurnRunning && Asking == 0 && PendingRequests == 0)
@@ -81,7 +82,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     {
         lock (nativeActivityGate)
         {
-            if (pendingEarlyIdle is not { } pending || pending.Route != source || pending.Prompt != prompt || pending.Epoch != assignmentEvidenceEpoch) return;
+            if (pendingEarlyIdle is not { } pending || pending.Route != source || pending.Prompt != prompt || pending.Epoch != routeEvidenceEpoch) return;
             if (!revoked)
             {
                 if (pending.Seen || pending.Revoked || pending.EarlyFence < 0) return;
@@ -105,7 +106,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         lock (nativeActivityGate)
         {
             if (discontinuity) { assignmentActivityFence++; strictIdleEligible = false; }
-            if (strict && pendingEarlyIdle is { } pending && pending.Route == source && pending.Epoch == assignmentEvidenceEpoch && !pending.Terminal)
+            if (strict && pendingEarlyIdle is { } pending && pending.Route == source && pending.Epoch == routeEvidenceEpoch && !pending.Terminal)
                 pending.EarlyFence = assignmentActivityFence;
             strictIdleFromEarly = false;
             strictLoadedIdleRoute = strict && strictIdleEligible && initialAssignmentTurn?.Route == source &&
@@ -133,7 +134,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 !ReferenceEquals(completeBackgroundRoute, route.Rpc) || completeBackgroundStream != bg.Stream || backgroundUse || knownBackgroundUse ||
                 initialAssignmentTurn is not { } fact || fact.Route != route.Rpc || fact.Id != id || fact.Generation != generation || !strictIdleEligible ||
                 TurnGate.CurrentCount != 1 || evidencePrompts != 0 || AgentTurnRunning || Asking != 0 || PendingRequests != 0) return null;
-            return new ClaudeObservationFence(route.Rpc, route.HostId, fact.Prompt, assignmentEvidenceEpoch, assignmentActivityFence, bg.Stream, bg.Revision);
+            return new ClaudeObservationFence(route.Rpc, route.HostId, fact.Prompt, routeEvidenceEpoch, assignmentActivityFence, bg.Stream, bg.Revision);
         }
     }
 
@@ -1136,6 +1137,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     public string SessionId { get; } = sessionId;
     public SessionJournal Journal { get; } = journal;
+    internal bool NativeHistoryOnly { get; init; }
     public int PendingRequests => Volatile.Read(ref pendingRequests);
 
     public ClientConnection[] Clients()
@@ -1977,7 +1979,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         {
             if (hostSeen.TryGetValue(hostId, out var seen)) return seen;
             var kept = keptCursors.GetValueOrDefault(hostId);
-            var cursor = PendingJournalRepair is null ? Math.Max(Journal.LastHostSeq(hostId), kept) : kept;
+            var cursor = !NativeHistoryOnly && PendingJournalRepair is null ? Math.Max(Journal.LastHostSeq(hostId), kept) : kept;
             hostSeen[hostId] = cursor;
             return cursor;
         }

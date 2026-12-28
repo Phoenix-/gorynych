@@ -326,12 +326,19 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         return result;
     }
 
+    bool RequestsNativeHistory(JsonObject parameters) => Ingress is not null && parameters["_meta"] is JsonObject options &&
+        options[Hosts.NativeHostRead.Key] is JsonValue flag && flag.TryGetValue<bool>(out var enabled) && enabled;
+
     async Task<JsonNode?> LoadAsync(UpstreamV2Session session, JsonObject parameters, JsonRpcRequest request, CancellationToken ct)
     {
         var sessionId = (string)parameters["sessionId"]!;
         if (v2Steering) await FinishSteerBufferAsync(session);
         var replay = session.BeginReplay();
-        var acceptReplay = Ingress?.BeginReplay(sessionId);
+        // Private load option on the test host link only. Do not send it to the agent.
+        var requestStart = RequestsNativeHistory(parameters);
+        if (requestStart) parameters["_meta"]!.AsObject().Remove(Hosts.NativeHostRead.Key);
+        NativeIngress.Cursor? after = null;
+        var acceptReplay = Ingress?.BeginReplay(sessionId, out after);
         if (name == "codex-acp" || Ingress is not null || ObserveNative is not null || ObserveBinding is not null || Shadow?.Current is not null)
             foreach (var (child, projected) in sessions)
                 if (subagents.RootOf(child) == sessionId) projected.ResetReplayCompletion();
@@ -340,11 +347,36 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         {
             parameters["replayFrom"] = new JsonObject { ["type"] = "start" };
             UpstreamV2Projection.UpgradeMcpServers(parameters);
-            var result = await upstream.SendRequestAsync(V2.AcpMethods.Agent.SessionResume, parameters, ct);
-            await WaitForPeerAsync(replay, ct);
+            JsonNode? result;
+            if (requestStart)
+            {
+                // Check on the ordered RPC reader. A late marker must not turn
+                // a successful but incomplete response into a complete opening.
+                bool marked = false;
+                var pending = await upstream.StartRequestWithResultObserverAsync(V2.AcpMethods.Agent.SessionResume,
+                    parameters, _ => marked = replay.IsCompletedSuccessfully, ct);
+                result = await pending;
+                if (!marked || result is not JsonObject)
+                    throw new JsonRpcException(JsonRpcException.InternalError, "Incomplete native replay response.");
+            }
+            else
+            {
+                result = await upstream.SendRequestAsync(V2.AcpMethods.Agent.SessionResume, parameters, ct);
+                await WaitForPeerAsync(replay, ct);
+            }
             if (result is JsonObject obj) obj["sessionId"] = sessionId;
             var opened = OpenResult(result, sessionId, request);
             acceptReplay?.Invoke();
+            if (requestStart && opened is JsonObject response)
+            {
+                if (after is not { } start) throw new JsonRpcException(JsonRpcException.InternalError,
+                    "No retained start for this opening.");
+                // Only this bridge can supply the position. Overwrite any agent-supplied value.
+                (response["_meta"] ??= new JsonObject())[Hosts.NativeHostRead.Key] = new JsonObject
+                {
+                    ["connection"] = start.Connection.ToString("D"), ["position"] = start.Position,
+                };
+            }
             return opened;
         }
         catch

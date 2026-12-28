@@ -300,7 +300,7 @@ public sealed partial class Conductor
             var originalGeneration = (string?)item["coordinatorHostGeneration"];
             var originalEpoch = (long?)item["coordinatorRouteEpoch"];
             if ((originalHost is null || originalGeneration is null || originalEpoch is null ||
-                !feeds.TryGetValue(child, out var savedFeed) || savedFeed.AssignmentEvidenceEpoch != originalEpoch ||
+                !feeds.TryGetValue(child, out var savedFeed) || savedFeed.RouteEvidenceEpoch != originalEpoch ||
                 !CanAutoSuperviseCoordinator(parent, child, originalHost, originalGeneration)) &&
                 mailbox.RecordCoordinatorInitialTurn(id, generation, child, parent, supervision: false))
                 QueueMailbox(parent);
@@ -1053,7 +1053,7 @@ public sealed partial class Conductor
                 BeforeMailboxMarkStarted?.Invoke();
                 if (isDelegation && assignmentGeneration is not null)
                     assignmentRouteEpoch = HostOf(use.Record).OnCurrentRoute<long?>(recipient, rpc,
-                        link => link.HostId is not null ? feed.AssignmentEvidenceEpoch : null, null);
+                        link => link.HostId is not null ? feed.RouteEvidenceEpoch : null, null);
                 var handoffHost = HostOf(use.Record).OnCurrentRoute<string?>(recipient, rpc, link => link.HostId, null);
                 // Authority can change while waiting for the forward gate. Keep the mail
                 // queued so the next pass can ask or refuse outside the gate.
@@ -1183,7 +1183,7 @@ public sealed partial class Conductor
                 (string?)openAssignment["parent"] is { } assignmentOwner)
             {
                 var initial = HostOf(use.Record).OnCurrentRoute<(string? Host, string? Generation, long? Epoch)>(recipient, rpc,
-                    link => (link.HostId, link.Generation?.Key, feed.AssignmentEvidenceEpoch), (null, null, null));
+                    link => (link.HostId, link.Generation?.Key, feed.RouteEvidenceEpoch), (null, null, null));
                 var supervised = initial.Host is not null && initial.Generation is not null &&
                     CanAutoSuperviseCoordinator(assignmentOwner, recipient, initial.Host, initial.Generation);
                 // report:false opts out of an implicit notice for an unsupervised
