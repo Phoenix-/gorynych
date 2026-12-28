@@ -81,6 +81,32 @@ public sealed class NativeFollowTests
     }
 
     [TestMethod]
+    public async Task ReplyPrecedesTheFirstPullAndDoesNotSwallowTheFirstLiveRow()
+    {
+        var stream = new NativeIngress(4, 1024);
+        var accept = stream.BeginReplay("root", out var from, follow: true);
+        var start = from!.Value;
+        for (int i = 0; i < 300; i++) stream.Append(Frame(i));
+        var end = stream.Boundary().Position;
+        Assert.IsFalse(stream.SealFollowReply(start with { Position = 0 }));
+        Assert.IsTrue(stream.SealFollowReply(start));
+        accept();
+        stream.Append(Frame(300));
+        Assert.IsFalse(stream.SealFollowReply(start));
+        Assert.IsTrue(stream.Follow(start, end + 1).Batch.Gap);
+        var first = stream.Follow(start);
+        Assert.AreEqual(end, first.Through);
+        Assert.HasCount(256, first.Batch.Updates);
+        var last = stream.Follow(first.Batch.Next, first.Through);
+        Assert.HasCount(44, last.Batch.Updates);
+        Assert.AreEqual(end, last.Batch.Next.Position);
+        Assert.IsTrue(await last.Changed!.WaitAsync(TimeSpan.FromSeconds(2)));
+        var live = stream.Follow(last.Batch.Next);
+        Assert.HasCount(1, live.Batch.Updates);
+        Assert.AreEqual("300", (string?)live.Batch.Updates.Single().Update["messageId"]);
+    }
+
+    [TestMethod]
     public void TheOldWindowCanNeverClaimANewConnection()
     {
         var first = new NativeIngress(8, 1024);

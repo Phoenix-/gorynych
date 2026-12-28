@@ -89,4 +89,37 @@ public sealed partial class ClientV2FaceTests
         await lab.ActiveAsync(2, ct);
         Assert.AreEqual(1, lab.Resumes);
     }
+
+    [TestMethod]
+    public async Task NativeFollowALateStateCannotCompleteAnUnfinishedResume()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new FollowLab();
+        var rows = lab.Script.Source(1);
+        lab.History = _ => [..rows.SkipLast(1)];
+        var response = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lab.Hosts.HoldBack = line => line.Contains(NativeHostRead.Key) && line.Contains("\"position\"") &&
+            !line.Contains("\"rows\"") && response.TrySetResult();
+        await using var first = await ConnectAsync(lab.Service, 2, ct);
+        var open = FollowLab.Open(first, ct);
+        try
+        {
+            await response.Task.WaitAsync(ct);
+            // A well-formed state after the adapter reply is already live.
+            // It must not satisfy the missing initial snapshot retroactively.
+            await lab.EmitAsync(rows[^1]);
+            await LinkHarness.Until(() => lab.Observed.Count >= rows.Count, "late idle retained").WaitAsync(ct);
+            Assert.IsFalse(open.IsCompleted);
+        }
+        finally { await lab.Hosts.LetGoAsync(); }
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => open.WaitAsync(ct));
+        Assert.IsEmpty(first.Rows);
+        Assert.IsEmpty(lab.Feed.Clients());
+        lab.History = lab.Script.Source;
+        await FollowLab.Open(first, ct);
+        await lab.ActiveAsync(1, ct);
+        NativeHistoryCase.Exact(first, lab.Script.Source(2));
+        Assert.AreEqual(0, lab.Sends);
+    }
 }

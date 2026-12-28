@@ -356,7 +356,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 // a successful but incomplete response into a complete opening.
                 bool marked = false;
                 var pending = await upstream.StartRequestWithResultObserverAsync(V2.AcpMethods.Agent.SessionResume,
-                    parameters, _ => marked = replay.IsCompletedSuccessfully, ct);
+                    parameters, _ => marked = replay.IsCompletedSuccessfully &&
+                        (!follow || after is { } cursor && Ingress!.SealFollowReply(cursor)), ct);
                 result = await pending;
                 if (!marked || result is not JsonObject)
                     throw new JsonRpcException(JsonRpcException.InternalError, "Incomplete native replay response.");

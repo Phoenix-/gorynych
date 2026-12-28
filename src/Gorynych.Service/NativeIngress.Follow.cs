@@ -14,6 +14,19 @@ internal sealed partial class NativeIngress
         internal Cursor Next = start;
         internal readonly Queue<(long Position, Entry Row)> Rows = [];
         internal long Bytes;
+        internal long? Reply;
+    }
+
+    // Only the ordered upstream reader sees this instant. Later live rows
+    // must not fill a hole in the snapshot promised by the adapter reply.
+    internal bool SealFollowReply(Cursor after)
+    {
+        lock (gate)
+        {
+            if (opening is not { Reply: null } pending || pending.Next != after) return false;
+            pending.Reply = position;
+            return true;
+        }
     }
 
     // One explicitly chosen cold root per experimental host. A second
@@ -38,6 +51,7 @@ internal sealed partial class NativeIngress
         var root = entry.Owner ?? entry.Session;
         if (watches.Remove(root, out var changed)) changed.TrySetResult(true);
         if (opening is not { } pending || pending.Next.Root != root) return;
+        if (pending.Reply is not null && entry.Json is not null) return; // Live ring only.
         if (entry.Json is null || pending.Rows.Count == FollowMaxRows || pending.Bytes + entry.Bytes > FollowMaxBytes)
         {
             opening = null;
@@ -57,10 +71,12 @@ internal sealed partial class NativeIngress
         Task<bool>? pulse = null;
         lock (gate)
         {
-            end = through ?? position;
+            var reply = opening?.Next == after ? opening.Reply : null;
+            end = through ?? reply ?? position;
             next = new(connection, after.Root, end);
             Page Gap() => new(new(new(connection, after.Root, position), true, []), position, null);
-            if (after.Connection != connection || after.Position < 0 || after.Position > end || end > position)
+            if (after.Connection != connection || after.Position < 0 || after.Position > end || end > position ||
+                reply is not null && reply != end)
                 return Gap();
 
             long bytes = 0, last = after.Position;
