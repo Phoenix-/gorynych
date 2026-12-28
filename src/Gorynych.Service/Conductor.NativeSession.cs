@@ -98,6 +98,7 @@ public sealed partial class Conductor
             // turn. Detect a gap in its source before submitting new work.
             if (!sender.Created && !Withdrawn()) await sender.RefreshAsync(ct);
             if (Withdrawn()) throw new JsonRpcException(JsonRpcException.RequestCancelled, "No active submission.");
+            parameters["_meta"]![NativeHostRead.Key] = NativeHostRead.PromptCursor(sender.InputCursor());
             var pending = new SessionFeed.AdapterPrompt(attempt, link, insertion) { NativeTurn = ended.Task };
             feed.PendingAdapterPrompt = pending;
             Task<JsonNode?> turn;

@@ -150,7 +150,7 @@ internal sealed partial class SessionFeed
         if (!NativeHistoryOnly || !client.IsV2 || !stream.OnRoute()) throw Conductor.NativeHistoryUnavailable();
         lock (clientsGate)
         {
-            if (retired || client.Rpc.IsClosed || (first ? native is not null : native != stream))
+            if (retired || client.Rpc.IsClosed || (first ? native is not null : native != stream || stream.AwaitingCreator))
                 throw Conductor.NativeHistoryUnavailable();
             if (!stream.Readers.TryAdd(client, reader))
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "This client already follows the session.");
@@ -187,6 +187,9 @@ internal sealed partial class SessionFeed
         readonly CancellationTokenSource lifetime = new();
         readonly NativeTranscript transcript = new(feed.SessionId, follow: true, created, work);
         NativeIngress.Cursor next = start;
+        internal NativeIngress.Cursor LastReadUnderGate => next;
+        internal bool AwaitingCreator = created;
+        internal bool GuardsInput;
         internal readonly HostLink Link = link;
         internal readonly bool Created = created;
         internal bool? Running;
@@ -254,11 +257,13 @@ internal sealed partial class SessionFeed
                     : CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 var rows = new List<NativeTranscript.Frame>();
                 long? through = null;
+                bool guarded = true;
                 var cursor = next;
                 do
                 {
                     stop.CancelAfter(SendTimeout);
-                    var (batch, end) = await NativeHostRead.PageAsync(Link, cursor, through, stop.Token);
+                    var (batch, end, supportsGuard) = await NativeHostRead.PageAsync(Link, cursor, through, stop.Token);
+                    guarded &= supportsGuard;
                     through = end;
                     foreach (var item in batch.Updates)
                         if (transcript.Project(item) is { } frame) rows.Add(frame);
@@ -271,6 +276,7 @@ internal sealed partial class SessionFeed
                 {
                     if (!CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
                     next = cursor;
+                    GuardsInput = guarded;
                     if (rows.Count == 0) return;
                     Frames.AddRange(rows);
                     CanSnapshot = canSnapshot;
@@ -310,6 +316,16 @@ internal sealed partial class SessionFeed
         internal readonly ClientConnection Client = client;
         internal HostLink Link => stream.Link;
         internal bool Created => stream.Created;
+
+        internal NativeIngress.Cursor InputCursor()
+        {
+            lock (feed.clientsGate)
+            {
+                if (!Active || !CurrentUnderGate || !stream.GuardsInput) throw Conductor.NativeHistoryUnavailable();
+                return stream.LastReadUnderGate;
+            }
+        }
+
         internal Task RefreshAsync(CancellationToken ct) => stream.RefreshAsync(ct);
         internal readonly TaskCompletionSource Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal bool Active, LiteralReplay, Paused;
@@ -380,6 +396,7 @@ internal sealed partial class SessionFeed
                 lock (feed.clientsGate)
                     if (CurrentUnderGate)
                     {
+                        stream.AwaitingCreator = false;
                         Active = true;
                         feed.Attach(Client);
                     }
