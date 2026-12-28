@@ -149,8 +149,9 @@ flowchart LR
   same as for a session discovered in the harness for the first time. Local
   checkpoints can validate cache bytes. Only the adapter can report what the
   harness retains now. Migration must leave native archives untouched.
-  The [native text session experiment](native-session-integration.md) shares a single
-  opening across readers and relays adapter-confirmed input in a newly created session.
+  The [native session experiment](native-session-integration.md) shares a single
+  opening across readers, preserves each child's replay boundary and relays
+  adapter-confirmed input in a newly created session.
 - **Adapters are ACP agents.** An external one is an executable that speaks ACP over stdio
   (`kimi acp`); an own one (Claude and Codex) is an assembly with an ACP interface over an
   in-memory link, so moving it into its own process means only wrapping it in JSON-RPC.

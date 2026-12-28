@@ -1,4 +1,4 @@
-# Native text sessions in the conductor (#207)
+# Native sessions in the conductor (#207)
 
 ## Decision
 
@@ -25,6 +25,7 @@ have a dedicated `NativeIngress`. The client connects over ACP v2.
 | --- | --- |
 | `NativeHistoryRootForTests` | One-shot replay of an idle root. |
 | That root and `FollowNativeHistoryForTests` | Shared replay and live text. New input is disabled. |
+| That shared existing root and `ReplayNativeWorkForTests` | Also replay tools, terminals, compactions, images and declared child sessions. Still read-only. |
 | `NativeNewAdapterForTests` and `FollowNativeHistoryForTests` | One creation in an isolated conductor. Plain unkeyed text input is allowed on the created opening. |
 
 The two selectors are mutually exclusive for creation. A later opening, even
@@ -42,12 +43,20 @@ No setting is written to a real service or an agent.
    install a second subscription.
 2. [NativeIngress.Follow.cs](../src/Gorynych.Service/NativeIngress.Follow.cs)
    retains the selected opening independently of the shorter live ring.
-   Each pull fixes its upper position once. Pages carry up to 256 rows with
-   a 512 KiB target, allowing one larger retained row by itself. Other roots
+   Freeze the first pull's upper position on the ordered RPC reader when
+   the adapter answers. The next live update cannot repair a missing current
+   state or a missing child marker. Later pulls also fix their upper position
+   once. Pages carry up to 256 rows with a 512 KiB target, allowing one
+   larger retained row by itself. Other roots
    can advance the position without adding a row. The opening queue and the
    shared projection each have a 65,536-row and 64 MiB payload limit. These
    are separate limits on serialized data. They do not measure total process
-   memory. The opening queue releases rows as it serves them.
+   memory. The opening queue releases rows as it serves them. If a reader
+   rejects a page, release the unread pages using the original root, connection
+   and start position. A later opening has a different start even on the same
+   connection. Cleanup runs outside the feed and route locks. If the host
+   cannot receive it, the bounded queue may survive until another opening,
+   a reset or the host forgetting that session.
 3. The last page arms one change notification under the same lock as the read.
    A later append wakes the reader even if the reply is still on the wire.
    The private `_gorynych/host_state` exchange uses `_meta["gorynych/nativeRead"]`.
@@ -61,12 +70,12 @@ No setting is written to a real service or an agent.
    explicit initial content. If the opening saw a new message as live chunks,
    a later reader receives an empty content array under the same kind and ID
    before its first chunk. Omitted content preserves the previous value.
-   A malformed replay, unknown state, unsupported block, tool, child or
+   A malformed replay, unknown root state, unsupported block, tool, child or
    background task stops the text reader.
 5. [SessionFeed.NativeFollow.cs](../src/Gorynych.Service/SessionFeed.NativeFollow.cs)
    registers a reader before downstream output. Its initial replay ends with one
-   `replay_complete`. Current state follows the marker. For a joining client,
-   combine current session information and usage fields, including
+   `replay_complete` per session. Current state follows its own marker.
+   For a joining client, combine session information and usage fields, including
    [metadata patches](https://agentclientprotocol.com/protocol/v2/extensibility#metadata-patches).
    A whole-map clear followed by a patch remains two operations. Old notices
    are transient. The reader then drains a fixed suffix and switches to its
@@ -80,6 +89,44 @@ inside that check. A frame already admitted may finish. A lost opening,
 eviction or unsupported event can leave a partial replay. The pending RPC
 fails or the active test client's dedicated connection closes. Reopen from
 the beginning. Silent continuation across that boundary would hide a gap.
+
+## Work and child sessions
+
+The [optional work reader](../src/Gorynych.Service/NativeTranscript.Work.cs)
+is limited to an explicitly selected existing root. It accepts ACP text and
+image blocks, tool output with text, images, diffs, terminal references or
+direct child references, terminal output and compaction summaries. Tool
+`rawInput` and `rawOutput` pass through as opaque values. Check terminal
+references against preceding declarations in the same session. Preserve
+IDs and the order of every update. Withhold terminal, child and tool controls
+that the conductor cannot route. Drop `cursor_update` because fork is unavailable.
+A first live append is delivered as received. For a later replay, emit
+the [required empty field](https://agentclientprotocol.com/protocol/v2/session-setup)
+when the original append started a previously unseen entity.
+
+The parent announces a child before either its first update or a reference
+from a tool. An address consists of the root on this opening and the target
+session. Bind each child to one parent. Require a real replay marker for every
+announced child, including an empty one, by the adapter response. The parent
+and children may finish in either order. The first client sees the source
+order. A later client sees history, then the original markers and current
+state per address. The same ID can name independent entities in different
+sessions. A historical child state cannot become the current state. Preserve
+a reported `unknown` for a child. Only the root's state controls foreground
+completion on the root.
+
+Keep both observed views of a [session message](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+with their independent IDs. Validate the participant addresses and retain
+explicit references. A one-sided view is valid. Never generate its counterpart
+or infer receipt from a link. The bridge observes the native child updates
+before conversion and suppresses their independent compatibility projections
+for this opening. Otherwise the conductor could mistake a projected child
+for a top-level conversation and create a separate journal.
+
+A new child announced only after replay, a nonempty background list, a request
+requiring interaction, or an unknown reference is outside this test path.
+No child gets a separate subscription or input rights. No overlay can supply
+a missing child marker, answer or state.
 
 ## New sessions and input
 
@@ -200,9 +247,67 @@ model inference and GUI rendering.
 
 Both results arrived within 126–176 ms on the Claude recording and 187–254 ms
 on Codex. The complete mixed recordings (9,225,783 and 41,121,703 bytes)
-are separate negative controls. Each includes tool output. Both opens
-failed without a client frame or an active subscription. A text-only result
+are separate negative controls for text-only mode. Both opens failed
+without a client frame or an active subscription. A text-only result
 on those inputs would conceal part of the retained transcript.
+
+### Mixed histories and routed replay
+
+[NativeFollowRecordedWork](../tests/Gorynych.Tests/ClientV2FaceTests.NativeFollowRecordedWork.cs)
+feeds the entire recording back through the test host with the original
+session ID from `session-id`. Compare every history update on both clients
+with the recorded input, accounting only for hidden controls, history-only
+child state and omitted fork cursors. Check the final session information,
+markers, current state and a later live row separately. Count only the root
+history updates in the table. Serialized bytes use the test wire encoding,
+so they differ from the length of the files.
+
+| Input | Upstream bytes | Root updates per client | Both replies, median ms | Range ms |
+| --- | ---: | ---: | ---: | ---: |
+| Claude recording | 8,631,324 | 7,254 | 523.54 | 474–560 |
+| Codex recording, missing child markers | — | 0 | refused | — |
+| Codex with four simulated empty child histories | 40,447,872 | 16,442 | 1,530.50 | 1,464–1,593 |
+
+The positive cases used `GORYNYCH_BENCH_WORK_ROUNDS=12` and the same Release
+configuration as the text measurements. The Claude recording includes a
+user image, ten tool images, 925 terminals and six compactions. The Codex
+recording includes 3,798 terminals, 313 diff blocks and 18 compactions.
+It retains the parent announcements of four children and 11 outgoing message
+updates, but only one marker. The negative control must fail before the first
+downstream frame. In the throughput control only the **test source** adds the
+four missing markers. This measures a large payload and says nothing about
+the contents of the actual children's histories.
+
+[NativeFollowRecordedTree](../tests/Gorynych.Tests/ClientV2FaceTests.NativeFollowRecordedTree.cs)
+uses separate captures with all addresses. Set `GORYNYCH_RECORDED_CLAUDE_TREE`
+and `GORYNYCH_RECORDED_CODEX_TREE` to the corresponding stopped test directories.
+`wire-1.jsonl` places each update on the correct side of the response.
+`source-1.jsonl` supplies the independently captured ingress with history
+and owner fields. The child marker comes first on Claude and last on Codex.
+The final two Codex state reports arrive after the upstream response.
+
+[NativeFollowTreeLiveReadOnly](../tests/Gorynych.Tests/ClientV2FaceTests.NativeFollowTreeLive.cs)
+also needs the test `manifest.json`, adapter entries, `GORYNYCH_LIVE=1`
+and `GORYNYCH_LIVE_NATIVE_TREE_READ=1`. Reopen the completed test sessions
+through the installed adapters, one cold service per root and two clients.
+Each adapter received one resume, zero prompts and zero steering requests.
+Both clients matched all the directed views and IDs of that opening. Neither
+service created a journal for either participant or a separate catalog record
+for the child.
+
+| Adapter | Parent history | Child history | Markers per reader | Current parent / child |
+| --- | ---: | ---: | ---: | --- |
+| Claude ACP | 8 | 2 | 2 | idle / idle |
+| Codex ACP | 12 | 3 | 2 | idle / unknown |
+
+[Scripted tree cases](../tests/Gorynych.Tests/ClientV2FaceTests.NativeFollowTree.cs)
+exercise an explicitly empty grandchild, interleaved replay and live traffic,
+reused message IDs and attachment of a second client. Closing that client
+via `session/close` waits for the parent's idle even if a child's idle
+arrives later than the parent's running state. Negative cases cover changed
+parents, cycles, wrong addresses, missing or late markers, cross-session
+references and a missing root snapshot. A failed upstream reopen restores
+the previous choice of compatibility projection.
 
 ### Scope of the evidence
 

@@ -2086,7 +2086,9 @@ checks the primary file against the saved handoff and retires old positions on a
 rebuild. A separate [direct history experiment](native-history-open.md) opens a fresh ACP v2
 replay from the start without using or replacing the old file. It accepts no prior local
 position. Its [subscription extension](native-session-integration.md) shares one native
-replay and a live tail. A separate creation option permits adapter-confirmed unkeyed text
+replay and a live tail. A further test option accepts tools, terminals, compactions
+and child sessions with explicit replay boundaries on the same connection.
+A separate creation option permits adapter-confirmed unkeyed text
 input only on the new opening. These experiments run only in tests. The default service
 still assumes both stores stayed together.
 
