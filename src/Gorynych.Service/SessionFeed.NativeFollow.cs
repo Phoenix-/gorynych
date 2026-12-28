@@ -245,7 +245,7 @@ internal sealed partial class SessionFeed
         {
             if (KeyOpening is not { } opening) return Task.CompletedTask;
             KeyOpening = null;
-            return NativeHostRead.SetKeysAsync(Link, feed.SessionId, opening, activate: false);
+            return NativeHostRead.RevokeKeysAsync(Link, opening);
         }
 
         internal void StopUnderGate(bool failed)
@@ -463,7 +463,7 @@ internal sealed partial class SessionFeed
                     if (CurrentUnderGate)
                     {
                         if (stream.AwaitingCreator && stream.KeyOpening is { } opening)
-                            stream.KeyActivation = NativeHostRead.SetKeysAsync(Link, feed.SessionId, opening, activate: true);
+                            stream.KeyActivation = NativeHostRead.ActivateKeysAsync(Link, feed.SessionId, opening);
                         stream.AwaitingCreator = false;
                         Active = true;
                         feed.Attach(Client);

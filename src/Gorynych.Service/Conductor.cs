@@ -4030,6 +4030,11 @@ public sealed partial class Conductor : IAsyncDisposable
             return new JsonObject { ["messageId"] = insertion.MessageId };
         }
 
+        // A restart can leave the old catalog row without a selected native
+        // feed. This isolated profile cannot claim an unknown key locally.
+        if (options.NativePromptKeysForTests)
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "No adapter-owned keys on this opening.");
+
         var key = PromptKeyDigest(idempotencyKey);
         var feed = Feed(sessionId);
         var messageId = await feed.InsertKeyedPromptAsync(key, async token =>

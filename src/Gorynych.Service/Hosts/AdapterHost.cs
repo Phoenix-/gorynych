@@ -1421,18 +1421,20 @@ public sealed class AdapterHost
                     meta[NativeHostRead.Key] is JsonObject read)
                 {
                     var root = Text(read["root"]);
+                    var revoke = read.Count == 1 ? NativeHostRead.Id(read["revokeKeys"]) : null;
                     var keys = read.Count == 2 && read["promptKeys"] is JsonValue flag &&
                         flag.TryGetValue<bool>(out var askKeys) && askKeys;
                     var beforeNew = (read.Count == 1 || keys) && read["beforeNew"] is JsonValue before &&
                         before.TryGetValue<bool>(out var requested) && requested;
                     bool allowed;
                     lock (state) allowed = current == connection && !connection.IsLost &&
-                        (beforeNew || root is { Length: > 0 } && live.Contains(root) && subagents.RootOf(root) is null);
+                        (beforeNew || revoke is not null || root is { Length: > 0 } && live.Contains(root) && subagents.RootOf(root) is null);
                     var reply = new JsonObject();
                     Task<bool>? changed = null;
                     if (allowed && options.Ingress is { } ingress)
                     {
-                        if (beforeNew && keys)
+                        if (revoke is { } rejected) ingress.RevokeNewKeys(connection.Lost.Token, rejected);
+                        else if (beforeNew && keys)
                         {
                             lock (state)
                                 if (current == connection && live.Count == 0 && unloaded.Count == 0 &&
@@ -1441,7 +1443,7 @@ public sealed class AdapterHost
                                     reply = NativeHostRead.NewBoundary(ingress, connection.Lost.Token);
                         }
                         else if (beforeNew) reply = NativeHostRead.NewBoundary(ingress);
-                        else if (read.ContainsKey("authorizeKey") || read.ContainsKey("revokeKeys") || read.ContainsKey("activateKeys"))
+                        else if (read.ContainsKey("authorizeKey") || read.ContainsKey("activateKeys"))
                             reply = NativeHostRead.KeyControl(ingress, connection.Lost.Token, root!, read);
                         else reply = NativeHostRead.Reply(ingress, root!, read, out changed);
                     }

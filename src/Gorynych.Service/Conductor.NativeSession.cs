@@ -20,6 +20,7 @@ public sealed partial class Conductor
         if (Interlocked.Exchange(ref nativeNewStarted, 1) != 0)
             throw new JsonRpcException(JsonRpcException.InvalidRequest, "This test host allows one creation.");
         var rpc = await host.OpenTargetAsync(null, ct);
+        NativeHostRead.NewStart? reserved = null;
         try
         {
             if (host.Links.FirstOrDefault(l => l.Rpc == rpc) is not { NativeRead: true } link ||
@@ -30,6 +31,7 @@ public sealed partial class Conductor
             var keys = options.NativePromptKeysForTests;
             if (keys && host.Name is not ("codex-acp" or "claude-acp")) throw NativeHistoryUnavailable();
             var start = await NativeHostRead.BeforeNewAsync(link, ct, keys);
+            reserved = start;
             if (start.KeyOpening is { } opening)
                 (request.Meta ??= new())[NativeHostRead.Key] = NativeHostRead.Creation(opening, start.Connection, start.Position);
             if (IsStopping(host.Name) || !host.IsSoleOpening(link)) throw NativeHistoryUnavailable();
@@ -57,6 +59,14 @@ public sealed partial class Conductor
             await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer);
             if (options.Answering is { } hold) await hold(id);
             return response;
+        }
+        catch
+        {
+            // An upstream session/new can succeed before a local veto or
+            // cancellation. Revoke by opening even if we never got the ID.
+            if (reserved?.KeyOpening is { } rejected)
+                await NativeHostRead.RevokeKeysAsync(reserved.Link, rejected);
+            throw;
         }
         finally
         {

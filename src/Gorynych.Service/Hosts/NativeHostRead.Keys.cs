@@ -43,11 +43,6 @@ internal static partial class NativeHostRead
         if (request.Count == 2 && Id(request["activateKeys"]) is { } activation)
             return ingress.ActivateNewKeys(lost, activation, root)
                 ? Envelope(new() { ["activeKeys"] = activation.ToString("D") }) : new();
-        if (request.Count == 2 && Id(request["revokeKeys"]) is { } revoke)
-        {
-            ingress.RevokeNewKeys(lost, revoke);
-            return new();
-        }
         if (request.Count != 4 || Id(request["authorizeKey"]) is not { } opening ||
             Id(request["connection"]) is not { } connection || request["position"] is not JsonValue at ||
             !at.TryGetValue<long>(out var position) ||
@@ -75,14 +70,22 @@ internal static partial class NativeHostRead
 
     // Never call the RPC synchronously under the membership lock. A lost
     // activation reply disables sends. Revocation is final in either order.
-    internal static async Task<bool> SetKeysAsync(HostLink link, string root, Guid opening, bool activate)
+    internal static Task RevokeKeysAsync(HostLink link, Guid opening) =>
+        ChangeKeysAsync(link, opening, activateRoot: null);
+
+    internal static Task<bool> ActivateKeysAsync(HostLink link, string root, Guid opening) =>
+        ChangeKeysAsync(link, opening, root);
+
+    static async Task<bool> ChangeKeysAsync(HostLink link, Guid opening, string? activateRoot)
     {
+        bool activate = activateRoot is not null;
         await Task.Yield();
         if (link.Rpc.IsClosed) return false;
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(activate ? 15 : 1));
         try
         {
-            var request = new JsonObject { ["root"] = root };
+            var request = new JsonObject();
+            if (activate) request["root"] = activateRoot;
             request[activate ? "activateKeys" : "revokeKeys"] = opening.ToString("D");
             var result = await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostState,
                 Envelope(request), limit.Token).WaitAsync(limit.Token);
