@@ -11,6 +11,39 @@ public sealed class NativeFollowTests
         new(id, null, new JsonObject { ["sessionUpdate"] = "agent_message", ["messageId"] = index.ToString() });
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void TheRetainedWireSizeIncludesBothAddressesAndPreservesNullPatches(bool child)
+    {
+        const string root = "r\u00f8ot";
+        var id = child ? "c\u00e9" : root;
+        var owner = child ? root : null;
+        var patch = JsonNode.Parse("""
+            {"sessionUpdate":"session_info_update","title":"\u0416\ud83d\udc09\n<&>","_meta":{"note":null,"n":1.20},"providers":[null,"x"]}
+            """)!.AsObject();
+        var original = patch.ToJsonString();
+        int Bytes(string text) => System.Text.Encoding.UTF8.GetByteCount(text);
+        var length = Bytes(id) + Bytes(owner ?? "") + Bytes(original);
+        var fits = new NativeIngress(3, length);
+        var shortByOne = new NativeIngress(3, length - 1);
+        var update = new NativeSessionUpdate(id, owner, patch);
+        fits.Append(update);
+        shortByOne.Append(update);
+        patch["_meta"]!["note"] = "later";
+        patch.Remove("title");
+
+        var batch = fits.Read(root);
+        Assert.IsFalse(batch.Gap);
+        var retained = batch.Updates.Single();
+        Assert.AreEqual(id, retained.SessionId);
+        Assert.AreEqual(owner, retained.OwnerSessionId);
+        Assert.AreEqual(original, retained.Update.ToJsonString());
+        retained.Update.Remove("_meta");
+        Assert.AreEqual(original, fits.Read(root).Updates.Single().Update.ToJsonString());
+        Assert.IsTrue(shortByOne.Read(root).Gap);
+    }
+
+    [TestMethod]
     public async Task HistoryAndLiveTrafficHaveIndependentBudgets()
     {
         var stream = new NativeIngress(4, 1024);

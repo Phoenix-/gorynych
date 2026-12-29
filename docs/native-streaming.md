@@ -86,12 +86,16 @@ furthest behind up to 250 ms to catch up. A reader that made no progress
 gets no further pauses at that position. Input and close can still refresh
 the current state. The pump does not deliberately pause for older hosts.
 
-There are still limits on lag. The host has a bounded live ring. A reader
-that cannot catch up with the live feed can lose its subscription at
-65,536 outstanding rows or 64 MiB of outstanding payload. The service
-discards delivered rows as the readers advance. A gap requires an explicit
-new opening. The pilot also keeps current ownership, subagent addresses
-and unfinished work for routing and lifecycle decisions.
+The host retains the live ring as UTF-8 JSON. Its byte budget counts the
+encoded update and the UTF-8 lengths of both session addresses. Every read
+decodes a new copy, including explicit nulls in partial updates. The
+budget excludes runtime object overhead and data in transit.
+
+The service discards delivered rows as readers advance. A lagging reader
+can lose its subscription at 65,536 outstanding rows or 64 MiB of
+outstanding payload. A gap requires an explicit new opening. The pilot
+also keeps current ownership, subagent addresses and unfinished work for
+routing and lifecycle decisions.
 
 The pilot releases terminal and tool IDs on their final updates. Some
 abandoned work never gets a final update. Under the
