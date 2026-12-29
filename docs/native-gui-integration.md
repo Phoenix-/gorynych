@@ -25,8 +25,9 @@ when its adapter name is `codex-acp`. It never runs a model or a shell command.
 The fixture retains its local inputs and outputs for inspection. Use sample
 text only.
 
-1. Choose **Stay in Restricted Mode**. Open **same question** in the threads
-   sidebar. The two previous messages should appear once.
+1. Choose **Stay in Restricted Mode**. If the threads sidebar is hidden,
+   open it with the lower-left button. Select **same question**. The two
+   previous messages should appear once.
 2. With `--viewer`, check the lock and the explanation in place of the
    composer. With a writable profile, send one sample line. Wait for
    **Review sample report?** and choose **Reject once**.
@@ -67,21 +68,27 @@ permission clicks and rendering. Typing in the composer remains a manual step.
 | Scripted agent, question pending | One question across the original and returning connections | The card stayed visible and the agent received one explicit rejection under its original RPC ID. |
 | Scripted agent, second restart in the same window | Two background entries after the foreground answer | The terminal kept `start` and received `finish` once. The badge cleared only with the final empty list. |
 
-Both installed adapters opened existing test conversations in `read` mode.
-There were no prompt requests. Zed requested a single resume from the start
-on its connection. Its link resumed internally on the replacement service.
-An ID could arrive again as part of that snapshot. In the rendered transcript
-each message appeared once. The bridge exposed one root `replay_complete`.
+We repeated the two installed-adapter checks with managed Release and
+win-x64 Native AOT service builds. Each run opened an existing test
+conversation in `read` mode. Zed sent a single resume from the start
+and no prompt requests. The bridge resumed internally on the replacement
+service and exposed one root `replay_complete` to Zed. Both deliveries
+contained exactly one header per original message. Each message appeared
+once in the rendered transcript. The read-only explanation remained in
+place of the composer. For each adapter and build, the before and after
+window captures matched byte for byte.
+
 After shutdown the isolated service directories contained no transcript
 journal or prompt receipt, and the checked IDs and message text were absent
 in UTF-8 and UTF-16LE. The fixture and test captures are outside those
 directories.
 
-One run combined both restarts in a single window. The same host and
+The managed Release and win-x64 Native AOT builds each passed the
+two-restart test in a single window. In each run the same host and
 scripted adapter survived three service processes. Both clients received
 the same eleven source events plus two replayed prefixes of four and eight
 events respectively. All 23 deliveries matched in order and content.
-The adapter saw one resume, one prompt and one decision in total.
+The adapter saw one resume, one prompt and one decision per run.
 
 The `read` profile never offers a permission card to the viewer. The
 adapter receives a cancelled outcome. A writable profile also respects a
