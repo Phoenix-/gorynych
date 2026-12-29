@@ -6,6 +6,9 @@ relationship, the local endpoints and the decision to delegate. No agent
 is spawned. The fixture acts as the authenticated caller when publishing
 a result and choosing an assignment outcome.
 
+The [peers tool probe](native-peer-tools.md) exercises the next step
+with two dedicated MCP servers and native turn capture.
+
 ## Delivery
 
 The coordinator uses the existing SQLite mailbox and report store in its

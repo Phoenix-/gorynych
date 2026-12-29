@@ -16,7 +16,9 @@ public sealed partial class ClientV2FaceTests
             const fs = require('node:fs');
             const proc = require('node:child_process');
             const readline = require('node:readline');
-            const root = {{JsonValue.Create(root)!.ToJsonString()}};
+            let root = {{JsonValue.Create(root)!.ToJsonString()}};
+            let creating;
+            const pending = new Set();
             const adapter = proc.spawn(process.execPath, [{{JsonValue.Create(entry)!.ToJsonString()}}, ...process.argv.slice(2)],
                 {stdio:['pipe','pipe','inherit'], windowsHide:true});
             const append = (file, data) => fs.appendFileSync(require('node:path').join(__dirname, file), JSON.stringify(data) + '\n');
@@ -27,12 +29,17 @@ public sealed partial class ClientV2FaceTests
             });
             read(process.stdin, f => {
                 if (!f.method) return;
-                const params = f.params?.sessionId === root ? f.params : undefined;
+                if (!root && f.method === 'session/new') creating = f.id;
+                const params = root && f.params?.sessionId === root && f.method !== 'session/new' ? f.params : undefined;
+                if (params && f.method === 'session/prompt' && f.id != null) pending.add(f.id);
                 append('calls.jsonl', {pid:adapter.pid, method:f.method, params});
             });
             read(adapter.stdout, f => {
+                if (!root && creating != null && f.id === creating && typeof f.result?.sessionId === 'string')
+                    root = f.result.sessionId;
                 if (f.method === 'session/update' && f.params.sessionId === root) append('source.jsonl', f.params.update);
-                if (f.result?.messageId) append('acks.jsonl', {messageId:f.result.messageId});
+                if (!f.method && pending.delete(f.id) && f.result?.messageId)
+                    append('acks.jsonl', {messageId:f.result.messageId});
             });
             process.stdin.pipe(adapter.stdin);
             adapter.stdout.pipe(process.stdout);
