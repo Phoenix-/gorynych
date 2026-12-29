@@ -15,6 +15,7 @@ internal static partial class NativeProcessAgent
         var calls = Path.Combine(directory, "calls.jsonl");
         var recording = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_RECORDING");
         var discovery = File.Exists(Path.Combine(directory, "pages.jsonl")) ? new Discovery(directory, root, recording) : null;
+        var pilot = File.Exists(Path.Combine(directory, "pilot.json")) ? new Pilot(directory, cwd) : null;
         var receipts = new Dictionary<string, string>(StringComparer.Ordinal);
         async Task Pause(string point)
         {
@@ -47,6 +48,11 @@ internal static partial class NativeProcessAgent
                 var row = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state, ["background"] = new JsonArray() };
                 if (stop is not null) row["stopReason"] = stop;
                 Emit(row);
+            }
+            if (pilot is not null && method != "initialize")
+            {
+                await pilot.HandleAsync(frame, Reply, Emit, Pause);
+                continue;
             }
             switch (method)
             {

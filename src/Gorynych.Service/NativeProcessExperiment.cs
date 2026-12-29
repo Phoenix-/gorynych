@@ -11,8 +11,9 @@ internal sealed record NativeProcessExperiment(string Adapter, string? Root, boo
     {
         var mode = line.Value("--native-test-mode");
         var roots = line.Values("--native-test-root").ToArray();
+        var writers = line.Values("--native-test-write-root").ToArray();
         var root = roots.FirstOrDefault();
-        if (mode is null && root is null) return null;
+        if (mode is null && root is null && writers.Length == 0) return null;
         if (line.Command is not (null or "acp") || !TestIsolation.Allows(line) ||
             !options.RunHosts || !options.AcpV2 || options.JournalShadow || !options.NoPeers || options.Ahp.Port is not null ||
             options.Agents is not [var adapter] || adapter is not ("claude-acp" or "codex-acp") ||
@@ -20,6 +21,15 @@ internal sealed record NativeProcessExperiment(string Adapter, string? Root, boo
             line.Command == "acp" && line.Value("--agent") != adapter)
             throw new UsageException("Native process tests require isolated --pipe and --data, one hosted upstream ACP v2 adapter, --no-peers, AHP off and journal shadow off.");
 
+        if (mode == "pilot")
+        {
+            string[] selected = [.. roots, .. writers];
+            if (selected.Length > NativeDiscovery.Limit || selected.Any(string.IsNullOrWhiteSpace) ||
+                selected.Distinct(StringComparer.Ordinal).Count() != selected.Length)
+                throw new UsageException($"Select at most {NativeDiscovery.Limit} distinct pilot roots. Each ID must have one access mode.");
+            return new(adapter, null, true, false) { Discovery = new(adapter, roots, writers) };
+        }
+        if (writers.Length != 0) throw new UsageException("--native-test-write-root requires pilot.");
         if (mode == "read-many")
         {
             if (roots.Length is < 2 or > NativeDiscovery.Limit || roots.Any(string.IsNullOrWhiteSpace) ||
@@ -40,8 +50,9 @@ internal sealed record NativeProcessExperiment(string Adapter, string? Root, boo
     {
         if (Discovery is { } selection)
         {
-            args.AddRange(["--native-test-mode", "read-many"]);
-            foreach (var root in selection.Roots) args.AddRange(["--native-test-root", root]);
+            args.AddRange(["--native-test-mode", selection.Pilot ? "pilot" : "read-many"]);
+            foreach (var root in selection.Viewers) args.AddRange(["--native-test-root", root]);
+            foreach (var root in selection.Writers) args.AddRange(["--native-test-write-root", root]);
             return;
         }
         var mode = Keys ? "new-keys" : Root is null ? "new" : Continue ? "continue" : "read";

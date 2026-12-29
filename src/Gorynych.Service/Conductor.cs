@@ -1869,7 +1869,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     // selects a root. The entire isolated process must ignore
                     // compatibility frames, including a previous creation.
                     NativeHistoryOnly = NativeProcessForTests || SelectedNativeRoot(id),
-                    NativeViewerByDefault = NativeViewerByDefault,
+                    NativeViewerByDefault = NativeViewerByDefault(id),
                     NativeSelection = options.NativeDiscoveryForTests,
                     Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
                     LastClientLeft = () => IdleFromNow(id),
@@ -2545,7 +2545,7 @@ public sealed partial class Conductor : IAsyncDisposable
             filteredPermission = UpstreamPermissionPolicy.Filter(host.Name, permission);
             if (!UpstreamPermissionPolicy.HasReject(filteredPermission) ||
                 NativeProcessForTests && (!SelectedNativeRoot(sessionId) || source is null ||
-                    NativeViewerByDefault && (options.NativeHistoryRootForTests is not null || options.NativeDiscoveryForTests is not null) ||
+                    NativeViewerByDefault(sessionId) && (options.NativeHistoryRootForTests is not null || options.NativeDiscoveryForTests is not null) ||
                     source.IsClosed || host.RouteOf(sessionId)?.Rpc != source && feed.Adopted?.NativeOwner != source))
                 return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
         }
@@ -2761,7 +2761,7 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 if (current.NativeRestriction is { } restriction) PutInteractivity(meta, restriction);
             }
-            else if (NativeViewerByDefault) DescribeNativeViewer(meta);
+            else if (NativeViewerByDefault(r.SessionId)) DescribeNativeViewer(meta);
         }
         else meta[GorynychProtocol.MetaSessionState] = Feed(r.SessionId).Activity.Snapshot();
         if (r.ParentSessionId is not null) meta[GorynychProtocol.MetaParentSessionId] = r.ParentSessionId;

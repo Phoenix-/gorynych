@@ -113,6 +113,7 @@ internal sealed class CommandLine
                 break;
             case "--env":
             case "--native-test-root":
+            case "--native-test-write-root":
                 option = new Option<string[]>(name) { Arity = ArgumentArity.OneOrMore, AllowMultipleArgumentsPerToken = false, CustomParser = r => r.Tokens.Select(t => t.Value).ToArray() };
                 break;
             default:
@@ -123,10 +124,11 @@ internal sealed class CommandLine
         if (name.StartsWith("--native-test-", StringComparison.Ordinal)) option.Hidden = true;
         option.Validators.Add(r =>
         {
-            if (name is not ("--env" or "--native-test-root") && r.IdentifierTokenCount > 1)
+            bool selector = name is "--native-test-root" or "--native-test-write-root";
+            if (!selector && name != "--env" && r.IdentifierTokenCount > 1)
                 r.AddError($"{name} may be specified once");
-            if (name == "--native-test-root" && r.Tokens.Count != r.IdentifierTokenCount)
-                r.AddError("Each --native-test-root requires one session ID.");
+            if (selector && r.Tokens.Count != r.IdentifierTokenCount)
+                r.AddError($"Each {name} requires one session ID.");
             if (r.Tokens.Any(t => t.Value.Length == 0 || t.Value.StartsWith("--", StringComparison.Ordinal))) r.AddError($"{name} requires a value");
         });
         return option;
@@ -184,7 +186,7 @@ internal sealed class CommandLine
         }
         var serviceFlags = ServiceFlags.Concat(["--console"]).ToArray();
         // Isolated process fixtures only. Keep these out of settings, saved options and tasks.
-        var launchValues = ServiceValues.Concat(["--native-test-mode", "--native-test-root"]);
+        var launchValues = ServiceValues.Concat(["--native-test-mode", "--native-test-root", "--native-test-write-root"]);
         Declare(root, launchValues, serviceFlags);
         Command Add(Command parent, string name, IEnumerable<string> values, IEnumerable<string> flags, bool positional = false)
         {

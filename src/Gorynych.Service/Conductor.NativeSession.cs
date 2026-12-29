@@ -122,8 +122,10 @@ public sealed partial class Conductor
 
         var sender = feed.ActiveNativeReader(client) ?? throw NativeHistoryUnavailable();
         string? adapter = sender.Created && nativeNewRoot == root ? options.NativeNewAdapterForTests :
-            !sender.Created && options.NativeHistoryRootForTests == root && options.ReplayNativeWorkForTests &&
-            options.NativeNewAdapterForTests is null ? options.NativeContinueAdapterForTests : null;
+            !sender.Created && options.ReplayNativeWorkForTests &&
+            (options.NativeDiscoveryForTests?.CanWrite(root) == true ||
+                options.NativeHistoryRootForTests == root && options.NativeNewAdapterForTests is null)
+                ? options.NativeContinueAdapterForTests : null;
         if (adapter is null || feed.NativeViewOnly)
             throw new JsonRpcException(JsonRpcException.InvalidParams, "This native history subscription is read-only.");
 

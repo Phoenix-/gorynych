@@ -6,13 +6,19 @@ using Gorynych.Acp.JsonRpc;
 
 namespace Gorynych.Service;
 
-// Explicit read-only selection on one isolated upstream v2 connection.
-// Listing another session must never extend the selection.
-internal sealed record NativeDiscovery(string Adapter, IReadOnlyList<string> Roots)
+// One isolated upstream v2 connection. Listing a session cannot grant
+// access or promote an existing viewer. A pilot opts in per root.
+internal sealed partial class NativeDiscovery(string adapter, IReadOnlyList<string> viewers,
+    IReadOnlyList<string>? writers = null)
 {
     internal const int Limit = 8;
-    readonly HashSet<string> allowed = new(Roots, StringComparer.Ordinal);
-    internal bool Contains(string root) => allowed.Contains(root);
+    internal string Adapter => adapter;
+    internal bool Pilot => writers is not null;
+    internal IReadOnlyList<string> Viewers => viewers;
+    internal IReadOnlyList<string> Writers => writers ?? [];
+    internal IReadOnlyList<string> Roots { get; } = [.. viewers, .. writers ?? []];
+    internal bool Contains(string root) => Roots.Contains(root, StringComparer.Ordinal);
+    internal bool CanWrite(string root) => Writers.Contains(root, StringComparer.Ordinal);
 
     // Share cold directory walks on one connection. Release before resume,
     // including the first tab, which can immediately occupy the adapter.
@@ -98,7 +104,9 @@ public sealed partial class Conductor
             meta.Remove(GorynychProtocol.MetaSessionState);
             meta.Remove(GorynychProtocol.MetaAttributes);
             meta[GorynychProtocol.MetaAgent] = selection.Adapter;
-            DescribeNativeViewer(meta);
+            if (NativeViewerByDefault(id)) DescribeNativeViewer(meta);
+            else if (feeds.TryGetValue(id, out var feed) && feed.NativeRestriction is { } restriction)
+                DescribeNativeViewer(meta, restriction);
             page.Sessions.Add(info);
         }
         return page;

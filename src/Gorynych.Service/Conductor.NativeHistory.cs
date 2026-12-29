@@ -11,7 +11,8 @@ public sealed partial class Conductor
     internal static JsonRpcException NativeHistoryUnavailable() => new(JsonRpcException.InternalError,
         "A current, complete replay from the adapter is unavailable for this reader.");
 
-    bool NativeViewerByDefault => NativeProcessForTests && options.NativeContinueAdapterForTests is null;
+    bool NativeViewerByDefault(string root) => NativeProcessForTests &&
+        (options.NativeContinueAdapterForTests is null || options.NativeDiscoveryForTests?.CanWrite(root) == false);
 
     // An adapter willing to take input cannot grant the viewer that right.
     // Keep an upstream refusal and its reason when already present.
@@ -88,7 +89,7 @@ public sealed partial class Conductor
                 (long, string)? attempt = null;
                 if (held is not null)
                 {
-                    if (options.NativeContinueAdapterForTests != host.Name || held.HostTurn is not > 0 ||
+                    if (NativeViewerByDefault(root) || options.NativeContinueAdapterForTests != host.Name || held.HostTurn is not > 0 ||
                         held.PromptId is not { Length: > 0 } prompt || held.Agent != record.Agent ||
                         held.NativeOwner != link.Rpc || held.HostId != link.HostId)
                         throw NativeHistoryUnavailable();

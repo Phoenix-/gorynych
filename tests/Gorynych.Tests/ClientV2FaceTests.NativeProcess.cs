@@ -22,6 +22,8 @@ public sealed partial class ClientV2FaceTests
         internal string? Recording { get; init; }
         internal string? TreeRecording { get; init; }
         internal string[] OtherRoots { get; init; } = [];
+        internal string[] PilotWriters { get; set; } = [];
+        internal string[] PilotViewers { get; set; } = [];
         readonly string exe = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_EXE") ?? BridgeTests.ServiceExe();
         Process? service;
         Task<string>? stderr;
@@ -73,6 +75,19 @@ public sealed partial class ClientV2FaceTests
                         info.ArgumentList.Add("--native-test-root");
                         info.ArgumentList.Add(selected);
                     }
+            }
+            if (mode == "pilot")
+            {
+                foreach (var id in PilotViewers)
+                {
+                    info.ArgumentList.Add("--native-test-root");
+                    info.ArgumentList.Add(id);
+                }
+                foreach (var id in PilotWriters)
+                {
+                    info.ArgumentList.Add("--native-test-write-root");
+                    info.ArgumentList.Add(id);
+                }
             }
             if (command == "acp")
             {

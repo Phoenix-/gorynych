@@ -29,6 +29,7 @@ directory empty so a corrected launch can use it.
 | --- | --- | --- |
 | `--native-test-mode read --native-test-root ID` | One explicit root | None |
 | `--native-test-mode read-many` with repeated `--native-test-root ID` | [Two to eight selected roots](native-multi-session.md) | None |
+| `--native-test-mode pilot` | [Separate viewer and writer selections](native-pilot.md) | Unkeyed text on selected writable roots |
 | `--native-test-mode continue --native-test-root ID` | Same as read | One plain text block per unkeyed prompt on an active v2 subscription |
 | `--native-test-mode new` | One direct v2 creation and its readers | Unkeyed text on the created opening |
 | `--native-test-mode new-keys` | Same creation boundary | Also allow [adapter-owned keys](native-session-keys.md) over direct v2 on this opening |
