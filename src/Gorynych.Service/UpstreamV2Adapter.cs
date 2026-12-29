@@ -116,6 +116,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     readonly ConcurrentDictionary<string, UpstreamV2Session> sessions = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> openSessions = new(StringComparer.Ordinal);
     readonly SubagentRouting subagents = new();
+    readonly Lock nativeRoutes = new();
     readonly ConcurrentDictionary<string, PromptWrite> promptWrites = new(StringComparer.Ordinal);
     readonly string peerStream = Guid.NewGuid().ToString("N");
     readonly SemaphoreSlim projectionGate = new(1, 1);
@@ -378,15 +379,24 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         // Private load option on the test host link only. Do not send it to the agent.
         var requestStart = RequestsNativeHistory(parameters);
         var follow = requestStart && UpdateMetadata.Text(parameters["_meta"]?[Hosts.NativeHostRead.Key]) == "follow";
-        var replay = session.BeginReplay(follow);
         bool accepted = false;
         if (requestStart) parameters["_meta"]!.AsObject().Remove(Hosts.NativeHostRead.Key);
         NativeIngress.Cursor? after = null;
-        var acceptReplay = Ingress?.BeginReplay(sessionId, out after, follow);
+        Task replay;
+        bool opening;
+        Action? acceptReplay;
+        // A direct opening and a child's first announcement compete for
+        // the same address. Register the marker and root together.
+        lock (nativeRoutes)
+        {
+            if (follow && subagents.RootOf(sessionId) is not null) throw Conductor.NativeHistoryUnavailable();
+            replay = session.BeginReplay(follow);
+            acceptReplay = Ingress?.BeginReplay(sessionId, out after, follow);
+            opening = openSessions.TryAdd(sessionId, 0);
+        }
         if (name == "codex-acp" || Ingress is not null || ObserveNative is not null || ObserveBinding is not null || Shadow?.Current is not null)
             foreach (var (child, projected) in sessions)
                 if (subagents.RootOf(child) == sessionId) projected.ResetReplayCompletion();
-        var opening = openSessions.TryAdd(sessionId, 0);
         try
         {
             parameters["replayFrom"] = new JsonObject { ["type"] = "start" };
@@ -739,6 +749,26 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         var owner = subagents.RootOf(id);
         var session = Session(id);
         var ownerReplaying = owner is not null && sessions.TryGetValue(owner, out var parent) && parent.ReplayingChildren;
+        var announcement = SubagentRouting.Announcement(update);
+        if (announcement is { Length: > 0 } address && batch is null && Ingress is { } ingress &&
+            sessions.TryGetValue(owner ?? id, out var followed) && followed.NativeFollow)
+        {
+            var root = owner ?? id;
+            lock (nativeRoutes)
+            {
+                if (openSessions.ContainsKey(root) &&
+                    (openSessions.ContainsKey(address) || !subagents.Announce(id, address, root)))
+                {
+                    // Future packets for this ID would have two possible
+                    // destinations. Fence both streams before the next row.
+                    ingress.Forget(root);
+                    var other = subagents.RootOf(address) ?? address;
+                    if (other != root && openSessions.ContainsKey(other)) ingress.Forget(other);
+                    return;
+                }
+            }
+            announcement = null;
+        }
         var subscription = Shadow?.Current;
         if (Ingress is not null || ObserveNative is not null || ObserveBinding is not null || subscription is not null)
         {
@@ -759,7 +789,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                     History = history, ForegroundInterval = interval,
                 });
         }
-        if (SubagentRouting.Announcement(update) is { Length: > 0 } child)
+        if (announcement is { Length: > 0 } child)
         {
             var root = owner ?? id;
             if (openSessions.ContainsKey(root) && !openSessions.ContainsKey(child))

@@ -19,6 +19,7 @@ internal sealed partial class SessionFeed
     // background list into an idle signal. Count a route only once.
     sealed record NativeUse(JsonRpcConnection Source, bool Foreground, bool Background, bool Returning = false);
     volatile NativeUse? nativeUse; // written under clientsGate
+    internal NativeDiscovery? NativeSelection { get; init; }
     internal bool HasNativeWork => nativeUse is not null;
     internal bool HasNativeBackgroundOn(JsonRpcConnection source) =>
         nativeUse is { Background: true, Foreground: false } held && held.Source == source;
@@ -375,6 +376,8 @@ internal sealed partial class SessionFeed
                         through = end;
                         foreach (var item in batch.Updates)
                         {
+                            if (feed.NativeSelection is { } reserved && SubagentRouting.Announcement(item.Update) is { } child &&
+                                reserved.Contains(child)) throw Conductor.NativeHistoryUnavailable();
                             if (transcript.Project(item) is not { } frame) continue;
                             rows.Add(frame);
                             if (!item.History && frame.Session == feed.SessionId && frame.Kind == "session_info_update" &&

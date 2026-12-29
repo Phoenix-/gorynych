@@ -1865,6 +1865,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     // compatibility frames, including a previous creation.
                     NativeHistoryOnly = NativeProcessForTests || SelectedNativeRoot(id),
                     NativeViewerByDefault = NativeViewerByDefault,
+                    NativeSelection = options.NativeDiscoveryForTests,
                     Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
                     LastClientLeft = () => IdleFromNow(id),
                     ReplayClock = options.Time,

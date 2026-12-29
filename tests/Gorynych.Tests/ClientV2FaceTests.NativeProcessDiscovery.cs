@@ -171,9 +171,10 @@ public sealed partial class ClientV2FaceTests
             Assert.IsEmpty(lab.Calls(method), method);
     }
 
-    static void CheckDiscoveryReader(ProcessReader reader, DiscoveryCase sample, string root, int times = 1, int? markers = null)
+    static void CheckDiscoveryReader(ProcessReader reader, DiscoveryCase sample, string root, int times = 1, int? markers = null,
+        string? child = null)
     {
-        Assert.IsTrue(reader.Routed.All(r => r.Address == sample.First || r.Address == sample.Second));
+        Assert.IsTrue(reader.Routed.All(r => r.Address == sample.First || r.Address == sample.Second || r.Address == child));
         var rows = reader.Routed.Where(r => r.Address == root).Select(r => r.Update).ToArray();
         Assert.AreEqual(markers ?? times, rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete"), root);
         Assert.AreEqual("idle", (string?)rows.Last(r => r["state"] is not null)["state"]);
@@ -360,6 +361,62 @@ public sealed partial class ClientV2FaceTests
         }
         await lab.StopAsync(restart: false);
         lab.CheckDisk("shared question", sample.Answer(sample.First), sample.Answer(sample.Second), "viewer cannot reserve");
+        Assert.IsEmpty(lab.Calls("session/prompt"));
+    }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", false, false)]
+    [DataRow("claude-acp", true, false)]
+    [DataRow("codex-acp", true, true)]
+    public async Task NativeProcessDiscoveryCannotPromoteAChildToASelectedRoot(string name, bool collision, bool alreadyOpen)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var ct = limit.Token;
+        var sample = new DiscoveryCase();
+        await using var lab = sample.Prepare(name);
+        string child = collision ? sample.Second : sample.Outside;
+        string Frame(string address, JsonObject update) => new JsonObject
+        {
+            ["root"] = sample.First, ["sessionId"] = address, ["update"] = update,
+        }.ToJsonString();
+        string End(string address) => Frame(address, new JsonObject { ["sessionUpdate"] = "replay_complete" });
+        var history = Path.Combine(sample.Home, "histories.jsonl");
+        File.WriteAllLines(history, new[]
+        {
+            Frame(sample.First, new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = child }),
+            Frame(child, FollowRow("""{"sessionUpdate":"agent_message","messageId":"answer","content":[{"type":"text","text":"child answer"}]}""")),
+            End(child), End(sample.First),
+            Frame(sample.First, FollowRow("""{"sessionUpdate":"state_update","state":"idle","background":[]}""")),
+        }.Concat(File.ReadAllLines(history).Where(line => (string?)JsonNode.Parse(line)!["sessionId"] == sample.Second)));
+        await lab.StartAsync(ReadMany, ct);
+        await using (var reader = await lab.ClientAsync(ReadMany, false, ct))
+        {
+            if (alreadyOpen)
+            {
+                await using var neighbor = await lab.ClientAsync(ReadMany, false, ct);
+                await neighbor.Resume(sample.Second, ct);
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => reader.Resume(sample.First, ct));
+                Assert.IsEmpty(reader.Routed);
+                CheckDiscoveryReader(neighbor, sample, sample.Second);
+                Assert.HasCount(2, lab.Calls("session/resume"));
+            }
+            else if (collision)
+            {
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => reader.Resume(sample.First, ct));
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => reader.Resume(sample.Second, ct));
+                Assert.IsEmpty(reader.Routed);
+                Assert.HasCount(1, lab.Calls("session/resume"));
+            }
+            else
+            {
+                await reader.Resume(sample.First, ct);
+                await reader.Resume(sample.Second, ct);
+                Assert.AreEqual(1, reader.Routed.Count(r => r.Address == child && (string?)r.Update["messageId"] == "answer"));
+                CheckDiscoveryReader(reader, sample, sample.Second, child: child);
+            }
+        }
+        await lab.StopAsync(false);
+        lab.CheckDisk("child answer", sample.Answer(sample.Second));
         Assert.IsEmpty(lab.Calls("session/prompt"));
     }
 

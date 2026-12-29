@@ -123,7 +123,9 @@ internal static partial class NativeProcessAgent
             foreach (var line in File.ReadLines(Path.Combine(home, "histories.jsonl")))
             {
                 var row = JsonNode.Parse(line)!.AsObject();
-                if ((string?)row["sessionId"] != root) continue;
+                var owner = (string?)row["root"] ?? (string?)row["sessionId"];
+                if (owner != root) continue;
+                row.Remove("root");
                 if (row["update"]?["background"] is JsonArray { Count: > 0 }) _ = FinishAsync(root);
                 yield return row;
             }
