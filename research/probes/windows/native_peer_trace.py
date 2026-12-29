@@ -64,7 +64,8 @@ def tool_events(rows):
             args = args["arguments"]
             output = output["result"]["content"]
         require(len(output) == 1 and output[0]["type"] == "text", "tool output")
-        result.append((key, server, tool, args, json.loads(output[0]["text"])))
+        text = output[0]["text"]
+        result.append((key, server, tool, args, text if tool == "list_agents" else json.loads(text)))
     return result
 
 
