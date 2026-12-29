@@ -8,7 +8,17 @@ harness knows both paths. The queue client uses the same ACP v2 requests
 and notifications as any other direct client. No private host API, journal
 or service receipt participates in its decision.
 
-## Contract under test
+## Choosing the writer
+
+The original test submits through the `new-keys` profile on the creation
+connection's live opening. The [recovery test](native-mailbox-recovery.md)
+uses the multi-session [pilot](native-pilot.md) after a service restart.
+There the coordinator keeps its attempt ID in its own queue and sends
+plain text without a key. Both paths use the same insertion check. A
+[delegation and report test](native-delegation-client.md) adds explicit
+parent and child permissions to the pilot path.
+
+## Delivery on a fresh opening
 
 * The fixture authorizes one local address before selecting the writer.
   That address consists of this machine, one adapter and a native root.
@@ -71,7 +81,10 @@ the second copy. The queue retains its own SQLite library. The probe
 selects scripted inputs only and leaves the two TRX reports and smoke logs
 in the printed directory. The transport phase covers 31 discovery checks
 and 67 [pilot checks](native-pilot.md) on one hosted adapter at a time.
-The queue phase has 26 cases, including the [round trip between two separate services](native-mailbox-input.md#a-question-and-a-reply-across-two-runtimes).
+The queue phase has 56 cases. The original 26 cover delivery, interruption
+and the [round trip between two services](native-mailbox-input.md#a-question-and-a-reply-across-two-runtimes).
+The other 30 exercise fresh authorization after restart, competing input,
+delegation and recovery of report notices on the pilot.
 Both phases require every selected case to pass. The check compares
 the number of cases per method and rejects duplicate case names, missing
 variants, skips and extra cases. A failed transport run stops before the
@@ -80,7 +93,7 @@ mailbox phase.
 For just the queue tests with the normal service build, run
 
 ```powershell
-dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeMailbox|FullyQualifiedName~NativeProcessMailbox|FullyQualifiedName~CoordinationInput'
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeMailbox|FullyQualifiedName~NativeProcessMailbox|FullyQualifiedName~CoordinationInput|FullyQualifiedName~NativeProcessDelegation|FullyQualifiedName~NativeAssignmentClientTests'
 ```
 
 [Store tests](../tests/Gorynych.Tests/NativeMailboxTests.cs) use an in-memory

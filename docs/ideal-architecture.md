@@ -344,7 +344,13 @@ directory while keeping the sender's SQLite store. A complementary test
 while the user's session stays connected. A durable claim with no saved
 reply is compatible with both zero requests and a completed insertion.
 Only the owner of the delivery can report that uncertainty to the sender.
-These experiments leave the installed service and AHP path unchanged.
+
+After restart the [queue owner](native-mailbox-recovery.md) can authorize a
+first send for an unstarted letter on a newly verified pilot connection.
+For a [delegation](native-delegation-client.md), the coordinator holds the
+relationship, assignment generation, result and delivery attempt. The
+runtime sees an ordinary text input on the selected dialog. These
+experiments leave the installed service and AHP path unchanged.
 
 ## What to prove before changing storage
 

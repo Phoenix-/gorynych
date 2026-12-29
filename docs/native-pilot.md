@@ -214,9 +214,14 @@ For a short exercise with a bridge and a scripted adapter, run
 
 Run the [transport and mailbox checks](native-mailbox-client.md#reproduction)
 to exercise the pilot first without a runtime SQLite library, then run
-the separate queue cases. The mailbox uses its own test profile. The
-pilot itself never offers peer tools. For just this profile on a managed
-build, run the following command at the repository root.
+the separate queue cases. A [restarted queue](native-mailbox-recovery.md)
+can use an explicitly authorized pilot tab to send one previously
+unstarted letter. The [delegation test](native-delegation-client.md)
+adds an independent coordinator and retained report. Both use direct
+client connections. The pilot itself never offers peer tools.
+
+For just the pilot on a managed build, run the following command at the
+repository root.
 
 ```powershell
 dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativePilot|FullyQualifiedName~NativeProcessPilot'
