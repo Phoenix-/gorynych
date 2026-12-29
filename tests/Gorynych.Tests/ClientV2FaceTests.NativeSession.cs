@@ -79,6 +79,7 @@ public sealed partial class ClientV2FaceTests
                 NativeHistoryRootForTests = existing is null ? null : Session,
                 NativeContinueAdapterForTests = pilot ? name : viewer ? null : existing,
                 NativeDiscoveryForTests = pilot ? new(name, [], []) : null,
+                TakingHost = pilot ? id => Hosts.TakingHost?.Invoke(id) ?? Task.CompletedTask : null,
                 NativeProcessForTests = process, ReplayNativeWorkForTests = (existing is not null || process) && work,
                 NativePromptKeysForTests = keys,
                 Time = idleClock ?? TimeProvider.System,

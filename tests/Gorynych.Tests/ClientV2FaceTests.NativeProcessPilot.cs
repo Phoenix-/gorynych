@@ -47,6 +47,39 @@ public sealed partial class ClientV2FaceTests
             Assert.ThrowsExactly<UsageException>(() => Read([.. options, .. invalid]));
     }
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task NativePilotRechecksCapacityOnHostArrival(bool full)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(process: true, pilot: true);
+        await using var client = await lab.Connect(ct);
+        Assert.AreEqual(0, lab.Hosts.Launches);
+        // Model the returning host's publication while the first session/new
+        // is awaiting OpenTargetAsync. Closed tabs still count in its report.
+        int count = NativeDiscovery.Limit - (full ? 0 : 1);
+        var ids = new JsonArray();
+        for (int i = 0; i < count; i++) ids.Add(JsonValue.Create("previous-" + i));
+        lab.Hosts.TakingHost = _ =>
+        {
+            lab.Service.RestorePilot(lab.Name, new JsonObject
+            {
+                ["scope"] = new NativeDiscovery(lab.Name, [], []).Scope, ["published"] = ids,
+            });
+            return Task.CompletedTask;
+        };
+        if (full)
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => lab.Create(client, ct));
+        else
+            Assert.AreEqual(Session, (string?)(await lab.Create(client, ct))?["sessionId"]);
+        Assert.IsTrue(lab.Service.VisibleSession("previous-" + (count - 1)));
+        Assert.AreEqual(full ? 0 : 1, lab.New, "The adapter must not create a ninth session.");
+        Assert.IsEmpty(lab.Calls);
+        lab.NoJournal();
+    }
+
     sealed class PilotCase
     {
         internal readonly string Home = TestDirs.New();

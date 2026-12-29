@@ -796,7 +796,9 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
     {
         lock (linksGate) return links.Contains(link) && !link.Rpc.IsClosed && !link.Stopping &&
             (pilot is { Pilot: true }
-                ? link.Current && link.Opening > 0 && link.Sessions.All(pilot.Reserved)
+                // OpenTargetAsync may have restored more tabs from a returning host
+                // since the initial capacity check. Veto before the adapter creates one.
+                ? link.Current && link.Opening > 0 && pilot.HasRoom && link.Sessions.All(pilot.Reserved)
                 : link.Opening == 1 && link.Sessions.Count == 0);
     }
 

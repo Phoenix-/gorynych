@@ -35,6 +35,7 @@ TRANSPORT = {
     "NativeProcessDiscoveryRestoresEachBackgroundWithoutOpeningAgain": 2,
     "NativeProcessDiscoveryRestoresEachBackgroundWithoutOpeningAgainStaggered": 2,
     "NativePilotSelectionIsExplicitAndVolatile": 1,
+    "NativePilotRechecksCapacityOnHostArrival": 2,
     "NativeProcessPilotTwoWritersAndAViewer": 4,
     "NativeProcessPilotClosesIdleTabsWithoutCancellingAnActiveNeighbor": 4,
     "NativeProcessPilotLimitsCreationAndPreservesEarlierGrants": 2,

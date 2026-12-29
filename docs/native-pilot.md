@@ -43,8 +43,9 @@ An empty selection supports starting from scratch. A successful
 `session/new` adds an editable root alongside the selected tabs. The
 limit is eight roots including viewers and creations. Closing a tab leaves
 it in the selection. An unanswered creation reserves space until the
-service exits. A ninth creation is
-refused before dispatch. A returned ID already used by another tab
+service exits. A ninth creation is refused before dispatch. The service
+checks capacity again after attaching to a returning host, whose inventory
+can fill the last available slot. A returned ID already used by another tab
 cannot grant access, including an unopened viewer. The adapter-facing
 reader checks the ID against its live roots and child addresses before
 registering the new root. A duplicate child ID must leave the parent
