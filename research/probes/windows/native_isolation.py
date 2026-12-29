@@ -67,7 +67,7 @@ COORDINATION = {
     "NativeProcessMailboxRequiresFreshApprovalForACreatedTab": 4,
     "NativeProcessDelegationReturnsOneReportAcrossRestart": 2,
     "NativeProcessDelegationRechecksParentCancellation": 4,
-    "NativeProcessDelegationRestartsWithoutReissuingAnAttempt": 10,
+    "NativeProcessDelegationRestartsWithoutReissuingAnAttempt": 20,
 }
 
 

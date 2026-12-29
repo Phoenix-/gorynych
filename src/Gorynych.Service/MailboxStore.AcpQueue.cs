@@ -44,8 +44,10 @@ internal sealed partial class MailboxStore
                 (string?)item["status"] == "open" && (string?)item["delivery"] == (started ? "started" : "queued");
     }
 
-    // Only the queue head, never a hold, spawn, notice, steer or remote delivery.
-    internal AcpClaim? ClaimAcpHeadForTests(string recipient, string agent, long sequence, AcpAssignment? task = null)
+    // Only the queue head. A delegation or a report notice also needs
+    // the corresponding grant from the separate coordinator.
+    internal AcpClaim? ClaimAcpHeadForTests(string recipient, string agent, long sequence,
+        AcpAssignment? task = null, string? notice = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(agent);
         lock (gate)
@@ -67,9 +69,19 @@ internal sealed partial class MailboxStore
                 : task.Id != id || task.Child != recipient || !AcpAssignmentCurrentForTests(task, sequence))
                 return null;
 
+            if (notice is null)
+            {
+                if (id.StartsWith("report-", StringComparison.Ordinal)) return null;
+            }
+            else if (task is not null || id != "report-" + notice || (string?)head["replyTo"] is not { } original ||
+                SqliteEntry(original, sender) is not { } source || (string?)source["sender"] != recipient ||
+                (string?)source["acpSubmission"]?["pendingReport"] != notice ||
+                source["acpSubmission"]?["reportId"] is not null) return null;
+
             var claim = new AcpClaim(id, sequence, recipient, agent, Guid.NewGuid().ToString(), task);
             var submission = new JsonObject { ["agent"] = agent, ["key"] = claim.Key };
             if (task is not null) submission["revision"] = task.Revision;
+            if (notice is not null) submission["pendingReport"] = notice;
             return TryMarkStartedSqlite(id, recipient, sequence, null, true, null, null, 0, null, submission) ? claim : null;
         }
     }
@@ -88,11 +100,21 @@ internal sealed partial class MailboxStore
     // The report manifest lock is held by the caller. A terminal notice
     // releases the body to ordinary retention only after the source attempt
     // remembers the exact report. Evicting that body cannot renew publication.
-    internal bool CanPublishAcpReportForTests(AcpClaim attempt)
+    internal bool BeginAcpReportForTests(AcpClaim attempt)
     {
         lock (gate)
-            return sqlite.IsCurrent() && AcpReportSource(attempt) is { } source &&
-                source["acpSubmission"]!["reportId"] is null;
+        {
+            if (!sqlite.IsCurrent() || AcpReportSource(attempt) is not { } source) return false;
+            var submission = source["acpSubmission"]!;
+            if (submission["reportId"] is not null || submission["pendingReport"] is not null) return false;
+            if ((bool?)submission["reservingReport"] == true) return true;
+            // Keep the exact task across the gap between the two stores.
+            // A retry can bind the original reservation by the attempt key.
+            var changes = PrepareEntryChanges();
+            changes.Edit(source)["acpSubmission"]!["reservingReport"] = true;
+            SaveSqliteChanges(changes, next, trimmedThrough);
+            return sqlite.IsCurrent();
+        }
     }
 
     JsonObject? AcpReportSource(AcpClaim attempt) =>
@@ -100,6 +122,47 @@ internal sealed partial class MailboxStore
         AcpClaimOf(source) == attempt && (bool?)source["delivered"] == true &&
         source["error"] is null && source["handoffUncertain"] is null &&
         (string?)source["acpSubmission"]?["messageId"] is { Length: > 0 } ? source : null;
+
+    // Until the report owner records the terminal disposition the source
+    // remains the only proof linking this input to its report reservation.
+    internal void PinAcpReportForTests(AcpClaim attempt, string report)
+    {
+        lock (gate)
+        {
+            if (!sqlite.IsCurrent() || AcpReportSource(attempt) is not { } source)
+                throw new InvalidOperationException("Missing current delegation.");
+            var submission = source["acpSubmission"]!;
+            if ((string?)(submission["pendingReport"] ?? submission["reportId"]) is { } bound)
+            {
+                if (bound != report) throw new InvalidOperationException("Conflicting report reservation.");
+                return;
+            }
+            if ((bool?)submission["reservingReport"] != true)
+                throw new InvalidOperationException("Missing source for this reservation.");
+            var changes = PrepareEntryChanges();
+            var pin = changes.Edit(source)["acpSubmission"]!.AsObject();
+            pin.Remove("reservingReport");
+            pin["pendingReport"] = report;
+            SaveSqliteChanges(changes, next, trimmedThrough);
+        }
+    }
+
+    // Only the durable receipt can release this pin. A lost body or a
+    // successful replay by itself is insufficient.
+    internal bool ReleaseAcpReportForTests(AcpClaim attempt, string report)
+    {
+        lock (gate)
+        {
+            if (!sqlite.IsCurrent() || AcpReportSource(attempt) is not { } source ||
+                (string?)source["acpSubmission"]!["reportId"] != report) return false;
+            if (source["acpSubmission"]!["pendingReport"] is null) return true;
+            if ((string?)source["acpSubmission"]!["pendingReport"] != report) return false;
+            var changes = PrepareEntryChanges();
+            changes.Edit(source)["acpSubmission"]!.AsObject().Remove("pendingReport");
+            SaveSqliteChanges(changes, next, trimmedThrough);
+            return true;
+        }
+    }
 
     internal bool SettleAcpNoticeForTests(AcpClaim attempt, string report, long sequence, string agent)
     {
@@ -117,10 +180,12 @@ internal sealed partial class MailboxStore
             if (notice is null || (long?)notice["sequence"] != sequence ||
                 (string?)notice["sender"] != attempt.Recipient || (string?)notice["replyTo"] != attempt.Id ||
                 (bool?)notice["delivered"] != true || AcpClaimOf(notice) is not { Assignment: null } sent ||
-                sent.Agent != agent) return false;
+                (string?)source["acpSubmission"]!["pendingReport"] != report ||
+                (string?)notice["acpSubmission"]?["pendingReport"] != report || sent.Agent != agent) return false;
 
             var changes = PrepareEntryChanges();
             changes.Edit(source)["acpSubmission"]!["reportId"] = report;
+            changes.Edit(notice)["acpSubmission"]!.AsObject().Remove("pendingReport");
             SaveSqliteChanges(changes, next, trimmedThrough);
             return sqlite.IsCurrent() && (string?)AcpReportSource(attempt)?["acpSubmission"]?["reportId"] == report;
         }

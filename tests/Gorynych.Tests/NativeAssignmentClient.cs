@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json.Nodes;
 using Gorynych.Service;
 
@@ -44,17 +43,15 @@ internal sealed class NativeAssignmentClient(MailboxStore store, ReportStore rep
     internal string Publish(NativeMailAddress actor, MailboxStore.AcpClaim attempt, string nativeId, string text)
     {
         if (actor != pair.Target) throw new UnauthorizedAccessException("Expected the enrolled child.");
-        if (string.IsNullOrWhiteSpace(text) || Encoding.UTF8.GetByteCount(text) > 16384)
-            throw new ArgumentException("Expected one bounded result.");
         var identity = ResultOf(attempt);
         if ((string?)store.Find(attempt.Id)!["acpSubmission"]?["messageId"] != nativeId)
             throw new InvalidOperationException("Wrong input for this result.");
-        var reservation = reports.ReserveAcpReportForTests(identity, () => store.CanPublishAcpReportForTests(attempt));
+        var reservation = reports.ReserveAcpReportForTests(identity, text, () => store.BeginAcpReportForTests(attempt));
         var id = reservation.ReportId;
+        store.PinAcpReportForTests(attempt, id);
         if (reservation.Status == "reserved")
         {
             using var capture = reports.OpenCapture(id);
-            if (Encoding.UTF8.GetByteCount(text) > capture.BodyLimit) throw new ArgumentException("Oversized result.");
             var saved = capture.Snapshot();
             if (saved.IncompleteReason is not null || saved.Error is not null ||
                 saved.Sealed && saved.Outcome != "ended" || (saved.HasText || saved.Sealed) && saved.Text != text)
@@ -77,15 +74,27 @@ internal sealed class NativeAssignmentClient(MailboxStore store, ReportStore rep
     internal void ReconcileNotice(MailboxStore.AcpClaim attempt, string report)
     {
         var expected = ResultOf(attempt);
-        if (reports.Read(report, expected.Child).Identity != expected)
-            throw new InvalidOperationException("Report does not belong to this attempt.");
-        reports.TransferAcpNoticeForTests(report, expected, () =>
+        try
+        {
+            if (reports.Read(report, expected.Child).Identity != expected)
+                throw new InvalidOperationException("Report does not belong to this attempt.");
+        }
+        catch (KeyNotFoundException)
+        {
+            // Eviction may have won after the report disposition committed
+            // but before releasing the already settled source.
+            if (!store.ReleaseAcpReportForTests(attempt, report)) throw;
+            return;
+        }
+        var retained = reports.TransferAcpNoticeForTests(report, expected, () =>
         {
             var entry = store.Accept("report-" + report, expected.Child, expected.Parent!, Notice(report), attempt.Id);
             if (entry["started"] is not null || (bool?)entry["delivered"] == true)
                 throw new InvalidOperationException("Notice already dispatched before transfer.");
             return (long)entry["sequence"]!;
         }, sequence => store.SettleAcpNoticeForTests(attempt, report, sequence, pair.Sender.Agent));
+        if (retained && !store.ReleaseAcpReportForTests(attempt, report))
+            throw new InvalidOperationException("Missing settlement receipt.");
     }
 
     internal bool Ready(NativeMailRoute route, string report, JsonObject notice)
