@@ -42,8 +42,10 @@ creates no synthetic list addition.
 
 * The client binds activation to the answer for each root on its RPC.
   Closing or reopening a tab does not release the other subscriptions.
-* The host keeps one pending opening per root and one live ring for the
-  connection. Pending openings share a total of 65,536 rows and 64 MiB.
+* In `read-many` the host keeps one pending opening per root and one live
+  ring for the connection. Pending openings share a total of 65,536 rows
+  and 64 MiB. The [pilot](native-streaming.md) streams pages during
+  replay, so those totals do not limit its history.
   Reading a page or abandoning an opening frees its share. Overflow rejects
   the offending opening. Each reply seals its own snapshot.
 * The selected roots reserve separate addresses. An adapter that

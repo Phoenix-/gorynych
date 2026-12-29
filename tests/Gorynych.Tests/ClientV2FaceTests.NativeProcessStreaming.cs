@@ -22,6 +22,13 @@ public sealed partial class ClientV2FaceTests
         File.WriteAllText(Path.Combine(home, "root.txt"), root);
         File.WriteAllText(Path.Combine(home, "source.jsonl"), "");
         File.WriteAllText(Path.Combine(home, "stream-rows"), count.ToString());
+        var progress = Path.Combine(home, "stream-written");
+        bool pause = Environment.GetEnvironmentVariable("GORYNYCH_TEST_STREAM_PAUSE") == "1";
+        if (pause)
+        {
+            Assert.IsTrue(count >= 8192, "Use a long input to observe pipe backpressure.");
+            File.WriteAllText(progress, "");
+        }
         await using var lab = new ProcessLab(name, home, root) { PilotWriters = [root] };
         int service = await lab.StartAsync(PilotMode, ct);
         await using (var first = await lab.ClientAsync(PilotMode, bridge, ct))
@@ -51,10 +58,46 @@ public sealed partial class ClientV2FaceTests
                 Assert.AreEqual("reply-" + id, reader.Reply);
             }
 
+            async Task StallFirstRead()
+            {
+                var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                first.Rpc.NotificationHandler = async (method, args) =>
+                {
+                    await a.Receive(method, args);
+                    if (a.Rows == 1 && paused.TrySetResult()) await release.Task.WaitAsync(ct);
+                };
+                var opening = first.Resume(root, ct);
+                try
+                {
+                    await Task.WhenAny(paused.Task, opening).WaitAsync(ct);
+                    Assert.IsTrue(paused.Task.IsCompletedSuccessfully);
+                    // The client has consumed one row. Observe the producer
+                    // directly, including any buffering by the OS or bridge.
+                    long Produced() => new FileInfo(progress).Length * 128;
+                    long sent = Produced();
+                    for (int steady = 0; steady < 4;)
+                    {
+                        await Task.Delay(250, ct);
+                        var current = Produced();
+                        steady = current == sent ? steady + 1 : 0;
+                        sent = current;
+                    }
+                    Console.WriteLine($"PAUSED {name} rows={count} produced={sent}..{sent + 127} received={a.Rows}");
+                    Assert.AreEqual(1, a.Rows);
+                    Assert.IsTrue(sent > 0 && sent + 127 < count, "Producer drained the entire history.");
+                    Assert.IsFalse(opening.IsCompleted);
+                }
+                finally { release.TrySetResult(); }
+                await opening;
+                Assert.AreEqual(count / 128L, new FileInfo(progress).Length);
+            }
+
             async Task Open(ProcessReader reader, StreamCheck check, bool viaBridge)
             {
                 check.Timer.Start();
-                await reader.Resume(root, ct);
+                if (pause && reader == first) await StallFirstRead();
+                else await reader.Resume(root, ct);
                 check.Timer.Stop();
                 Assert.IsNull(check.Error);
                 Assert.AreEqual(count, check.Rows);
@@ -77,6 +120,85 @@ public sealed partial class ClientV2FaceTests
             r["params"]?["_meta"]?["gorynych/nativeRead"] is null));
         Assert.HasCount(1, lab.Calls("session/prompt"));
         Assert.IsEmpty(lab.Calls("session/cancel"));
+    }
+
+    // Pause just one reader after joining the live feed. Under a small
+    // backlog the reader can catch up. A gap must end its subscription
+    // without interrupting the other reader or the accepted turn.
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task NativeProcessStreamsPastAPausedLiveReader(string name)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var ct = limit.Token;
+        bool overflow = Environment.GetEnvironmentVariable("GORYNYCH_TEST_STREAM_LIVE_LAG") == "1";
+        int count = overflow ? 40960 : 512;
+        var home = TestDirs.New();
+        var root = Guid.NewGuid().ToString();
+        File.WriteAllText(Path.Combine(home, "root.txt"), root);
+        File.WriteAllText(Path.Combine(home, "source.jsonl"), "");
+        await using var lab = new ProcessLab(name, home, root) { PilotWriters = [root] };
+        await lab.StartAsync(PilotMode, ct);
+        await using (var slow = await lab.ClientAsync(PilotMode, bridge: false, ct))
+        await using (var editor = await lab.ClientAsync(PilotMode, bridge: true, ct))
+        {
+            var a = new StreamCheck(root, 0);
+            var b = new StreamCheck(root, 0);
+            var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            slow.Rpc.NotificationHandler = async (method, args) =>
+            {
+                await a.Receive(method, args);
+                if (a.Live == 1 && paused.TrySetResult()) await release.Task.WaitAsync(ct);
+            };
+            editor.Rpc.NotificationHandler = b.Receive;
+            await slow.Resume(root, ct);
+            await editor.Resume(root, ct);
+            await lab.CheckHostAsync(editor, 1, ct);
+            File.WriteAllText(Path.Combine(home, "stream-rows"), count.ToString());
+            var started = Stopwatch.GetTimestamp();
+            string id;
+            try
+            {
+                id = await PilotSend(editor, root, ct);
+                await paused.Task.WaitAsync(ct);
+                await Task.WhenAny(b.Turn.Task, editor.Rpc.Completion).WaitAsync(ct);
+                Assert.IsTrue(b.Turn.Task.IsCompletedSuccessfully, $"Writer closed after {b.Live} rows");
+                Assert.AreEqual(1, a.Live);
+                Check(b);
+            }
+            finally { release.TrySetResult(); }
+            await Task.WhenAny(a.Turn.Task, slow.Rpc.Completion).WaitAsync(ct);
+            Console.WriteLine($"LAG {name} rows={count} elapsedMs={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} " +
+                $"observer={a.Live} editor={b.Live} disconnected={slow.Rpc.IsClosed}");
+            if (overflow)
+            {
+                Assert.IsTrue(slow.Rpc.IsClosed);
+                Assert.IsFalse(a.Turn.Task.IsCompleted);
+                Assert.IsTrue(a.Live < count);
+                Assert.IsNull(a.Error);
+                Assert.AreEqual(1, a.Markers);
+                Assert.AreEqual(id, a.User);
+            }
+            else Check(a);
+            await lab.CheckHostAsync(editor, 1, ct);
+
+            void Check(StreamCheck check)
+            {
+                Assert.IsTrue(check.Turn.Task.IsCompletedSuccessfully);
+                Assert.IsNull(check.Error);
+                Assert.AreEqual(1, check.Markers);
+                Assert.AreEqual(id, check.User);
+                Assert.AreEqual(count, check.Live);
+                Assert.AreEqual("reply-" + id, check.Reply);
+            }
+        }
+        await lab.StopAsync(false);
+        Assert.HasCount(1, lab.Calls("session/resume"));
+        Assert.HasCount(1, lab.Calls("session/prompt"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+        lab.CheckDisk("live-line-", PilotText);
     }
 
     sealed class StreamCheck(string root, int count, bool slow = false)

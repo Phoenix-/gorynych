@@ -9,7 +9,7 @@ internal sealed partial class NativeTranscript
     // Only the owner can clear a list.
     internal bool HasBackground => background.Count != 0;
 
-    readonly HashSet<(string, Entity)> declaredWork = [], finishedWork = [];
+    readonly HashSet<(string Session, Entity Work)> declaredWork = [], finishedWork = [];
     readonly HashSet<string> backgroundMirrors = new(StringComparer.Ordinal);
     readonly Dictionary<(string Session, bool Mirror), IReadOnlyList<BackgroundWorkReference>> background = [];
 
@@ -63,6 +63,15 @@ internal sealed partial class NativeTranscript
         if (list is null or { Count: 0 })
         {
             background.Remove(key);
+            // ACP permits dropping unfinished declarations on an explicit
+            // quiet snapshot. The owner can still be waiting on foreground
+            // work during running or have a tool tied to a listed terminal.
+            if (streaming && !mirror && state == "idle" && list is { Count: 0 } &&
+                !background.ContainsKey((session, true)))
+            {
+                if (declaredWork.Count != 0) declaredWork.RemoveWhere(pair => pair.Session == session);
+                declaredWork.TrimExcess();
+            }
             return;
         }
 

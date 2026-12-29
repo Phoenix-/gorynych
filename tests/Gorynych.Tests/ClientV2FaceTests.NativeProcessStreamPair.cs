@@ -77,9 +77,13 @@ public sealed partial class ClientV2FaceTests
 
         static IEnumerable<string> Commands(int side)
         {
-            for (int i = 0; i < 300; i++)
+            int count = int.TryParse(Environment.GetEnvironmentVariable("GORYNYCH_TEST_STREAM_COMMANDS"), out int n)
+                && n > 0 ? n : 300;
+            // Deliberately reuse terminal and tool IDs on the two routes.
+            var output = new string(side == 0 ? 'A' : 'B', 4096);
+            for (int i = 0; i < count; i++)
             {
-                string id = $"{side}-{i}";
+                string id = $"shell-{i}";
                 yield return new JsonObject
                 {
                     ["sessionUpdate"] = "terminal_update", ["terminalId"] = id, ["command"] = "fixture-shell",
@@ -92,7 +96,7 @@ public sealed partial class ClientV2FaceTests
                 yield return new JsonObject
                 {
                     ["sessionUpdate"] = "terminal_update", ["terminalId"] = id, ["exitStatus"] = new JsonObject { ["exitCode"] = 0 },
-                    ["output"] = new JsonObject { ["data"] = new string('A', 4096) },
+                    ["output"] = new JsonObject { ["data"] = output },
                 }.ToJsonString();
             }
             yield return """{"sessionUpdate":"replay_complete"}""";
