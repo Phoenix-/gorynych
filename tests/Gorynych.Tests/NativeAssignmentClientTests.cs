@@ -8,12 +8,13 @@ public sealed class NativeAssignmentClientTests
     readonly string db = TestDirs.StoragePath(Path.Combine(TestDirs.New(), "mailbox.json"));
     readonly string directory = TestDirs.New();
     int reportLimit = ReportStore.DefaultRecordLimit;
+    int bodyLimit = ReportStore.DefaultBodyLimit;
     readonly NativeMailRoute pair = new(new("local", "claude-acp", "parent"), new("local", "codex-acp", "child"));
 
     (MailboxStore Box, ReportStore Reports, NativeAssignmentClient Client) Open()
     {
         var box = new MailboxStore(db);
-        var reports = new ReportStore(directory, recordLimit: reportLimit, sqliteDatabase: db);
+        var reports = new ReportStore(directory, bodyLimit: bodyLimit, recordLimit: reportLimit, sqliteDatabase: db);
         return (box, reports, new(box, reports, pair));
     }
 
@@ -207,6 +208,24 @@ public sealed class NativeAssignmentClientTests
         Assert.IsTrue(observed);
         Assert.AreEqual(id, reports.List(pair.Sender.Participant).Items.Single().ReportId);
         worker.ReconcileNotice(task, id);
+    }
+
+    [TestMethod]
+    public void InvalidResultDoesNotStartEitherReservation()
+    {
+        bodyLimit = 4;
+        var task = Start("work", confirm: true);
+        var (box, reports, worker) = Open();
+        string Publish(string text) => worker.Publish(pair.Target, task, "native-work", text);
+        Assert.ThrowsExactly<ArgumentException>(() => Publish("éé!"));
+        Assert.IsEmpty(reports.Inventory().Items);
+        Assert.Throws<ArgumentException>(() => Publish("\uD800"));
+        Assert.IsEmpty(reports.Inventory().Items);
+        var row = box.Find("work")!;
+        Assert.IsNull(row["acpSubmission"]!["reservingReport"]);
+        Assert.IsNull(row["acpSubmission"]!["pendingReport"]);
+        var id = Publish("éé");
+        Assert.AreEqual("éé", reports.Read(id, pair.Sender.Participant).Text);
     }
 
     [TestMethod]

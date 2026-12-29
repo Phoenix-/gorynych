@@ -27,8 +27,10 @@ requests on separate test pipes. The experiment adds no ACP fields or tools.
    envelope, live or on a complete replay. Observation and the assignment's
    delivery state change together. Assignment status remains independent.
    Neither an idle update nor the last assistant text proves task completion.
-4. The child explicitly publishes a bounded result for this attempt and
-   input. The [probe](../tests/Gorynych.Tests/NativeAssignmentClient.cs)
+4. The child explicitly publishes a result for this attempt and input.
+   The coordinator checks UTF-8 validity and the smaller of 16 KiB and
+   the configured body limit before reserving either store.
+   The [probe](../tests/Gorynych.Tests/NativeAssignmentClient.cs)
    compares the identity, text and sealed outcome on recovery. It accepts
    an identical publication. A conflicting publication fails. The report
    is available to its two participants through the usual paged reader.

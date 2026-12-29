@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json.Nodes;
 using Gorynych.Service;
 
@@ -44,18 +43,15 @@ internal sealed class NativeAssignmentClient(MailboxStore store, ReportStore rep
     internal string Publish(NativeMailAddress actor, MailboxStore.AcpClaim attempt, string nativeId, string text)
     {
         if (actor != pair.Target) throw new UnauthorizedAccessException("Expected the enrolled child.");
-        if (string.IsNullOrWhiteSpace(text) || Encoding.UTF8.GetByteCount(text) > 16384)
-            throw new ArgumentException("Expected one bounded result.");
         var identity = ResultOf(attempt);
         if ((string?)store.Find(attempt.Id)!["acpSubmission"]?["messageId"] != nativeId)
             throw new InvalidOperationException("Wrong input for this result.");
-        var reservation = reports.ReserveAcpReportForTests(identity, () => store.BeginAcpReportForTests(attempt));
+        var reservation = reports.ReserveAcpReportForTests(identity, text, () => store.BeginAcpReportForTests(attempt));
         var id = reservation.ReportId;
         store.PinAcpReportForTests(attempt, id);
         if (reservation.Status == "reserved")
         {
             using var capture = reports.OpenCapture(id);
-            if (Encoding.UTF8.GetByteCount(text) > capture.BodyLimit) throw new ArgumentException("Oversized result.");
             var saved = capture.Snapshot();
             if (saved.IncompleteReason is not null || saved.Error is not null ||
                 saved.Sealed && saved.Outcome != "ended" || (saved.HasText || saved.Sealed) && saved.Text != text)

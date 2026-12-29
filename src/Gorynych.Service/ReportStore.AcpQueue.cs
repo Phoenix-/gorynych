@@ -9,8 +9,12 @@ internal sealed partial class ReportStore
     // notice stays pinned until its own exact queue sequence is settled.
     internal const string AcpNoticeForTests = "The separate mailbox owns the report notice.";
 
-    internal ReportReceipt ReserveAcpReportForTests(ReportIdentity identity, Func<bool> tryHoldSource) =>
-        ReserveCore(identity, null, tryHoldSource);
+    internal ReportReceipt ReserveAcpReportForTests(ReportIdentity identity, string text, Func<bool> tryHoldSource)
+    {
+        if (string.IsNullOrWhiteSpace(text) || Utf8.GetByteCount(text) > Math.Min(bodyLimit, 16384))
+            throw new ArgumentException("Expected one bounded UTF-8 result.", nameof(text));
+        return ReserveCore(identity, null, tryHoldSource);
+    }
 
     internal bool TransferAcpNoticeForTests(string id, ReportIdentity expected, Func<long> admit, Func<long, bool> settled)
     {
