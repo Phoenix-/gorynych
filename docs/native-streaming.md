@@ -134,6 +134,31 @@ fixtures with generated values matching the update types and sizes of two
 real command histories. It delivered 33,260 and 46,528 updates including
 the scripted marker and current state for each root, through both readers.
 
+On the Windows Native AOT pilot the same four runs gave the following
+results. The time columns are for the first replay. The peak columns
+use the larger sample from the two opens. The bridge ran on the first
+open for Codex and the second for Claude.
+
+| Profile | Messages per replay | Text MiB | First row ms | First replay s | Service peak MiB | Host peak MiB | Bridge peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Codex | 70,000 | 119.6 | 271 | 6.63 | 69.4 | 65.8 | 40.3 |
+| Codex | 140,000 | 239.3 | 334 | 12.64 | 68.7 | 66.2 | 40.5 |
+| Claude | 70,000 | 119.6 | 286 | 5.39 | 73.3 | 70.6 | 44.6 |
+| Claude | 140,000 | 239.3 | 254 | 11.53 | 72.7 | 76.2 | 44.9 |
+
+Doubling the text roughly doubled the duration. Peak service memory
+stayed within 1 MiB for each pair. The measurements include startup and
+reflect these runs only. Larger individual notifications, extra concurrent
+tabs and a growing live backlog can all increase memory use.
+
+`NativeProcessStreamsToReturningReaderAfterTheBusyTurn` drops a second
+reader after both clients receive 640 scripted messages. While the writer
+is busy the returning reader gets a refusal before any replay or input
+reaches the adapter. When the writer finishes, a new open on the same RPC
+returns all 642 messages and accepts another explicit prompt. Both readers
+then have exactly 644 messages. On both profiles, under managed and Native AOT,
+there were three adapter resumes, two prompts and no cancellations.
+
 ## Read-only comparison with Codex
 
 The [optional comparison](../research/probes/windows/native_stream_check.js)
@@ -173,3 +198,10 @@ specific error before output starts. The pilot does no such retry. Real
 data also exposed a rejected `resource_link` nested in tool content at
 update 30,045. Both scripted profiles reproduce that failure on the
 earlier build and verify that the addressed payload now reaches the client.
+
+The same comparison through the Native AOT pilot matched all four reads.
+A had 33,090 updates (88.84 MiB) and B had 44,368 and 44,371 updates
+(105.53 and 105.56 MiB). Each client matched 32,813 public updates on A.
+The two clients matched 44,138 and 44,141 respectively on B. The source
+had advanced between reads. No read retried. The first update arrived
+in 1.54–5.70 seconds and the full streams took 6.03–11.36 seconds.
