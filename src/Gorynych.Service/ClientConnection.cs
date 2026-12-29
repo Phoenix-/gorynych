@@ -220,6 +220,8 @@ internal sealed class ClientConnection
         _ => true,
     };
 
+    internal bool NativeSteeringIds { get; private set; }
+
     // Restrict the isolated process to the selected root, even before a
     // client initializes or when an old catalog survives a service restart.
     bool NativeRequestAllowed(JsonRpcRequest request) => request.Method switch
@@ -228,6 +230,7 @@ internal sealed class ClientConnection
         AcpMethods.Agent.SessionList or AcpMethods.Agent.SessionNew => IsV2,
         AcpMethods.Agent.SessionResume => IsV2 && conductor.SelectedNativeRoot(RequireSession(request)),
         AcpMethods.Agent.SessionPrompt or AcpMethods.Agent.SessionClose => IsV2 && NativeAction(RequireSession(request)),
+        GorynychProtocol.MethodSteering => IsV2 && (conductor.NativePilot || NativeSteeringIds) && NativeAction(RequireSession(request)),
         _ => false,
     };
 
@@ -281,6 +284,9 @@ internal sealed class ClientConnection
                     throw new JsonRpcException(JsonRpcException.InvalidParams, $"No offered agent for '{requestedScope}'. Pass one of: {string.Join(", ", conductor.OfferedAgents)}.");
                 }
                 IsV2 = chooseV2;
+                NativeSteeringIds = IsV2 && (conductor.NativePilot || !IsV2Bridge && conductor.NativeDirectSteering) &&
+                    request.Params?["capabilities"]?["_meta"]?[GorynychProtocol.MetaSteeringMessageId] is JsonValue ids &&
+                    ids.TryGetValue<bool>(out var wantsIds) && wantsIds;
                 var groupCapability = IsV2 ? request.Params?["capabilities"]?["_meta"]?[GorynychProtocol.CapServiceGroups] : Init.ClientCapabilities?.Meta?[GorynychProtocol.CapServiceGroups];
                 ServiceGroups = groupCapability is JsonValue flag && flag.TryGetValue<bool>(out var serviceGroups) && serviceGroups;
                 if (IsV2 && request.Params?["capabilities"]?["elicitation"]?["form"] is JsonObject)
@@ -339,7 +345,11 @@ internal sealed class ClientConnection
             case AcpMethods.Agent.SessionPrompt:
                 return await conductor.PromptAsync(this, request, ct);
             case GorynychProtocol.MethodSteering:
-                return await conductor.SteeringAsync(this, request, ct);
+                if (!conductor.NativeProcessForTests) return await conductor.SteeringAsync(this, request, ct);
+                var target = RequireSession(request);
+                if (!await AfterNativeOpenAsync(target, request.Sequence, ct) || !held.ContainsKey(target) || IsClosingV2(target))
+                    throw AcpSteering.Refused("turnNotSteerable", "This reader has no active native opening.");
+                return await conductor.SteerNativeAsync(this, request, NativeSteeringIds, ct);
             case AcpMethods.Agent.SessionClose:
                 var closing = RequireSession(request);
                 return await conductor.CloseAsync(this, closing, ct);
@@ -587,7 +597,12 @@ internal sealed class ClientConnection
         if (conductor.NativeProcessForTests)
         {
             extensions.Clear();
-            legacy["_meta"]?.AsObject().Remove(GorynychProtocol.MetaSteering);
+            if (conductor.NativePilot || NativeSteeringIds)
+            {
+                extensions[GorynychProtocol.MetaSteeringEcho] = true;
+                if (NativeSteeringIds) legacy["_meta"]![GorynychProtocol.MetaSteeringMessageId] = true;
+            }
+            else legacy["_meta"]?.AsObject().Remove(GorynychProtocol.MetaSteering);
             legacy["_meta"]?.AsObject().Remove(GorynychProtocol.MetaArchive);
         }
         else

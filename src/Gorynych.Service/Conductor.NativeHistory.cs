@@ -149,6 +149,9 @@ public sealed partial class Conductor
         if (reader is not null)
         {
             var result = await reader.ReplayAsync(afterAnswer, ct);
+            if (NativePilot || client.NativeSteeringIds)
+                (result["_meta"] ??= new JsonObject())[GorynychProtocol.MetaSessionSteering] =
+                    !feed.NativeViewOnly && SteeringAdapter(client, root, reader) is not null && NativeSteerSupported(reader.Link);
             if (feed.NativeRestriction is { } restriction)
                 PutInteractivity((result["_meta"] ??= new JsonObject()).AsObject(), restriction);
             else if (result["_meta"] is JsonObject meta && ReadOnlyOf(meta) is not null)

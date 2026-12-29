@@ -35,7 +35,7 @@ internal static class V2ClientProjection
         GorynychProtocol.MetaHostBackgroundEvidence, GorynychProtocol.MetaBackgroundCompleteStream,
         GorynychProtocol.MetaBackgroundProcessExited, GorynychProtocol.MetaBoundReportPrompt,
         GorynychProtocol.MetaPeerTerminal, SessionFeed.TerminalProjection,
-        "gorynych/steeringMessageId", "terminal_info", "terminal_output", "terminal_output_delta", "terminal_exit",
+        GorynychProtocol.MetaSteeringMessageId, "terminal_info", "terminal_output", "terminal_output_delta", "terminal_exit",
     ];
 
     static readonly string[] NativePayloadFields =

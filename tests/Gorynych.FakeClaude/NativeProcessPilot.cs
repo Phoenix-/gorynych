@@ -5,7 +5,7 @@ internal static partial class NativeProcessAgent
     // One adapter process, several native roots. The fixture's source and
     // request log live outside the service directory. IDs intentionally
     // repeat across sessions, even when both users send the same text.
-    sealed class Pilot(string home, string cwd)
+    sealed partial class Pilot(string home, string cwd)
     {
         Action? late;
         readonly HashSet<string> awaiting = new(StringComparer.Ordinal);
@@ -77,7 +77,15 @@ internal static partial class NativeProcessAgent
                     NewChild("after-child");
                     return;
                 case "session/resume" when selected is not null:
-                    foreach (var row in Messages()) emit(row.DeepClone(), root);
+                    foreach (var row in Messages())
+                    {
+                        // A first chunk implicitly opens a live user message.
+                        // Replay requires an explicit header before its chunks.
+                        if ((string?)row["sessionUpdate"] == "user_message_chunk")
+                            emit(new JsonObject { ["sessionUpdate"] = "user_message", ["content"] = new JsonArray(),
+                                ["messageId"] = row["messageId"]!.DeepClone() }, root);
+                        emit(row.DeepClone(), root);
+                    }
                     var announced = Path.Combine(home, "announce-child");
                     if (File.Exists(announced))
                     {
@@ -141,6 +149,9 @@ internal static partial class NativeProcessAgent
                         File.WriteAllText(Path.Combine(home, "ack-held"), "");
                     }
                     else Finish();
+                    return;
+                case "_session/steering" when selected is not null && Scenario is not null:
+                    await SteerAsync(root!, parameters, reply, Message, State, pause);
                     return;
                 case "session/cancel":
                     if (awaiting.Remove(root!)) State("idle", "cancelled");

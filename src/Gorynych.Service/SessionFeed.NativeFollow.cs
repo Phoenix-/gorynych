@@ -307,6 +307,8 @@ internal sealed partial class SessionFeed
         internal CancellationToken Lifetime => lifetime.Token;
         internal NativeKeyWrites? KeyWrites;
         internal bool? ForegroundActive;
+        internal Guid? SteerInterval;
+        internal readonly HashSet<NativeSteer> SteeringInputs = [];
         internal bool Idle;
         internal bool CanSnapshot;
         internal readonly JsonObject Result = result;
@@ -386,6 +388,7 @@ internal sealed partial class SessionFeed
                 using var stop = initial ? CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, ct)
                     : CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 var rows = new List<NativeTranscript.Frame>();
+                Guid? interval = null;
                 bool guarded = true, guardedClose = true;
                 var cursor = next;
                 var restriction = Restriction;
@@ -410,6 +413,8 @@ internal sealed partial class SessionFeed
                                 reserved.Reserved(child)) throw Conductor.NativeHistoryUnavailable();
                             if (transcript.Project(item) is not { } frame) continue;
                             rows.Add(frame);
+                            if (frame.Session == feed.SessionId && frame.Kind == "state_update")
+                                interval = item.ForegroundInterval;
                             if (!item.History && frame.Session == feed.SessionId && frame.Kind == "session_info_update" &&
                                 frame.Value["_meta"] is JsonObject meta && meta.ContainsKey(GorynychProtocol.MetaInteractivity))
                             {
@@ -437,12 +442,17 @@ internal sealed partial class SessionFeed
                     GuardsClose = guardedClose;
                     Restriction = restriction;
                     if (rows.Count == 0) return;
+                    if (SteeringInputs.Count > 0)
+                        foreach (var row in rows)
+                            if (row.Session == feed.SessionId)
+                                foreach (var attempt in SteeringInputs) attempt.Observe(row, Frames);
                     Frames.AddRange(rows);
                     CanSnapshot = canSnapshot;
                     if (rows.LastOrDefault(f => f.Session == feed.SessionId && f.Kind == "state_update") is { } state)
                     {
                         var activity = UpdateMetadata.Text(state.Value["state"]);
                         ForegroundActive = activity is "running" or "requires_action";
+                        SteerInterval = activity == "running" ? interval : null;
                         Idle = activity == "idle";
                     }
                     var busy = work && ForegroundActive == true;

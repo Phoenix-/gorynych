@@ -83,8 +83,11 @@ public static class GorynychProtocol
     /// <summary>On a steered <c>user_message_chunk</c> in the journal: this message joined the turn.</summary>
     public const string MetaSteered = "gorynych/steered";
 
-    /// <summary>ACP v2 echoes accepted steering as a user message with the caller's prompt ID.</summary>
+    /// <summary>ACP v2 echoes accepted steering as a user message. Journal echoes also carry the caller's prompt ID.</summary>
     public const string MetaSteeringEcho = "gorynych/steeringEcho";
+
+    /// <summary>Negotiated v2 extension. The injected result identifies the adapter's input.</summary>
+    public const string MetaSteeringMessageId = "gorynych/steeringMessageId";
 
     /// <summary>In the <c>data</c> of a steering refusal: the reason (<c>notSupported</c>, <c>turnNotSteerable</c>).</summary>
     public const string MetaSteerRefused = "gorynych/steerRefused";

@@ -62,7 +62,9 @@ internal static partial class NativeProcessAgent
             switch (method)
             {
                 case "initialize":
-                    Reply(JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}""")!.AsObject());
+                    var welcome = JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}""")!.AsObject();
+                    pilot?.AdvertiseSteering(parameters, welcome);
+                    Reply(welcome);
                     break;
                 case "session/list" when discovery is not null:
                     discovery.List(frame);

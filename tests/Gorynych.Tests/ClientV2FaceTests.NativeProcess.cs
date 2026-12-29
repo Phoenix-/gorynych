@@ -166,7 +166,8 @@ public sealed partial class ClientV2FaceTests
                 await LinkHarness.Until(() => !HostNames.IsHeld(Pipe, name, slot, Data), "reattached host exited", 20000);
         }
 
-        internal async Task<ProcessReader> ClientAsync(string mode, bool bridge, CancellationToken ct, bool requests = true)
+        internal async Task<ProcessReader> ClientAsync(string mode, bool bridge, CancellationToken ct, bool requests = true,
+            bool steeringIds = false)
         {
             var process = bridge ? Process.Start(Command("acp", mode))! : null;
             var pipe = bridge ? null : await ServicePipe.ConnectAsync(Pipe, TimeSpan.FromSeconds(15), ct)
@@ -179,13 +180,20 @@ public sealed partial class ClientV2FaceTests
                 {
                     ["protocolVersion"] = 2,
                     ["info"] = new JsonObject { ["name"] = "plain-client", ["version"] = "1" },
-                    ["capabilities"] = new JsonObject(),
+                    ["capabilities"] = steeringIds
+                        ? new JsonObject { ["_meta"] = new JsonObject { [SteeringId] = true } } : new JsonObject(),
                     ["_meta"] = requests ? null : new JsonObject { [GorynychProtocol.MetaRequests] = false },
                 }, ct);
                 Assert.AreEqual(2, (int?)response?["protocolVersion"]);
                 Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.CapPromptReceipt]);
                 Assert.IsNull(response?["_meta"]?[GorynychProtocol.MetaArchive]);
-                Assert.IsNull(response?["_meta"]?[GorynychProtocol.MetaSteering]);
+                if (mode == PilotMode)
+                {
+                    Assert.AreEqual(true, (bool?)response?["_meta"]?[GorynychProtocol.MetaSteering]?["supported"]);
+                    Assert.AreEqual(true, (bool?)response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaSteeringEcho]);
+                    Assert.AreEqual(steeringIds, (bool?)response?["_meta"]?[SteeringId] == true);
+                }
+                else Assert.IsNull(response?["_meta"]?[GorynychProtocol.MetaSteering]);
                 Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaArchive]);
                 return reader;
             }

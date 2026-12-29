@@ -15,6 +15,7 @@ internal sealed class UpstreamV2Session
     PromptExchange? prompt;
     bool foregroundActive;
     Guid? observedInterval;
+    bool observedRunning;
     Guid? observedAttachment;
     TaskCompletionSource? replay;
     bool replayComplete;
@@ -148,6 +149,11 @@ internal sealed class UpstreamV2Session
         legacyUserIds[nativeId] = legacyId;
     }
 
+    internal bool InNativeTurn(Guid interval)
+    {
+        lock (gate) return replay is null && foregroundActive && observedRunning && observedInterval == interval;
+    }
+
     public bool CanMatchSteerEcho(string nativeId)
     {
         lock (gate) return replay is null && foregroundActive && !legacyUserIds.ContainsKey(nativeId) &&
@@ -187,6 +193,7 @@ internal sealed class UpstreamV2Session
             }
             if (kind != "state_update") return (false, observedInterval);
             var state = UpdateMetadata.Text(row["state"]);
+            observedRunning = state == "running";
             if (state is "running" or "requires_action") return (false, observedInterval ??= Guid.NewGuid());
             var closing = state == "idle" ? observedInterval : null;
             observedInterval = null;

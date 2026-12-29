@@ -128,7 +128,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     readonly ConcurrentDictionary<string, TitleResponseBoundary> titleResponses = new(StringComparer.Ordinal);
     UpstreamAcpHandshake? handshake;
     bool peerTerminal;
-    const string SteeringMessageId = "gorynych/steeringMessageId";
+    const string SteeringMessageId = GorynychProtocol.MetaSteeringMessageId;
     bool steeringMessageIds;
     bool v2Steering;
     bool steeringClosing;
@@ -202,7 +202,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 jetbrains.Remove("air");
                 if (jetbrains.Count == 0) meta.Remove("jetbrains");
             }
-            if (name == "codex-acp") (meta ??= new JsonObject())[SteeringMessageId] = true;
+            if (name == "codex-acp" || NativePermissions && Ingress is not null && name == "claude-acp")
+                (meta ??= new JsonObject())[SteeringMessageId] = true;
             var v2 = new V2.ClientCapabilities { Meta = meta is { Count: > 0 } ? meta : null };
             // Both versions support the ordinary form elicitation that the conductor relays.
             if (v1.ClientCapabilities?.Elicitation?.Form is not null)
@@ -230,7 +231,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             if (v2Steering && projected?["_meta"] is JsonObject extensions)
             {
                 steeringMessageIds = extensions[SteeringMessageId] is JsonValue flag && flag.TryGetValue<bool>(out var ids) && ids;
-                extensions.Remove(SteeringMessageId);
+                if (!NativePermissions || Ingress is null || !steeringMessageIds) extensions.Remove(SteeringMessageId);
             }
             UpstreamAcp.MarkOptions(projected!.AsObject(), selected.SupportsOptions);
             Volatile.Write(ref handshake, selected);
@@ -239,6 +240,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         }
         var parameters = request.Params as JsonObject;
         var sessionId = UpdateMetadata.Text(parameters?["sessionId"]);
+        if (request.Method == GorynychProtocol.MethodSteering && NativePermissions && Ingress is not null)
+            return await ForwardNativeSteerAsync(parameters, sessionId, ct);
         if (Ingress is not null && request.Method == AcpMethods.Agent.SessionList &&
             parameters?["_meta"] is JsonObject listing && listing.Remove(Hosts.NativeHostRead.Key, out var purpose))
             return await ListPilotAsync(parameters, listing, purpose, ct);
@@ -321,7 +324,9 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             {
                 var opened = await upstream.SendRequestAsync(request.Method, request.Params, ct);
                 var id = sessionId ?? UpdateMetadata.Text(opened?["sessionId"]);
-                if (id is not null) openSessions.TryAdd(id, 0);
+                if (id is not null && openSessions.TryAdd(id, 0) && request.Method == AcpMethods.Agent.SessionNew &&
+                    NativePermissions && Ingress is not null && v2Steering && steeringMessageIds)
+                    Session(id).FollowCreation();
                 return OpenResult(opened, id, request);
             }
             catch

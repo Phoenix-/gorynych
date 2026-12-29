@@ -242,7 +242,7 @@ public sealed partial class AdapterHost
     {
         lock (state)
         {
-            var dependencies = forwarded.Where(p => p.Value.Method == GorynychProtocol.MethodSteering
+            var dependencies = forwarded.Where(p => p.Value.JournalsSteer
                 && p.Value.SessionId == sessionId).Select(p => p.Key).ToArray();
             if (dependencies.Length == 0) return false;
             var bytes = Encoding.UTF8.GetByteCount(message.ToJsonString());
@@ -324,7 +324,7 @@ public sealed partial class AdapterHost
                 }
                 // An accepted steer is kept before its answer, like a turn's end: a conductor that
                 // journals it and then goes without recording the reply finds it after its cursor.
-                else if (request.Method == GorynychProtocol.MethodSteering && request.SessionId is { } steered
+                else if (request.JournalsSteer && request.SessionId is { } steered
                     && message["result"] is JsonObject accepted && (string?)accepted["outcome"] is AcpSteering.Injected or AcpSteering.StartedNewTurn)
                 {
                     var report = new JsonObject
@@ -486,7 +486,7 @@ public sealed partial class AdapterHost
             }
             finally { sendGate.Release(); }
         }
-        if (request.Method == GorynychProtocol.MethodSteering) await FlushTerminalsAsync();
+        if (request.JournalsSteer) await FlushTerminalsAsync();
     }
 
     /// <summary>Follows the sessions open in the agent and its prompts. Under <see cref="state"/>.</summary>
@@ -1547,6 +1547,11 @@ public sealed partial class AdapterHost
               try
               {
                 if (stopping.IsCancellationRequested) throw new InvalidOperationException("The host is stopping");
+                var nativeSteer = method == GorynychProtocol.MethodSteering && options.Ingress is not null &&
+                    @params?["_meta"] is JsonObject steerMeta && steerMeta.ContainsKey(NativeHostRead.Key);
+                if (nativeSteer && (current != connection || connection.IsLost || sessionId is null ||
+                    !live.Contains(sessionId) || subagents.RootOf(sessionId) is not null))
+                    throw new InvalidOperationException("The native turn is no longer available.");
                 var receiptOnly = false;
                 if (method == AcpMethods.Agent.SessionPrompt && options.Ingress is { } retained && @params is not null &&
                     (@params.ContainsKey("idempotencyKey") || @params["_meta"] is JsonObject inputMeta &&
@@ -1608,6 +1613,7 @@ public sealed partial class AdapterHost
                 Unload = unload,
                 Pilot = options.Ingress is not null && method == AcpMethods.Agent.SessionNew ? TakePilotStart(@params) : null,
                 ReceiptOnly = receiptOnly,
+                JournalsSteer = method == GorynychProtocol.MethodSteering && !nativeSteer,
                 ViewerClose = viewerClose,
                 FollowWorkspace = options.Ingress is not null &&
                     method is AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume &&
@@ -1628,7 +1634,7 @@ public sealed partial class AdapterHost
                 MessageId = method == GorynychProtocol.MethodSteering ? Text(@params?["_meta"]?[GorynychProtocol.MetaMessageId]) : null,
                 SteerOrigin = method == GorynychProtocol.MethodSteering ? Text(@params?["_meta"]?[GorynychProtocol.MetaSteerOrigin]) : null,
                 SteerMailboxMeta = method == GorynychProtocol.MethodSteering ? @params?["_meta"]?["gorynych/steerMailboxMeta"]?.DeepClone() as JsonObject : null,
-                Prompt = method == GorynychProtocol.MethodSteering ? @params?["prompt"]?.DeepClone() as JsonArray : null,
+                Prompt = method == GorynychProtocol.MethodSteering && !nativeSteer ? @params?["prompt"]?.DeepClone() as JsonArray : null,
                 };
               }
               catch
@@ -2175,6 +2181,8 @@ public sealed partial class AdapterHost
         // A delegated v2 prompt reply reports insertion or a retained ID.
         // Its lifetime says nothing about the foreground turn.
         public bool ReceiptOnly { get; init; }
+        // Only a journalled turn needs a synthetic acceptance before its terminal.
+        public bool JournalsSteer { get; init; }
         public bool ViewerClose { get; init; }
         public PilotStart? Pilot { get; init; }
         public string? FollowWorkspace { get; init; }

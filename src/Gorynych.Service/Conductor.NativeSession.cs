@@ -90,6 +90,7 @@ public sealed partial class Conductor
                     NativeHostRead.PilotReply(meta, start.Connection, start.Position) is not { } through)
                     throw NativeHistoryUnavailable();
                 start = start with { PilotThrough = through };
+                meta[GorynychProtocol.MetaSessionSteering] = NativeSteerSupported(link) && ReadOnlyOf(meta) is null;
                 meta.Remove(NativeHostRead.Key);
                 if (meta.Count == 0) response.Meta = null;
             }

@@ -19,6 +19,7 @@ public sealed partial class ClientV2FaceTests
             let root = {{JsonValue.Create(root)!.ToJsonString()}};
             let creating;
             const pending = new Set();
+            const steers = new Set();
             const adapter = proc.spawn(process.execPath, [{{JsonValue.Create(entry)!.ToJsonString()}}, ...process.argv.slice(2)],
                 {stdio:['pipe','pipe','inherit'], windowsHide:true});
             const append = (file, data) => fs.appendFileSync(require('node:path').join(__dirname, file), JSON.stringify(data) + '\n');
@@ -32,12 +33,15 @@ public sealed partial class ClientV2FaceTests
                 if (!root && f.method === 'session/new') creating = f.id;
                 const params = root && f.params?.sessionId === root && f.method !== 'session/new' ? f.params : undefined;
                 if (params && f.method === 'session/prompt' && f.id != null) pending.add(f.id);
+                if (params && f.method === '_session/steering' && f.id != null) steers.add(f.id);
                 append('calls.jsonl', {pid:adapter.pid, method:f.method, params});
             });
             read(adapter.stdout, f => {
                 if (!root && creating != null && f.id === creating && typeof f.result?.sessionId === 'string')
                     root = f.result.sessionId;
                 if (f.method === 'session/update' && f.params.sessionId === root) append('source.jsonl', f.params.update);
+                if (!f.method && steers.delete(f.id))
+                    append('steers.jsonl', {outcome:f.result?.outcome, id:f.result?._meta?.['gorynych/steeringMessageId'], error:f.error?.code});
                 if (!f.method && pending.delete(f.id) && f.result?.messageId)
                     append('acks.jsonl', {messageId:f.result.messageId});
             });
