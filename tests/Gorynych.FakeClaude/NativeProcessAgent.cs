@@ -14,6 +14,7 @@ internal static partial class NativeProcessAgent
         var history = Path.Combine(directory, "source.jsonl");
         var calls = Path.Combine(directory, "calls.jsonl");
         var recording = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_RECORDING");
+        var discovery = File.Exists(Path.Combine(directory, "pages.jsonl")) ? new Discovery(directory) : null;
         var receipts = new Dictionary<string, string>(StringComparer.Ordinal);
         async Task Pause(string point)
         {
@@ -51,6 +52,12 @@ internal static partial class NativeProcessAgent
             {
                 case "initialize":
                     Reply(JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}""")!.AsObject());
+                    break;
+                case "session/list" when discovery is not null:
+                    discovery.List(frame);
+                    break;
+                case "session/resume" when discovery is not null:
+                    discovery.Resume(frame);
                     break;
                 case "session/list":
                     Reply(new JsonObject

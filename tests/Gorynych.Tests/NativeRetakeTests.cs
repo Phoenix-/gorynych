@@ -80,11 +80,11 @@ public sealed class NativeRetakeTests
         accept();
         source.RememberOpening(start, Answer);
         var first = source.Follow(start);
-        Assert.IsNull(source.CompletedBoundary());
+        Assert.IsEmpty(source.CompletedBoundaries());
         Assert.IsNull(source.RetainedOpening(reply));
         var last = source.Follow(first.Batch.Next, first.Through);
         Assert.AreEqual(reply, last.Batch.Next);
-        Assert.AreEqual(reply, source.CompletedBoundary());
+        Assert.AreEqual(reply, source.CompletedBoundaries().Single());
         var saved = source.RetainedOpening(reply);
         Assert.IsNotNull(saved);
         Assert.AreEqual(start, saved.Start);
@@ -100,7 +100,7 @@ public sealed class NativeRetakeTests
         source.Forget("other");
         Assert.AreEqual(saved, source.RetainedOpening(reply));
         source.Forget("root");
-        Assert.IsNull(source.CompletedBoundary());
+        Assert.IsEmpty(source.CompletedBoundaries());
         Assert.IsNull(source.RetainedOpening(reply));
     }
 
@@ -132,7 +132,7 @@ public sealed class NativeRetakeTests
             Assert.IsTrue(source.Covers(input), "The suffix alone would still be readable.");
         }
         if (fault == "reopened") source.BeginReplay("root", out _, follow: true)();
-        Assert.IsNull(source.CompletedBoundary());
+        Assert.IsEmpty(source.CompletedBoundaries());
         Assert.IsNull(source.RetainedOpening(input));
         Assert.AreEqual(0, NativeHostRead.RetakeReply(source, input).Count);
     }

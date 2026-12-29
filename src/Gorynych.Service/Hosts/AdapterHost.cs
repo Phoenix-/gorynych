@@ -1448,7 +1448,7 @@ public sealed class AdapterHost
                         {
                             if (read.Count == 2 && read["retakeBackground"] is JsonValue bg &&
                                 bg.TryGetValue<bool>(out var requestedWork) && requestedWork &&
-                                connection.ReturnedBackground is { } previous && previous.Root == root)
+                                connection.ReturnedBackgrounds.TryGetValue(root!, out var previous))
                                 reply = NativeHostRead.RetakeReply(ingress, previous);
                         }
                         else if (read.ContainsKey("retake"))
@@ -1916,9 +1916,10 @@ public sealed class AdapterHost
                 ["_meta"] = new JsonObject { [GorynychProtocol.CapHostReportNote] = new JsonObject { ["failure"] = noteReceiptFailure } } };
             // Bind a possible background retake to this connection's
             // actual replay, before any client of the new service can open.
-            if (options.Ingress?.CompletedBoundary() is { } prior &&
-                NativeHostRead.HasBackground(snapshot["sessionActivities"]?[prior.Root]))
-                connection.ReturnedBackground = prior;
+            if (options.Ingress is { } ingress)
+                foreach (var prior in ingress.CompletedBoundaries())
+                    if (NativeHostRead.HasBackground(snapshot["sessionActivities"]?[prior.Root]))
+                        connection.ReturnedBackgrounds.Add(prior.Root, prior);
             if (!await TryWriteAsync(connection, Notification(GorynychProtocol.MethodHostState, snapshot)))
                 throw new IOException("the connection went");
             current = connection;
@@ -2189,7 +2190,7 @@ public sealed class AdapterHost
         public long NextAsk;
         public bool AcceptsIdle;
         public bool WantsShadow;
-        public NativeIngress.Cursor? ReturnedBackground;
+        public readonly Dictionary<string, NativeIngress.Cursor> ReturnedBackgrounds = new(StringComparer.Ordinal);
         public bool AcceptsClaudeObservation;
         public long ClaudeObservationEpoch;
         public bool IsLost => Lost.IsCancellationRequested;

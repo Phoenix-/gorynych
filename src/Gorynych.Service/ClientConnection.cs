@@ -16,6 +16,7 @@ internal sealed class ClientConnection
     public ClientConnection(Conductor conductor, JsonRpcConnection rpc)
     {
         this.conductor = conductor;
+        if (conductor.NativeProcessForTests) nativeOpenings = new(StringComparer.Ordinal);
         Rpc = rpc;
         rpc.RequestHandler = HandleAsync;
         rpc.NotificationHandler = OnNotificationAsync;
@@ -448,21 +449,21 @@ internal sealed class ClientConnection
             catch (Exception e) when (e is IOException or JsonRpcException) { ServiceLog.Warn($"{method} for {sid}: {e.Message}"); }
     }
 
-    // The isolated process selects one root per connection. Between the
-    // response delimiter and AfterResult the peer can already use its ID.
-    // Keep only the ordering evidence for the latest opening on this RPC.
-    sealed record NativeOpening(string Session, JsonRpcRequest.ResultOrder Order)
+    // Between the response delimiter and AfterResult the peer can already
+    // use its ID. Keep the latest opening for each explicitly selected root
+    // on this RPC. An unrelated tab cannot grant or revoke another's access.
+    sealed record NativeOpening(JsonRpcRequest.ResultOrder Order)
     {
         internal readonly TaskCompletionSource<bool> Active = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    volatile NativeOpening? nativeOpening;
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, NativeOpening>? nativeOpenings;
 
     void TrackNativeOpening(JsonRpcRequest request, string session)
     {
-        if (!conductor.NativeProcessForTests) return;
-        var open = new NativeOpening(session, request.ObserveResultOrder());
-        nativeOpening = open;
+        if (nativeOpenings is null) return;
+        var open = new NativeOpening(request.ObserveResultOrder());
+        nativeOpenings[session] = open;
         request.ResponseCompleted += (error, _) =>
         {
             if (error is not null) open.Active.TrySetResult(false);
@@ -478,9 +479,8 @@ internal sealed class ClientConnection
 
     async ValueTask<bool> AfterNativeOpenAsync(string session, long sequence, CancellationToken ct)
     {
-        var open = nativeOpening;
-        return open is not null && open.Session == session && open.Order.MayPrecede(sequence) &&
-            await open.Active.Task.WaitAsync(ct) && ReferenceEquals(nativeOpening, open);
+        return nativeOpenings is not null && nativeOpenings.TryGetValue(session, out var open) && open.Order.MayPrecede(sequence) &&
+            await open.Active.Task.WaitAsync(ct) && ReferenceEquals(nativeOpenings.GetValueOrDefault(session), open);
     }
 
     async Task<JsonNode?> HandleV2SessionAsync(JsonRpcRequest request, CancellationToken ct, SessionOpenTiming? timing)

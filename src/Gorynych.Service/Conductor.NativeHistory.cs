@@ -57,7 +57,8 @@ public sealed partial class Conductor
                 // opening it held on this link. This grants no key rights.
                 var held = feed.Adopted;
                 var epoch = feed.RouteEvidenceEpoch;
-                if (root != options.NativeHistoryRootForTests || !options.ReplayNativeWorkForTests || !CanStart() ||
+                if (!(root == options.NativeHistoryRootForTests || options.NativeDiscoveryForTests?.Contains(root) == true) ||
+                    !options.ReplayNativeWorkForTests || !CanStart() ||
                     host.RouteOf(root) is not { NativeRead: true } link)
                     throw NativeHistoryUnavailable();
                 (long, string)? attempt = null;

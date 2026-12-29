@@ -46,6 +46,7 @@ public sealed class ConductorOptions
     // A single, idle catalog root in an isolated reader. No public selector.
     internal bool NativeProcessForTests { get; init; }
     internal string? NativeHistoryRootForTests { get; init; }
+    internal NativeDiscovery? NativeDiscoveryForTests { get; init; }
     internal bool FollowNativeHistoryForTests { get; init; }
     internal bool ReplayNativeWorkForTests { get; init; }
     internal string? NativeNewAdapterForTests { get; init; }
@@ -178,7 +179,7 @@ public sealed partial class Conductor : IAsyncDisposable
     internal bool AcpV2Enabled => options.AcpV2;
     internal bool NativeProcessForTests => options.NativeProcessForTests;
     internal bool SelectedNativeRoot(string sessionId) =>
-        (options.NativeHistoryRootForTests ?? nativeNewRoot) == sessionId;
+        options.NativeDiscoveryForTests?.Contains(sessionId) ?? ((options.NativeHistoryRootForTests ?? nativeNewRoot) == sessionId);
     internal long PromptCancelEpoch(string sessionId) =>
         feeds.TryGetValue(sessionId, out var feed) ? feed.PromptCancelEpoch : 0;
 
@@ -2497,7 +2498,7 @@ public sealed partial class Conductor : IAsyncDisposable
             filteredPermission = UpstreamPermissionPolicy.Filter(host.Name, permission);
             if (!UpstreamPermissionPolicy.HasReject(filteredPermission) ||
                 NativeProcessForTests && (!SelectedNativeRoot(sessionId) || source is null ||
-                    NativeViewerByDefault && options.NativeHistoryRootForTests is not null ||
+                    NativeViewerByDefault && (options.NativeHistoryRootForTests is not null || options.NativeDiscoveryForTests is not null) ||
                     source.IsClosed || host.RouteOf(sessionId)?.Rpc != source && feed.Adopted?.NativeOwner != source))
                 return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
         }
@@ -2588,6 +2589,8 @@ public sealed partial class Conductor : IAsyncDisposable
         var includeArchived = request.Meta?[GorynychProtocol.MetaIncludeArchived] is JsonValue all && all.TryGetValue<bool>(out var include) && include;
         if (v2 && request.Cwd is not null && !Path.IsPathFullyQualified(request.Cwd))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "session/list cwd must be absolute.");
+        if (options.NativeDiscoveryForTests is { } discovery)
+            return await ListNativePageAsync(discovery, request, agentScope, ct);
         var found = new Dictionary<string, SessionInfo>(StringComparer.Ordinal);
         var asked = new HashSet<string>(StringComparer.Ordinal);
         foreach (var host in agents.Values)
@@ -3343,6 +3346,8 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <summary>Resolves a session ID the client names, refreshing from the agents if needed.</summary>
     internal async Task<SessionRecord> FindAsync(string sessionId, CancellationToken ct)
     {
+        if (options.NativeDiscoveryForTests is { } discovery)
+            return await FindNativeRootAsync(discovery, sessionId, ct);
         var known = store.Get(sessionId);
         if (known is null)
         {
@@ -7017,6 +7022,9 @@ public sealed partial class Conductor : IAsyncDisposable
     void OnRecordChanged(SessionRecord? before, SessionRecord after)
     {
         var listed = before?.Listed ?? false;
+        // Discovering an existing workspace on open is local bookkeeping.
+        // The adapter list did not acquire a new dialog.
+        if (options.NativeDiscoveryForTests is { } discovery && (!listed || !discovery.Contains(after.SessionId))) return;
         if (!listed && after.Listed) AnnounceList(after.SessionId, after.Agent, "added");
         else if (listed && !after.Listed) AnnounceList(after.SessionId, after.Agent, "removed");
         else if (!after.Listed) return;

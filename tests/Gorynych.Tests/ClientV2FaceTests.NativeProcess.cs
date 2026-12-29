@@ -20,6 +20,7 @@ public sealed partial class ClientV2FaceTests
         internal readonly string Workspace = cwd ?? Directory.CreateDirectory(Path.Combine(home, "workspace")).FullName;
         internal readonly string Root = root;
         internal string? Recording { get; init; }
+        internal string[] OtherRoots { get; init; } = [];
         readonly string exe = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_EXE") ?? BridgeTests.ServiceExe();
         Process? service;
         Task<string>? stderr;
@@ -61,10 +62,16 @@ public sealed partial class ClientV2FaceTests
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
                 RedirectStandardInput = command == "acp", RedirectStandardOutput = command == "acp",
             };
-            if (mode is "read" or "continue")
+            if (mode is "read" or "continue" or "read-many")
             {
                 info.ArgumentList.Add("--native-test-root");
                 info.ArgumentList.Add(Root);
+                if (mode == "read-many")
+                    foreach (var selected in OtherRoots)
+                    {
+                        info.ArgumentList.Add("--native-test-root");
+                        info.ArgumentList.Add(selected);
+                    }
             }
             if (command == "acp")
             {
@@ -232,6 +239,7 @@ public sealed partial class ClientV2FaceTests
         readonly Task<string>? errors;
         internal Task<string>? BridgeErrors => errors;
         internal readonly JsonRpcConnection Rpc;
+        internal readonly ConcurrentQueue<JsonObject> ListChanges = new();
         internal readonly ConcurrentQueue<(string Address, JsonObject Update)> Routed = new();
         internal IEnumerable<JsonObject> Rows => Routed.Select(r => r.Update);
         internal ProcessReader(Process? process, JsonRpcConnection rpc)
@@ -241,6 +249,8 @@ public sealed partial class ClientV2FaceTests
             Rpc = rpc;
             Rpc.NotificationHandler = (method, p) =>
             {
+                if (method == GorynychProtocol.MethodSessionsChanged && p is JsonObject change)
+                    ListChanges.Enqueue(change);
                 if (method == "session/update" && p?["update"] is JsonObject row)
                     Routed.Enqueue(((string?)p["sessionId"] ?? "", row));
                 return Task.CompletedTask;

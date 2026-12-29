@@ -93,8 +93,8 @@ internal sealed partial class NativeIngress
             after = marker is null ? null : new(connection, root, position);
             if (follow && after is { } start && marker is not null)
             {
-                completed = null;
-                opening = new(start, marker);
+                if (follows.Count >= NativeDiscovery.Limit) after = null;
+                else follows.Add(root, new(start, marker));
             }
         }
         return () =>
@@ -145,7 +145,11 @@ internal sealed partial class NativeIngress
                 return null;
             }
             while (retained.Count >= maxEntries || bytes + size > maxBytes)
-                bytes -= retained.Dequeue().Bytes;
+            {
+                var old = retained.Dequeue();
+                bytes -= old.Bytes;
+                Evicted(old, position - retained.Count);
+            }
             var entry = new Entry(update.SessionId, update.OwnerSessionId, update.History,
                 update.ForegroundInterval, json, (int)size) { RestrictsInput = restrictsInput };
             retained.Enqueue(entry);

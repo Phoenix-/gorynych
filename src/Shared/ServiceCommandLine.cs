@@ -112,6 +112,7 @@ internal sealed class CommandLine
                 choice.AcceptOnlyFromAmong(accepted); option = choice;
                 break;
             case "--env":
+            case "--native-test-root":
                 option = new Option<string[]>(name) { Arity = ArgumentArity.OneOrMore, AllowMultipleArgumentsPerToken = false, CustomParser = r => r.Tokens.Select(t => t.Value).ToArray() };
                 break;
             default:
@@ -122,7 +123,10 @@ internal sealed class CommandLine
         if (name.StartsWith("--native-test-", StringComparison.Ordinal)) option.Hidden = true;
         option.Validators.Add(r =>
         {
-            if (name != "--env" && r.IdentifierTokenCount > 1) r.AddError($"{name} may be specified once");
+            if (name is not ("--env" or "--native-test-root") && r.IdentifierTokenCount > 1)
+                r.AddError($"{name} may be specified once");
+            if (name == "--native-test-root" && r.Tokens.Count != r.IdentifierTokenCount)
+                r.AddError("Each --native-test-root requires one session ID.");
             if (r.Tokens.Any(t => t.Value.Length == 0 || t.Value.StartsWith("--", StringComparison.Ordinal))) r.AddError($"{name} requires a value");
         });
         return option;

@@ -1,8 +1,8 @@
 namespace Gorynych.Service;
 
-// Read a single native resume even when it outgrows the live ring. Only the
-// selected opening shares these entry references, only until its last page.
-// The producer never waits for a reader or writes a file.
+// Concurrent openings share one bounded allowance of entry references
+// until their last pages. The producer never waits for a reader or writes
+// a file. Each connection keeps its original shared live ring.
 internal sealed partial class NativeIngress
 {
     internal const int FollowMaxRows = 65536, FollowMaxBytes = 64 << 20;
@@ -25,7 +25,8 @@ internal sealed partial class NativeIngress
     internal void DiscardOpening(Cursor start)
     {
         lock (gate)
-            if (opening?.Start == start) opening = null;
+            if (follows.GetValueOrDefault(start.Root)?.Pending?.Start == start)
+                RemoveFollow(start.Root);
     }
 
     // Only the ordered upstream reader sees this instant. Later live rows
@@ -34,44 +35,77 @@ internal sealed partial class NativeIngress
     {
         lock (gate)
         {
-            if (opening is not { Reply: null } pending || pending.Next != after) return false;
+            if (follows.GetValueOrDefault(after.Root)?.Pending is not { Reply: null } pending ||
+                pending.Next != after) return false;
             pending.Reply = position;
             return true;
         }
     }
 
-    // One explicitly chosen cold root per experimental host. A second
-    // opening invalidates the first instead of borrowing its retained rows.
-    Opening? opening;
+    // A replay marker invalidates only its own root. Once an opening has
+    // completed, retain the position of its last evicted event, including
+    // child events. This lets a quiet tab cross an eviction solely due to
+    // other roots, without granting a general-purpose or input cursor.
+    sealed class FollowState(Cursor start, Entry marker)
+    {
+        internal Opening? Pending = new(start, marker);
+        internal Retake? Completed;
+        internal long Floor = start.Position;
+    }
+
+    readonly Dictionary<string, FollowState> follows = new(StringComparer.Ordinal);
+    int pendingRows;
+    long pendingBytes;
+
+    void RemoveFollow(string root)
+    {
+        if (follows.Remove(root, out var state) && state.Pending is { } pending)
+        {
+            pendingRows -= pending.Rows.Count;
+            pendingBytes -= pending.Bytes;
+        }
+    }
+
+    void Evicted(Entry row, long at)
+    {
+        if (!follows.TryGetValue(row.Owner ?? row.Session, out var state)) return;
+        state.Floor = Math.Max(state.Floor, at);
+        if (state.Completed is { } saved && saved.Start.Position <= at) state.Completed = null;
+    }
+
+    bool OnlyOtherRootsEvicted(Cursor after) =>
+        follows.TryGetValue(after.Root, out var state) && state.Pending is null && after.Position >= state.Floor;
+
     readonly Dictionary<string, TaskCompletionSource<bool>> watches = new(StringComparer.Ordinal);
 
-    // The host can keep the small open response for one selected follow.
+    // The host can keep one small open response per selected follow.
     // Its rows must still be in the ordinary live ring. Never keep a second
     // copy of the transcript, or accept a later state in place of the reply.
     internal sealed record Retake(Cursor Start, long Through, string Answer);
-    Retake? completed;
 
     internal void RememberOpening(Cursor start, string answer)
     {
         if (System.Text.Encoding.UTF8.GetByteCount(answer) > PageBytes) return;
         lock (gate)
-            if (opening is { Accepted: true, Reply: not null, Answer: null } pending &&
+            if (follows.GetValueOrDefault(start.Root)?.Pending is { Accepted: true, Reply: not null, Answer: null } pending &&
                 pending.Start == start && pending.Next == start)
                 pending.Answer = answer;
     }
 
     // The host can advertise this boundary on a returning connection
     // when it still has background work after the prompt ended.
-    internal Cursor? CompletedBoundary()
+    internal Cursor[] CompletedBoundaries()
     {
-        lock (gate) return completed is { } saved ? saved.Start with { Position = saved.Through } : null;
+        lock (gate)
+            return follows.Values.Select(state => state.Completed).OfType<Retake>()
+                .Select(saved => saved.Start with { Position = saved.Through }).ToArray();
     }
 
     internal Retake? RetainedOpening(Cursor input)
     {
         lock (gate)
         {
-            if (completed is not { } saved || saved.Start.Root != input.Root || input.Connection != connection ||
+            if (follows.GetValueOrDefault(input.Root)?.Completed is not { } saved || input.Connection != connection ||
                 input.Position < saved.Through || input.Position > position ||
                 saved.Start.Position <= position - retained.Count || !CoversUnderGate(saved.Start))
                 return null;
@@ -85,27 +119,31 @@ internal sealed partial class NativeIngress
 
     void Changed(Entry? entry)
     {
-        if (completed is { } saved && (entry is null || entry.Json is null && entry.Session == saved.Start.Root ||
-            saved.Start.Position <= position - retained.Count))
-            completed = null;
         if (keys is { } scope && (entry is null || entry.Json is null && entry.Session == scope.Root))
             scope.Revoked = true;
         if (entry is null)
         {
-            opening = null;
+            follows.Clear();
+            pendingBytes = pendingRows = 0;
             foreach (var signal in watches.Values) signal.TrySetResult(true);
             watches.Clear();
             return;
         }
         var root = entry.Owner ?? entry.Session;
         if (watches.Remove(root, out var changed)) changed.TrySetResult(true);
-        if (opening is not { } pending || pending.Next.Root != root) return;
-        if (pending.Reply is not null && entry.Json is not null) return; // Live ring only.
-        if (entry.Json is null || pending.Rows.Count == FollowMaxRows || pending.Bytes + entry.Bytes > FollowMaxBytes)
+        if (entry.Json is null)
         {
-            opening = null;
+            RemoveFollow(root);
             return;
         }
+        if (follows.GetValueOrDefault(root)?.Pending is not { Reply: null } pending) return; // Live ring only.
+        if (pendingRows == FollowMaxRows || pendingBytes + entry.Bytes > FollowMaxBytes)
+        {
+            RemoveFollow(root);
+            return;
+        }
+        pendingRows++;
+        pendingBytes += entry.Bytes;
         pending.Rows.Enqueue((position, entry));
         pending.Bytes += entry.Bytes;
     }
@@ -136,7 +174,7 @@ internal sealed partial class NativeIngress
     {
         long floor = position - retained.Count;
         if (after.Connection != connection || string.IsNullOrWhiteSpace(after.Root) ||
-            after.Position < floor || after.Position > position) return false;
+            after.Position > position || after.Position < floor && !(unchanged && OnlyOtherRootsEvicted(after))) return false;
         if (after.Position == position) return true;
         foreach (var row in retained)
             if (++floor > after.Position && (unchanged || row.Json is null || forInput && row.RestrictsInput) &&
@@ -155,6 +193,8 @@ internal sealed partial class NativeIngress
         Task<bool>? pulse = null;
         lock (gate)
         {
+            var state = follows.GetValueOrDefault(after.Root);
+            var opening = state?.Pending;
             var reply = opening?.Next == after ? opening.Reply : null;
             end = through ?? reply ?? position;
             next = new(connection, after.Root, end);
@@ -183,6 +223,8 @@ internal sealed partial class NativeIngress
                 {
                     if (!Add(item.Position, item.Row)) break;
                     pending.Rows.Dequeue();
+                    pendingRows--;
+                    pendingBytes -= item.Row.Bytes;
                     pending.Bytes -= item.Row.Bytes;
                 }
                 pending.Next = next;
@@ -190,14 +232,15 @@ internal sealed partial class NativeIngress
                 {
                     if (pending.Answer is { } answer && pending.Reply == end &&
                         pending.Start.Position > position - retained.Count)
-                        completed = new(pending.Start, end, answer);
-                    opening = null;
+                        state!.Completed = new(pending.Start, end, answer);
+                    state!.Floor = Math.Max(end, state.Floor);
+                    state.Pending = null;
                 }
             }
             else
             {
                 long at = position - retained.Count;
-                if (at > after.Position) return Gap();
+                if (at > after.Position && !OnlyOtherRootsEvicted(after)) return Gap();
                 foreach (var row in retained)
                 {
                     if (++at > end) break;
