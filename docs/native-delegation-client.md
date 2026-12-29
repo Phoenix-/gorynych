@@ -1,0 +1,101 @@
+# A delegation and a report over two ACP connections (#207)
+
+This probe follows [mail recovery](native-mailbox-recovery.md). It exercises
+two already registered sessions. The fixture provides their parent-child
+relationship, the local endpoints and the decision to delegate. No agent
+is spawned. The fixture acts as the authenticated caller when publishing
+a result and choosing an assignment outcome.
+
+## Delivery
+
+The coordinator uses the existing SQLite mailbox and report store in its
+own directory. The two runtimes only see [ACP v2](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+requests on separate test pipes. The experiment adds no ACP fields or tools.
+
+1. Accept the task and its assignment together. A normal letter permission
+   cannot send a delegation. The [claim](../src/Gorynych.Service/MailboxStore.AcpQueue.cs)
+   checks the enrolled parent and child, assignment ID, generation, revision,
+   open status and unstarted head. It excludes spawns, holds and steering.
+   The text comes from the same formatter as ordinary parent delivery.
+2. Persist the attempt and start the assignment's delivery in one commit.
+   Recheck the queue write identity and assignment on return from SQLite.
+   A replacement coordinator may already have cancelled the assignment.
+   An invalidated claim sends nothing. Its effect remains uncertain after
+   a crash, even in the test where the upstream trace shows zero calls.
+   A cancellation before the claim suppresses the entry directly.
+3. Save the adapter's user ID. Confirm it against the exact addressed
+   envelope, live or on a complete replay. Observation and the assignment's
+   delivery state change together. Assignment status remains independent.
+   Neither an idle update nor the last assistant text proves task completion.
+4. The child explicitly publishes a bounded result for this attempt and
+   input. The [probe](../tests/Gorynych.Tests/NativeAssignmentClient.cs)
+   compares the identity, text and sealed outcome on recovery. It accepts
+   an identical publication. A conflicting publication fails. The report
+   is available to its two participants through the usual paged reader.
+5. The report owner transfers a short reference to the parent queue. The
+   mailbox owns actual notification delivery. The report body stays in the
+   report store. The return input is an ordinary reply referencing the
+   original assignment message. It requires its own current permission.
+6. Only an explicit outcome operation with the matching generation,
+   revision, actor and published report can complete this example.
+   The ordinary assignment and report APIs keep their existing rules.
+
+## Crash between the two stores
+
+[Transfer](../src/Gorynych.Service/ReportStore.AcpQueue.cs) takes the report
+manifest lock before the mailbox lock. The report is pending while the
+mailbox admits a stable request ID derived from the report ID. The
+coordinator reserves the `report-` request namespace for these notices.
+A pending notice cannot be approved as ordinary mail. Once queue admission
+succeeds, the report owner records that the result is retained for reading.
+Only then may the queue sender approve the corresponding notice.
+
+If the second commit fails, transfer reuses the pending entry by ID and
+checks the reverse route, original message and body. A recorded transfer
+cannot enqueue another notice, including after mailbox eviction. A missing
+result, source identity or body provides no authority to send. This is a
+fail-closed experiment with bounded retention. The fixture keeps both
+participants and stores available for the test. It does not implement a
+general retention or orphan cleanup policy.
+
+## Checks
+
+```powershell
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeProcessDelegation|FullyQualifiedName~NativeAssignmentClientTests'
+```
+
+[Process cases](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessDelegation.cs)
+reverse the roles of the scripted Claude and Codex adapters. Both produce
+`input-2` and the same answer. The queue checks the original input on a
+read-only cold opening, then delivers one report notice on the other
+endpoint and checks it after another full restart. The parent reads the
+exact result in five-byte pages. A separate control cancels on either
+side of the claim commit and checks actual adapter requests.
+
+[Store cases](../tests/Gorynych.Tests/NativeAssignmentClientTests.cs)
+cover stale authority, mismatched identities, failed writes and interrupted
+publication. All tooling and admission decisions in the probe are local.
+A real child deciding to publish a report, a live model's consumption,
+and automatic delivery to production agents are outside these tests.
+
+## Exiting inside the coordinator
+
+[Ten cases](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessDelegationCrash.cs)
+start a [separate coordinator](../tests/Gorynych.ReportHostProbe/NativeAssignmentInterrupt.cs)
+beside the test service, adapter host and human observer. Each uses one
+scripted adapter and two local sessions. The coordinator exits inside
+SQLite without unwinding its stores or ACP connection. The observer
+checks the surviving host and the test then replaces the service and host
+and opens both stores anew. Every case has one original task input.
+
+| Coordinator exit | Parent inputs before / after restart | Recovery |
+| --- | --- | --- |
+| Notice queued, transfer pending | 0 / 1 | Finish transfer and authorize the first send |
+| Notice claim committed, no bytes sent | 0 / 0 | Uncertain, one sender notice |
+| Parent input visible, reply write uncommitted | 1 / 0 | Uncertain, one sender notice |
+| Reply ID committed, observation pending | 1 / 0 | Confirm from full replay |
+| Observation committed | 1 / 0 | Preserve the decision |
+
+The same cuts run on both adapters. The service receives no cross-session
+tools or queue data. The report remains readable and the assignment remains
+open in all five cases. The process probe never runs a model.

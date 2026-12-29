@@ -6,6 +6,15 @@ namespace Gorynych.Service;
 // this exact text, including the limits on a peer message's authority.
 internal static class MailboxLetter
 {
+    internal static string FormatDelegation(JsonObject item)
+    {
+        var sender = (string)item["sender"]!;
+        var id = (string)item["id"]!;
+        return $"[Delegation · from parent session_id {sender} · assignment_id {item["assignmentId"]} · message_id {id}]\n{item["text"]}\n\n" +
+            $"{Conductor.DelegationGuidance} {Conductor.ParentAuthority} " +
+            $"Read this assignment with read_assignment (source {((bool?)item["spawnAssignment"] == true ? "spawn" : "delegation")}). {Conductor.OutcomeOnce} End your turn when independent work is exhausted; later messages resume you.";
+    }
+
     internal static string Format(JsonObject item)
     {
         var sender = (string)item["sender"]!;
