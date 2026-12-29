@@ -57,6 +57,26 @@ use the same scripted agent without a GUI. Its [restart tests](../tests/Gorynych
 cover both graceful and abrupt service loss. Only the scripted agent runs
 in the abrupt-stop checks.
 
+## Quick bridge check
+
+After the Release build, run the [standalone check](../research/probes/windows/native_pilot.py)
+from the repository root. It needs Python and the test executables. It
+runs without Zed, a model or the installed service.
+
+```powershell
+python research/probes/windows/native_pilot.py
+```
+
+By default it runs both adapter names against the scripted agent.
+Use `--adapter codex-acp` or `--adapter claude-acp` to run just one.
+Each run creates a new editor profile and starts its generated stdio
+command. The client uses ACP v2 to perform the four-tab exercise below.
+It verifies the selected rows, the read-only response, message IDs and
+texts, a new service PID on the same adapter process, and the destination
+of each resume, prompt and close. A failed check exits with an error.
+The printed directory holds the fixture and the call log. Use the
+manual procedure for editor rendering, focus and keyboard input.
+
 ## Pilot tabs
 
 Use `--pilot` with either adapter name. The fixture supplies the

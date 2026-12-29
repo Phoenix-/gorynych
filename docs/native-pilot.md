@@ -199,6 +199,9 @@ establish what the missing children actually said.
 
 ## Reproduction and limits
 
+For a short exercise with a bridge and a scripted adapter, run
+[the four-tab check](native-gui-integration.md#quick-bridge-check).
+
 Run the [transport and mailbox checks](native-mailbox-client.md#reproduction)
 to exercise the pilot first without a runtime SQLite library, then run
 the separate queue cases. The mailbox uses its own test profile. The

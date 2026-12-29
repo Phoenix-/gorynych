@@ -118,6 +118,15 @@ def prepare(adapter, viewer, two_sessions=False, pilot=False):
     return home, service, pipe
 
 
+def fixture_environment(home):
+    env = dict(os.environ, ZED_STATELESS="1", GORYNYCH_TEST_REQUIRE_ISOLATION="1",
+               GORYNYCH_TEST_NATIVE_FIXTURE=str(home), PATH=str(home) + os.pathsep + os.environ["PATH"])
+    env.pop("GORYNYCH_TEST_NATIVE_RECORDING", None)
+    env.pop("GORYNYCH_TEST_NATIVE_TREE_RECORDING", None)
+    env.pop("GORYNYCH_LIVE", None)
+    return env
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adapter", choices=["claude-acp", "codex-acp"], default="claude-acp")
@@ -144,10 +153,7 @@ def main():
         return
     # A separate user-data directory alone can still reuse an existing
     # editor process. Never send this workspace to the user's running editor.
-    env = dict(os.environ, ZED_STATELESS="1", GORYNYCH_TEST_REQUIRE_ISOLATION="1",
-               GORYNYCH_TEST_NATIVE_FIXTURE=str(home), PATH=str(home) + os.pathsep + os.environ["PATH"])
-    env.pop("GORYNYCH_TEST_NATIVE_RECORDING", None)
-    env.pop("GORYNYCH_TEST_NATIVE_TREE_RECORDING", None)
+    env = fixture_environment(home)
     workspace = home / "workspace"
     titles = "'Amber report' and 'Blue report'" if args.two_sessions else "'same question'"
     if args.pilot:
