@@ -16,6 +16,14 @@ public sealed partial class ClaudeHeadlessTests
 
     static string CatalogFile(string dir) => Path.Combine(dir, "claude", "catalog.json");
 
+    // The destination can be visible during the Windows rename, before
+    // another reader can open it. The adapter logs completion after Save.
+    static Task WaitForCatalogFetchAsync(List<string> log, string what = "startup catalog fetch completed") =>
+        LinkHarness.Until(() =>
+        {
+            lock (log) return log.Any(l => l.Contains("fetched the model catalog", StringComparison.Ordinal));
+        }, what);
+
     static void KeepCatalog(string dir, string text)
     {
         Directory.CreateDirectory(Path.Combine(dir, "claude"));
@@ -100,16 +108,11 @@ public sealed partial class ClaudeHeadlessTests
         await using var conductor = TestDirs.Conductor(dir, new ClaudeAdapter(Options(dir, log, catalogFetchStarted: () => allowFetch.Task)));
         await using var client = await TestClient.ConnectAsync(conductor);
 
-        bool Fetched()
-        {
-            lock (log) return log.Any(l => l.Contains("fetched the model catalog", StringComparison.Ordinal));
-        }
-
         if (fetchBeforeSession)
         {
             allowFetch.SetResult();
             await conductor.Agents["claude"].GetAsync(CancellationToken.None);
-            await LinkHarness.Until(Fetched, "startup catalog fetched before session/new");
+            await WaitForCatalogFetchAsync(log, "startup catalog fetched before session/new");
         }
 
         var first = await NewRawAsync(client, dir);
@@ -125,7 +128,7 @@ public sealed partial class ClaudeHeadlessTests
                 .Select(o => (string)o!["id"]!).ToArray(), "the open session got its selectors without a prompt");
         }
 
-        await LinkHarness.Until(Fetched, "startup catalog fetch completed");
+        await WaitForCatalogFetchAsync(log);
         StringAssert.Contains(File.ReadAllText(CatalogFile(dir)), "claude-fake-2");
         CollectionAssert.AreEquivalent(selectors, Ids((await NewRawAsync(client, dir)).ConfigOptions));
         Assert.AreEqual(0, client.Approvals.Count, "no folder-trust question: the fetch runs in the adapter's own folder");
@@ -187,7 +190,7 @@ public sealed partial class ClaudeHeadlessTests
 
         await NewRawAsync(client, dir);
 
-        await Until(() => File.Exists(CatalogFile(dir)));
+        await WaitForCatalogFetchAsync(log);
         StringAssert.Contains(File.ReadAllText(CatalogFile(dir)), "claude-fake-2");
     }
 
