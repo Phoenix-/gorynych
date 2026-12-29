@@ -569,17 +569,89 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    [DataRow("claude-acp", "new")]
+    [DataRow("codex-acp", "new")]
+    [DataRow("claude-acp", "new-keys")]
+    [DataRow("codex-acp", "new-keys")]
+    [DataRow("claude-acp", PilotMode)]
+    [DataRow("codex-acp", PilotMode)]
+    public async Task NativePilotRejoinKeepsTheAdaptersRestrictionAndRevokesKeys(string name, string mode)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        bool pilot = mode == PilotMode;
+        await using var lab = new NativeSessionLab(name, process: true, pilot: pilot, keys: mode == "new-keys");
+        await using (var original = await lab.Connect(ct))
+        {
+            await lab.Create(original, ct);
+            await lab.Active(1, ct);
+            await LinkHarness.Until(() => lab.Service.VisibleSession(Session), "creation published").WaitAsync(ct);
+            await lab.Emit(DeclareWorker());
+            await lab.Emit(ChildMirror());
+            await lab.Emit(BusyChild());
+            await lab.Emit(FollowRow("""{"sessionUpdate":"session_info_update","_meta":{"gorynych/interactivity":"read-only"}}"""));
+            await LinkHarness.Until(() => lab.Feed.HasBackgroundWork && lab.Feed.NativeViewOnly,
+                "adapter restricted a working session").WaitAsync(ct);
+        }
+
+        await lab.Active(0, ct);
+        await using var reader = await lab.Connect(ct);
+        var result = await FollowLab.Open(reader, ct);
+        await lab.Active(1, ct);
+        Assert.AreEqual("read-only", (string?)result?["_meta"]?["gorynych/interactivity"]);
+        Assert.AreEqual(0, lab.Resumes);
+        await lab.State("idle");
+        await LinkHarness.Until(() => !lab.Feed.HasBackgroundWork, "worker finished").WaitAsync(ct);
+        Task<JsonNode?> Send() => reader.Rpc.SendRequestAsync("session/prompt", Prompt("after the job"), ct);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Send());
+
+        int Updates() => reader.Rows.Count(r => (string?)r["sessionUpdate"] == "session_info_update");
+        var before = Updates();
+        await lab.Emit(FollowRow("""{"sessionUpdate":"session_info_update","_meta":{"gorynych/interactivity":"full"}}"""));
+        await LinkHarness.Until(() => Updates() > before, "adapter allowed input").WaitAsync(ct);
+        var change = reader.Rows.Last(r => (string?)r["sessionUpdate"] == "session_info_update");
+        Assert.AreEqual(pilot ? "full" : "read-only", (string?)change["_meta"]?["gorynych/interactivity"]);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => NativeKeySend(reader, "no-owner", ct));
+        Assert.IsEmpty(lab.Calls);
+        if (pilot)
+        {
+            lab.Answer = async (_, _) =>
+            {
+                await lab.State("idle");
+                return new JsonObject { ["messageId"] = "ordinary" };
+            };
+            Assert.AreEqual("ordinary", (string?)(await Send())?["messageId"]);
+        }
+        else await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Send());
+        Assert.AreEqual(pilot ? 1 : 0, lab.Calls.Count);
+        lab.NoJournal();
+    }
+
+    [TestMethod]
     [DataRow("codex-acp", "idle")]
     [DataRow("claude-acp", "idle")]
     [DataRow("codex-acp", "requires_action")]
     [DataRow("claude-acp", "requires_action")]
     [DataRow("codex-acp", "running")]
     [DataRow("claude-acp", "running")]
-    public async Task NativePermissionOutlivesItsLastReader(string name, string foreground)
+    public Task NativePermissionOutlivesItsLastReader(string name, string foreground) =>
+        PermissionAcrossReaders(name, foreground, pilot: false);
+
+    [TestMethod]
+    [DataRow("codex-acp", "idle")]
+    [DataRow("claude-acp", "idle")]
+    [DataRow("codex-acp", "requires_action")]
+    [DataRow("claude-acp", "requires_action")]
+    [DataRow("codex-acp", "running")]
+    [DataRow("claude-acp", "running")]
+    public Task NativePilotRejoinsAQuestionAfterItsLastReaderLeaves(string name, string foreground) =>
+        PermissionAcrossReaders(name, foreground, pilot: true);
+
+    static async Task PermissionAcrossReaders(string name, string foreground, bool pilot)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = limit.Token;
-        await using var lab = new NativeSessionLab(name, existing: name, process: true);
+        await using var lab = new NativeSessionLab(name, existing: pilot ? null : name, process: true, pilot: pilot);
         var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task<JsonNode?> upstream;
         int copies = 0;
@@ -592,7 +664,12 @@ public sealed partial class ClientV2FaceTests
                 await Task.Delay(Timeout.Infinite, token);
                 return null;
             };
-            await FollowLab.Open(first, ct);
+            if (pilot)
+            {
+                await lab.Create(first, ct);
+                await LinkHarness.Until(() => lab.Service.VisibleSession(Session), "pilot creation published").WaitAsync(ct);
+            }
+            else await FollowLab.Open(first, ct);
             await lab.Active(1, ct);
             if (foreground != "idle") await lab.State("running");
             await lab.Emit(FollowRow("""{"sessionUpdate":"tool_call_update","toolCallId":"review","title":"Review","status":"pending"}"""));
@@ -620,10 +697,11 @@ public sealed partial class ClientV2FaceTests
             return Task.FromResult<JsonNode?>(FollowRow("""{"outcome":{"outcome":"selected","optionId":"no"}}"""));
         };
         await FollowLab.Open(next, ct);
+        Assert.IsFalse(lab.Feed.NativeViewOnly, "A fresh active reader can answer for the published writer.");
         Assert.AreEqual("review", (string?)(await pending.Task.WaitAsync(ct))?["subject"]?["toolCall"]?["toolCallId"]);
         Assert.AreEqual("no", (string?)(await upstream.WaitAsync(ct))?["outcome"]?["optionId"]);
         Assert.AreEqual(2, copies);
-        Assert.AreEqual(1, lab.Resumes);
+        Assert.AreEqual(pilot ? 0 : 1, lab.Resumes);
         Assert.IsEmpty(lab.Calls);
         var snapshot = next.Rows.ToArray();
         int tool = Array.FindIndex(snapshot, r => (string?)r["toolCallId"] == "review");

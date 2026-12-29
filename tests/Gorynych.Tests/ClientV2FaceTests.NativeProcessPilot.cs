@@ -684,6 +684,65 @@ public sealed partial class ClientV2FaceTests
     [DataRow("claude-acp", false)]
     [DataRow("codex-acp", false)]
     [DataRow("claude-acp", true)]
+    public async Task NativeProcessPilotRejoinsAWorkingTabAfterItsLastReaderLeaves(string name, bool created)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        string Marker(string path) => Path.Combine(sample.Home, path);
+        File.WriteAllText(Marker("work.txt"), "background");
+        File.WriteAllText(Marker("hold-work"), "");
+        var service = await lab.StartAsync(PilotMode, ct);
+        string root;
+        try
+        {
+            await using (var original = await lab.ClientAsync(PilotMode, false, ct))
+            {
+                root = created ? await PilotNew(original, lab.Workspace, ct) : sample.First;
+                if (!created) await original.Resume(root, ct);
+                await lab.CheckHostAsync(original, 1, ct);
+                Assert.AreEqual(created ? "input-1" : "input-2", await PilotSend(original, root, ct));
+                await LinkHarness.Until(() => File.Exists(Marker("paused")) &&
+                    original.Rows.Any(r => r["background"] is JsonArray { Count: 2 }),
+                    "work held past the creator's disconnect", 15000).WaitAsync(ct);
+            }
+
+            // The original process, host and stream all survive. A different
+            // client needs a fresh subscription to the published writer.
+            await using var returning = await lab.ClientAsync(PilotMode, true, ct);
+            await lab.CheckHostAsync(returning, 1, ct);
+            var status = await returning.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+            Assert.AreEqual(service, (int)status!["processId"]!);
+            var resume = await returning.Rpc.SendRequestAsync("session/resume", NativeHistoryCase.Request(root), ct);
+            Assert.IsTrue(returning.Rows.Any(r => r["background"] is JsonArray { Count: 2 }));
+            File.WriteAllText(Marker("release"), "");
+            await LinkHarness.Until(() => returning.Rows.Any(r => (string?)r["terminalId"] == "report-term" &&
+                    (int?)r["exitStatus"]?["exitCode"] == 0) &&
+                returning.Rows.Last(r => r["background"] is JsonArray)["background"] is JsonArray { Count: 0 },
+                "background work finished for the new reader", 15000).WaitAsync(ct);
+            File.Delete(Marker("work.txt"));
+            Assert.AreNotEqual("read-only", (string?)resume?["_meta"]?["gorynych/interactivity"]);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => returning.Rpc.SendRequestAsync("session/prompt",
+                Keyed(root, "no-owner", PilotText), ct));
+            Assert.HasCount(1, lab.Calls("session/prompt"));
+            Assert.AreEqual(created ? "input-2" : "input-3", await PilotSend(returning, root, ct));
+            await PilotWait(returning, root, created ? "New sample 5 reply 2" : "Amber reply 3", ct);
+        }
+        finally { File.WriteAllText(Marker("release"), ""); }
+        await lab.StopAsync(false);
+        Assert.HasCount(created ? 1 : 0, lab.Calls("session/new"));
+        Assert.HasCount(created ? 0 : 1, lab.Calls("session/resume"));
+        Assert.HasCount(2, lab.Calls("session/prompt"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+        lab.CheckDisk(PilotText, "no-owner", "report-term");
+    }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", true)]
+    [DataRow("claude-acp", false)]
+    [DataRow("codex-acp", false)]
+    [DataRow("claude-acp", true)]
     public async Task NativeProcessPilotRetakesNeighborsOfABackgroundJob(string name, bool crash)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(80));

@@ -37,6 +37,31 @@ session upstream when the last reader releases it. Closing an active
 writer forwards the cancel and waits for the terminal state. An explicit
 cancel from a writer still reaches the adapter.
 
+## Replacing the last reader
+
+A client can leave without closing the session. A pending question or
+a background job may keep the host and the stream alive. A different
+client must finish its own `session/resume` before it can act. On a
+published pilot writer that reader can answer the pending question.
+It can send ordinary text once work and adapter restrictions allow it.
+The earlier reader contributes no permission to the next one.
+
+The [reconnection tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativePermission.cs)
+disconnect the only reader with a question outstanding in `idle`,
+`running` and `requires_action`. The replacement sees the tool before
+the replay marker and the current state after it. The adapter receives
+one explicit answer. In a separate case the adapter holds a write
+restriction while the reader changes. Even an idle session stays
+read-only until the adapter explicitly permits input. The standalone
+`new` and `new-keys` profiles still retire their original grant. No
+profile restores key authority from a replay.
+
+The [process test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessPilot.cs)
+replaces a direct client with a bridge while a tool and its terminal
+are running. For both an existing and a newly created dialog the next
+client observes the original work finish and can send one more prompt.
+The adapter receives no additional resume or cancel for this handoff.
+
 ## Creating a tab
 
 An empty selection supports starting from scratch. A successful

@@ -104,11 +104,13 @@ internal sealed partial class SessionFeed
         // A disconnect does not finish a turn, answer a permission request
         // or stop background work. Another reader may join this same pump.
         var drain = reader.Active ? reader.Finished.Task : Task.CompletedTask;
-        // A pending replay or an owner with background work may retain
-        // the stream. Neither can extend the last active reader's grant.
+        // A pending replay, question or background job may retain this stream.
+        // Only a published pilot writer lets another active reader continue
+        // with plain input. Key ownership always ends with its last reader.
         if (stream.Created && !stream.Readers.Values.Any(r => r.Active && !r.Client.Rpc.IsClosed))
         {
-            stream.InputRetired = true;
+            if (stream.KeyOpening is not null || NativeSelection?.CanWrite(SessionId) != true)
+                stream.InputRetired = true;
             if (stream.KeyOpening is not null) drain = Task.WhenAll(drain, stream.RevokeKeysUnderGate());
         }
         if (stream.UnusedUnderGate) stream.StopUnderGate(failed: false);
