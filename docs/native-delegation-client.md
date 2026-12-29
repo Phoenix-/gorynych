@@ -77,3 +77,25 @@ cover stale authority, mismatched identities, failed writes and interrupted
 publication. All tooling and admission decisions in the probe are local.
 A real child deciding to publish a report, a live model's consumption,
 and automatic delivery to production agents are outside these tests.
+
+## Exiting inside the coordinator
+
+[Ten cases](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessDelegationCrash.cs)
+start a [separate coordinator](../tests/Gorynych.ReportHostProbe/NativeAssignmentInterrupt.cs)
+beside the test service, adapter host and human observer. Each uses one
+scripted adapter and two local sessions. The coordinator exits inside
+SQLite without unwinding its stores or ACP connection. The observer
+checks the surviving host and the test then replaces the service and host
+and opens both stores anew. Every case has one original task input.
+
+| Coordinator exit | Parent inputs before / after restart | Recovery |
+| --- | --- | --- |
+| Notice queued, transfer pending | 0 / 1 | Finish transfer and authorize the first send |
+| Notice claim committed, no bytes sent | 0 / 0 | Uncertain, one sender notice |
+| Parent input visible, reply write uncommitted | 1 / 0 | Uncertain, one sender notice |
+| Reply ID committed, observation pending | 1 / 0 | Confirm from full replay |
+| Observation committed | 1 / 0 | Preserve the decision |
+
+The same cuts run on both adapters. The service receives no cross-session
+tools or queue data. The report remains readable and the assignment remains
+open in all five cases. The process probe never runs a model.

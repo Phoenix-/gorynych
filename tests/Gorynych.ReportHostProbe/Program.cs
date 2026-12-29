@@ -6,6 +6,12 @@ using Gorynych.Service;
 using Gorynych.Service.Hosts;
 using Gorynych.Tests;
 
+if (args is ["native-assignment-interrupt", .. var delegationArgs])
+{
+    await NativeAssignmentInterrupt.RunAsync(delegationArgs);
+    return;
+}
+
 if (args is ["native-mailbox-interrupt", .. var mailArgs])
 {
     await NativeMailInterrupt.RunAsync(mailArgs);
