@@ -13,6 +13,8 @@ internal sealed class NativeAssignmentClient(MailboxStore store, ReportStore rep
     {
         if (actor != pair.Sender || !pair.LocalTo(actor.Machine))
             throw new UnauthorizedAccessException("Expected the enrolled parent.");
+        if (id.StartsWith("report-", StringComparison.Ordinal))
+            throw new InvalidOperationException("Reserved notice ID.");
         return store.Accept(id, pair.Sender.Participant, pair.Target.Participant, body, delegation: true);
     }
 
@@ -47,7 +49,7 @@ internal sealed class NativeAssignmentClient(MailboxStore store, ReportStore rep
         var identity = ResultOf(attempt);
         if ((string?)store.Find(attempt.Id)!["acpSubmission"]?["messageId"] != nativeId)
             throw new InvalidOperationException("Wrong input for this result.");
-        var reservation = reports.Reserve(identity);
+        var reservation = reports.ReserveAcpReportForTests(identity, () => store.CanPublishAcpReportForTests(attempt));
         var id = reservation.ReportId;
         if (reservation.Status == "reserved")
         {
@@ -72,7 +74,7 @@ internal sealed class NativeAssignmentClient(MailboxStore store, ReportStore rep
     static string Notice(string report) =>
         $"A turn report is available. Use read_report with report_id {report} to read the retained result.";
 
-    internal void QueueNotice(MailboxStore.AcpClaim attempt, string report)
+    internal void ReconcileNotice(MailboxStore.AcpClaim attempt, string report)
     {
         var expected = ResultOf(attempt);
         if (reports.Read(report, expected.Child).Identity != expected)
@@ -82,7 +84,8 @@ internal sealed class NativeAssignmentClient(MailboxStore store, ReportStore rep
             var entry = store.Accept("report-" + report, expected.Child, expected.Parent!, Notice(report), attempt.Id);
             if (entry["started"] is not null || (bool?)entry["delivered"] == true)
                 throw new InvalidOperationException("Notice already dispatched before transfer.");
-        });
+            return (long)entry["sequence"]!;
+        }, sequence => store.SettleAcpNoticeForTests(attempt, report, sequence, pair.Sender.Agent));
     }
 
     internal bool Ready(NativeMailRoute route, string report, JsonObject notice)
@@ -92,9 +95,9 @@ internal sealed class NativeAssignmentClient(MailboxStore store, ReportStore rep
             (string?)notice["replyTo"] is not { } id || store.Find(id) is not { } task ||
             MailboxStore.AcpClaimOf(task) is not { } claim)
             return false;
-        var info = reports.GetReport(report);
-        return info is { Status: "retained", ProducerAck: true, DispositionReason: ReportStore.AcpNoticeForTests } &&
-            info.Identity == ResultOf(claim) && reports.Read(report, info.Identity.Parent!).Identity == info.Identity;
+        var expected = ResultOf(claim);
+        return (long?)notice["sequence"] is { } sequence && reports.OwnsAcpNoticeForTests(report, expected, sequence) &&
+            reports.Read(report, expected.Parent!).Identity == expected;
     }
 
     internal JsonObject Complete(NativeMailAddress actor, MailboxStore.AcpClaim attempt, string report,
