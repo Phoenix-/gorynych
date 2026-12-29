@@ -673,6 +673,9 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
                         feed.RequireReattachedOpen(link.Rpc);
                     }
                     else ServiceLog.Warn($"{Name}: host {hello.HostId} has {s} open, which host {route[s].HostId} has too; it goes on there");
+                if (link.NativeRead && link.Current && !link.ForSession && !rpc.IsClosed &&
+                    report?["_meta"]?[GorynychProtocol.MetaHost]?["nativePilot"] is JsonObject granted)
+                    conductor.RestorePilot(Name, granted);
                 // Started for an open: it is not stopped as empty before the session is opened in it.
                 if (link.ForSession && claimed.Remove(link.Slot)) link.Opening++;
                 arriving.Remove(link.Slot, out arrival);

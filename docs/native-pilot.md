@@ -43,6 +43,24 @@ is pending. Concurrent creation requests can be refused. The profile
 accepts one absolute workspace and an empty MCP server list for each
 new tab. It never gives a new tab ownership of idempotency keys.
 
+## Restarting a service
+
+A bridge repeats the original selection on reconnect. An isolated
+adapter host can remember additional published IDs for that selection
+in memory. It pairs an actual `session/new` response with a confirmation
+from the same conductor connection after writing the response to the
+creator. The private control stays inside the host link. No input,
+key, session history or launch rights are written to service storage.
+
+On reattachment only the same adapter and the same two sets of IDs
+qualify, including the distinction between viewer and writer. The
+host reports the confirmed additions as part of its private inventory.
+The client still reopens each tab and verifies a fresh replay for an
+idle root. Neither a new host nor changing a writer into a viewer
+restores the additions. To open a previous creation after losing both
+processes, select its ID explicitly with the required access. No retry
+is sent to reproduce an earlier input.
+
 The [process tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessPilot.cs)
 use both adapter names with a [scripted ACP agent](../tests/Gorynych.FakeClaude/NativeProcessPilot.cs).
 Two editable roots and a viewer have the same starting question and

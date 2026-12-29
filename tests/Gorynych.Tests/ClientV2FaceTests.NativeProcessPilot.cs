@@ -203,6 +203,123 @@ public sealed partial class ClientV2FaceTests
         lab.CheckDisk(PilotText, "New sample", "Amber reply");
     }
 
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", false)]
+    [DataRow("claude-acp", true)]
+    [DataRow("codex-acp", true)]
+    [DataRow("claude-acp", false)]
+    public async Task NativeProcessPilotReopensCreatedAndSelectedTabs(string name, bool crash)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(80));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        var service = await lab.StartAsync(PilotMode, ct);
+        string created;
+        await using (var user = await lab.ClientAsync(PilotMode, true, ct))
+        {
+            // The very first tab after initialize did not exist in the
+            // bridge arguments. Only the original host knows its origin.
+            created = await PilotNew(user, lab.Workspace, ct);
+            await lab.CheckHostAsync(user, 1, ct);
+            Assert.AreEqual("input-1", await PilotSend(user, created, ct));
+            await PilotWait(user, created, "New sample 5 reply 1", ct);
+            await user.Resume(sample.First, ct);
+            await user.Resume(sample.Watch, ct);
+            string[] roots = [created, sample.First, sample.Watch];
+            int States(string id) => user.Routed.Count(r => r.Address == id &&
+                (string?)r.Update["sessionUpdate"] == "state_update" && (string?)r.Update["state"] == "idle");
+            await LinkHarness.Until(() => roots.All(id => States(id) > 0) &&
+                user.Routed.Any(r => r.Address == created && (string?)r.Update["stopReason"] == "end_turn"),
+                "all three tabs idle").WaitAsync(ct);
+            var prior = roots.ToDictionary(id => id, States);
+            if (crash) await lab.CrashServiceAsync();
+            else await lab.StopAsync(restart: true);
+            await LinkHarness.Until(() => roots.All(id => States(id) > prior[id]),
+                "three pilot tabs on the original host", 25000).WaitAsync(ct);
+            var status = await user.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+            Assert.AreNotEqual(service, (int)status!["processId"]!);
+            await lab.CheckHostAsync(user, 1, ct);
+            await using var observer = await lab.ClientAsync(PilotMode, false, ct);
+            await observer.Resume(created, ct);
+            CollectionAssert.AreEqual(new[] { "New sample 5 reply 1" }, PilotAnswers(observer, created));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(user, sample.Watch, ct));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => observer.Rpc.SendRequestAsync("session/prompt",
+                Keyed(created, "pilot-key", PilotText), ct));
+            Assert.HasCount(1, lab.Calls("session/prompt"));
+            Assert.AreEqual("input-2", await PilotSend(user, created, ct));
+            await PilotWait(observer, created, "New sample 5 reply 2", ct);
+            Assert.AreEqual("input-2", await PilotSend(user, sample.First, ct));
+            await PilotWait(user, sample.First, "Amber reply 2", ct);
+        }
+        await lab.StopReattachedAsync();
+        Assert.HasCount(1, lab.Calls("session/new"));
+        Assert.HasCount(3, lab.Calls("session/prompt"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+        Assert.HasCount(5, lab.Calls("session/resume"));
+        lab.CheckDisk(PilotText, "New sample", "pilot-key");
+    }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", true)]
+    [DataRow("claude-acp", false)]
+    [DataRow("codex-acp", false)]
+    [DataRow("claude-acp", true)]
+    public async Task NativeProcessPilotRequiresItsHostAndSelection(string name, bool replaceHost)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(80));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        string created;
+        await lab.StartAsync(PilotMode, ct);
+        await using (var user = await lab.ClientAsync(PilotMode, false, ct))
+        {
+            created = await PilotNew(user, lab.Workspace, ct);
+            await lab.CheckHostAsync(user, 1, ct);
+            Assert.AreEqual("input-1", await PilotSend(user, created, ct));
+            await PilotWait(user, created, "New sample 5 reply 1", ct);
+        }
+        await lab.StopAsync(restart: !replaceHost);
+        if (!replaceHost)
+        {
+            // Same IDs, different rights. No previous creation may leak.
+            lab.PilotWriters = [sample.First];
+            lab.PilotViewers = [sample.Watch, sample.Second];
+        }
+
+        await lab.StartAsync(PilotMode, ct);
+        await using (var second = await lab.ClientAsync(PilotMode, false, ct))
+        {
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => second.Resume(created, ct));
+            var page = await DiscoveryList(second, null, ct);
+            await lab.CheckHostAsync(second, replaceHost ? 2 : 1, ct);
+            Assert.IsFalse(page.ToJsonString().Contains(created, StringComparison.Ordinal));
+            var status = await second.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+            Assert.IsFalse(status!.ToJsonString().Contains(created, StringComparison.Ordinal), "private host inventory");
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => second.Resume(created, ct));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(second, created, ct));
+            Assert.IsEmpty(lab.Calls("session/resume"));
+        }
+        await lab.StopAsync(restart: false);
+        lab.PilotViewers = [.. lab.PilotViewers, created];
+        await lab.StartAsync(PilotMode, ct);
+        await using (var viewer = await lab.ClientAsync(PilotMode, true, ct))
+        {
+            await viewer.Resume(created, ct);
+            await lab.CheckHostAsync(viewer, replaceHost ? 3 : 2, ct);
+            CollectionAssert.AreEqual(new[] { "New sample 5 reply 1" }, PilotAnswers(viewer, created));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(viewer, created, ct));
+        }
+        await lab.StopAsync(restart: false);
+        Assert.HasCount(1, lab.Calls("session/new"));
+        Assert.HasCount(1, lab.Calls("session/prompt"));
+        Assert.HasCount(1, lab.Calls("session/resume"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+        Assert.IsNull(lab.Calls("session/new").Single()["params"]?["_meta"]?["gorynych/nativeRead"]);
+        lab.CheckDisk(PilotText, "New sample");
+    }
+
     static async Task<string> PilotNew(ProcessReader client, string cwd, CancellationToken ct)
     {
         var result = await client.Rpc.SendRequestAsync("session/new", new JsonObject

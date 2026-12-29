@@ -11,6 +11,21 @@ public sealed partial class Conductor
     // The single-creation profiles never infer key ownership from a resume.
     // The multi-session pilot has a separate publication per created root.
     internal bool NativePilot => NativeProcessForTests && options.NativeDiscoveryForTests is { Pilot: true };
+    internal void RestorePilot(string adapter, JsonObject grants)
+    {
+        if (NativePilot && options.NativeDiscoveryForTests is { } selection && selection.Adapter == adapter)
+            selection.RestorePublished(grants);
+    }
+
+    // A reconnecting bridge can name a tab created on its previous RPC
+    // before any list call. Only wait for an existing host to return.
+    internal async Task AwaitPilotHostAsync(string root, CancellationToken ct)
+    {
+        if (!NativePilot || options.NativeDiscoveryForTests is not { } selection || selection.Contains(root) ||
+            !agents.TryGetValue(selection.Adapter, out var host) || host.OptionsLink is not null) return;
+        await host.AwaitHostOfAsync(new SessionRecord { SessionId = root, Agent = host.Name }, ct);
+    }
+
     volatile string? nativeNewRoot;
     volatile bool nativeCreationPublished;
     bool NativeCreationHidden =>
@@ -58,6 +73,8 @@ public sealed partial class Conductor
             reserved = start;
             if (start.KeyOpening is { } opening)
                 (request.Meta ??= new())[NativeHostRead.Key] = NativeHostRead.Creation(opening, start.Connection, start.Position);
+            else if (pilot is not null)
+                (request.Meta ??= new())[NativeHostRead.Key] = NativeHostRead.PilotCreation(start);
             if (IsStopping(host.Name) || !host.AllowsNativeCreation(link, pilot)) throw NativeHistoryUnavailable();
             var response = await rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(
                 AcpMethods.Agent.SessionNew, request, ct);
@@ -93,8 +110,10 @@ public sealed partial class Conductor
                 // Its ordered request waits for activation on this connection.
                 // Discovering the root from another client needs the completed write.
                 if (pilot is null) nativeNewRoot = id;
-                afterAnswer(() =>
+                afterAnswer(async () =>
                 {
+                    if (pilot is not null && (!feed.HasNativeSubscription(client, link) ||
+                        !await NativeHostRead.PublishPilotAsync(link, id, pilot.Scope))) return;
                     if (feed.HasNativeSubscription(client, link))
                         store.Inspect(id, row =>
                         {
@@ -103,7 +122,6 @@ public sealed partial class Conductor
                             else if (!pilot.PublishCreated(id)) return;
                             AnnounceList(id, host.Name, "added");
                         });
-                    return Task.CompletedTask;
                 });
             }
             return response;

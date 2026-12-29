@@ -27,6 +27,29 @@ internal sealed partial class NativeDiscovery(string adapter, IReadOnlyList<stri
     readonly Lock creationGate = new();
     readonly HashSet<string> unpublished = new(StringComparer.Ordinal);
 
+    // A surviving host may attest creations only for the same selection.
+    // Order on the command line does not matter. The two roles do.
+    internal string Scope { get; } = writers is null ? "" : new JsonArray(Names(viewers), Names(writers ?? [])).ToJsonString();
+    static JsonArray Names(IReadOnlyList<string> values) =>
+        new(values.Order(StringComparer.Ordinal).Select(v => (JsonNode)v).ToArray());
+
+    internal void RestorePublished(JsonObject state)
+    {
+        if (!Pilot || UpdateMetadata.Text(state["scope"]) != Scope ||
+            state["published"] is not JsonArray { Count: > 0 and <= Limit } ids) return;
+        lock (creationGate)
+        {
+            var restored = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var value in ids)
+                if (UpdateMetadata.Text(value) is not { } id || string.IsNullOrWhiteSpace(id) ||
+                    Viewers.Contains(id, StringComparer.Ordinal) || Writers.Contains(id, StringComparer.Ordinal) ||
+                    unpublished.Contains(id) || !restored.Add(id)) return;
+            restored.ExceptWith(roots);
+            if (roots.Length + unpublished.Count + restored.Count <= Limit)
+                roots = [.. roots, .. restored];
+        }
+    }
+
     internal bool HasRoom
     {
         get { lock (creationGate) return Pilot && roots.Length + unpublished.Count < Limit; }

@@ -293,6 +293,8 @@ internal sealed class ClientConnection
             }
             return IsV2 ? InitializeV2() : AcpJson.ToNode(Initialize());
         }
+        if (conductor.NativePilot && IsV2 && request.Method == AcpMethods.Agent.SessionResume)
+            await conductor.AwaitPilotHostAsync(RequireSession(request), ct);
         if (conductor.NativeProcessForTests && !NativeRequestAllowed(request)) throw Conductor.NativeHistoryUnavailable();
         if (PeerMachine is not null && request.Method == "_gorynych/peer/sessions") return conductor.PeerSessions(request.Params);
         if (PeerMachine is not null && request.Method is "_gorynych/peer/send" or "_gorynych/peer/hold_notice") return await conductor.ReceiveMachineMessageAsync(PeerMachine, request, ct);

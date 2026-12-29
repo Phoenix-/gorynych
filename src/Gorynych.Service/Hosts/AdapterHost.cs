@@ -90,7 +90,7 @@ public sealed class AdapterHostOptions
 /// With no conductor for a while it exits: at once when idle after <see cref="AdapterHostOptions.OrphanIdle"/>,
 /// else after <see cref="AdapterHostOptions.OrphanBusy"/>, cancelling what still runs.
 /// </summary>
-public sealed class AdapterHost
+public sealed partial class AdapterHost
 {
     static readonly JsonSerializerOptions Wire = AcpJson.TextOptions;
 
@@ -507,7 +507,8 @@ public sealed class AdapterHost
                 break;
             case AcpMethods.Agent.SessionNew when Text(result?["sessionId"]) is { } created:
                 unloaded.Remove(created);
-                live.Add(created);
+                if (live.Add(created)) NotePilotResult(request, created);
+                else if (request.Pilot is not null) break;
                 nativeWorkspaces.Remove(created);
                 Configuration(created).Capture(result);
                 break;
@@ -523,6 +524,7 @@ public sealed class AdapterHost
                 }
                 unloaded.Remove(opened);
                 live.Add(opened);
+                request.Connection.PilotCreations.Remove(opened);
                 if (request.FollowWorkspace is { } cwd) nativeWorkspaces[opened] = cwd;
                 else nativeWorkspaces.Remove(opened);
                 Configuration(opened).Capture(result);
@@ -543,6 +545,7 @@ public sealed class AdapterHost
                 break;
             case AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete when request.SessionId is { } closed:
                 unloaded.Remove(closed);
+                request.Connection.PilotCreations.Remove(closed);
                 nativeWorkspaces.Remove(closed);
                 if (live.Remove(closed) && request.Unload is { } saved && response.ContainsKey("result") &&
                     response["error"] is null) unloaded[closed] = saved;
@@ -1450,6 +1453,10 @@ public sealed class AdapterHost
                                     UpstreamV2Projection.ReportsPromptAcceptance(initialize?["_meta"]))
                                     reply = NativeHostRead.NewBoundary(ingress, connection.Lost.Token);
                         }
+                        else if (read.Count == 2 && Text(read["publishPilot"]) is { } scope && root is not null)
+                        {
+                            if (PublishPilot(connection, root, scope, ingress)) reply = NativeHostRead.PilotPublished();
+                        }
                         else if (beforeNew) reply = NativeHostRead.NewBoundary(ingress);
                         else if (read.ContainsKey("retakeBackground"))
                         {
@@ -1584,6 +1591,7 @@ public sealed class AdapterHost
                 {
                 Connection = connection, ConductorId = id.DeepClone(), Method = method, SessionId = sessionId, IdleAdmission = idleAdmission,
                 Unload = unload,
+                Pilot = options.Ingress is not null && method == AcpMethods.Agent.SessionNew ? TakePilotStart(@params) : null,
                 ReceiptOnly = receiptOnly,
                 ViewerClose = viewerClose,
                 FollowWorkspace = options.Ingress is not null &&
@@ -1877,6 +1885,7 @@ public sealed class AdapterHost
                 if (!buffered.Contains(id) && dropped.GetValueOrDefault(id) == saved.Through)
                     checks[id] = new JsonObject { ["through"] = saved.Through, ["sha256"] = saved.Digest };
             var host = new JsonObject { ["unloaded"] = checks };
+            ReportPilot(host);
             if (nativeWorkspaces.Count != 0)
             {
                 var folders = new JsonObject();
@@ -2149,6 +2158,7 @@ public sealed class AdapterHost
         // Its lifetime says nothing about the foreground turn.
         public bool ReceiptOnly { get; init; }
         public bool ViewerClose { get; init; }
+        public PilotStart? Pilot { get; init; }
         public string? FollowWorkspace { get; init; }
         public NativeIngress.Cursor? NativeInput { get; init; }
         public bool ExpectsTerminal => Method == AcpMethods.Agent.SessionPrompt && !ReceiptOnly;
@@ -2209,6 +2219,7 @@ public sealed class AdapterHost
         public long NextAsk;
         public bool AcceptsIdle;
         public bool WantsShadow;
+        public readonly Dictionary<string, PilotStart> PilotCreations = new(StringComparer.Ordinal);
         public readonly Dictionary<string, NativeIngress.Cursor> ReturnedBackgrounds = new(StringComparer.Ordinal);
         public bool AcceptsClaudeObservation;
         public long ClaudeObservationEpoch;
