@@ -70,6 +70,33 @@ dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedNa
   The captures test message representation only. No queue entry is created
   for a recorded conversation and no model runs.
 
+## A question and a reply across two runtimes
+
+[Four process cases](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessMailboxRoundTrip.cs)
+use two scripted adapters, each on its own pipe with one created session,
+and one mailbox in a separate directory. The test plays the role of both
+senders. It repeats the same body in both directions. After the first input
+is observed, the coordinator reopens its queue and resolves the return
+address using the original mailbox ID. The ACP submission key and adapter
+message ID do not resolve that address. The visible reply header contains
+the original mailbox ID. The submission key stays out of the text.
+
+The test stops both runtimes after accepting the reply. In one case per
+direction it also sent the reply and stored its ACP response ID before
+shutdown. A new read-only service and a fresh adapter then replay the
+original sender's session to two clients. That replay can confirm the
+stored insertion. In the other case the reply is still queued without a
+claim. Both readers see an empty history and the queue keeps the letter.
+Recovery sends no prompts. The four cases ran on Windows with both a
+managed service lacking `e_sqlite3.dll` and a Native AOT service. In each
+run the adapter traces and the independent SQLite queue agreed on six
+insertions and two replies still waiting for a writer.
+
+Run the four cases with `--filter FullyQualifiedName~NativeProcessMailboxRoutesAReply`.
+The fixture controls both local addresses. It exercises queue routing and
+ACP transport without giving the service a peer tool or testing a model's
+decision to respond.
+
 ## Recorded boundaries
 
 The Windows managed and Native AOT runs used the same two earlier test
