@@ -57,6 +57,35 @@ readers share one source. A successful response to an unkeyed prompt carries
 the ID returned by the adapter. The bridge never resends an ambiguous unkeyed
 call.
 
+## Disconnect and idle unload
+
+A reader disconnect does not cancel the user's work. An unkeyed prompt
+can return its ID before the first `running` update. When the last client
+leaves in this interval, the runtime continues following the dispatched
+turn. Once the host reports its end, the service reads through that
+boundary and releases the stream if no work remains.
+
+For an unattended, verified idle session the service keeps the host link,
+route epoch and last read position. The idle timer and generation sweep
+can use that position once. The existing conditional close checks it
+under the adapter writer. An intervening row for this root or one of its
+children, a gap, a replaced opening or a host without the guard prevents
+automatic close. An unrelated root can advance without blocking it.
+A generation change cannot evict an active reader or stop a shared host.
+
+A dispatched input with an uncertain outcome leaves no automatic close
+permission on that opening. A key response alone also cannot prove that
+the turn ended. If the last reader leaves before a keyed input and its
+terminal are visible, the host may remain loaded. An ID is never inferred
+from text. An explicit close keeps the [client rules](native-gui-integration.md#closing-a-viewer).
+
+The [timer tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeIdle.cs)
+use a manual clock and change the stream between the service decision and
+the host write. Set `GORYNYCH_TEST_NATIVE_IDLE=1` for the
+[real deadline test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessIdle.cs).
+It uses isolated scripted processes, waits for the default ten minutes,
+then reopens each conversation and checks the IDs and adapter call counts.
+
 ## Storage and reconnection
 
 In this profile the service and adapter host can start with no SQLite
@@ -76,6 +105,16 @@ A pre-existing service catalog, even an orphaned SQLite sidecar, vetoes
 a legacy journal, trim marker or prompt receipt by name. Absence of these
 files cannot authorize a retry. The exact creation and active reader on
 the same link are still required.
+
+In either creation profile discovery stays empty until the creator's
+response is written and its reader activates. A list before that point
+does not call the adapter. The service withholds the list notification
+and omits the root from status, including a surviving host's session list.
+An upstream creation rejected by the local legacy checks or an aborted
+response leaves no conversation available for discovery. Tests hold the reply both
+before and during the write and verify that the second client only joins
+after successful activation. The creator can still send immediately
+after the response delimiter under the existing RPC ordering check.
 
 For idle sessions, discovery uses `session/list` scoped to the requested
 workspace. The service stops paging on the selected root, discards other
@@ -100,6 +139,11 @@ refuse the resume without starting a competing load.
 leave deliberately unusable service stores in the isolated directory. Both
 clients recover the same IDs after a service restart and a fresh host.
 The tests count actual adapter calls and check the old files byte for byte.
+On Windows a separate managed copy without `e_sqlite3.dll` also passed
+18 process cases covering creation, continuation, permissions and
+background work. The SQLite smoke control on that copy failed to load
+the missing library. The normal win-x64 Native AOT build keeps its
+statically linked SQLite for ordinary service use.
 [Active restart tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessRetake.cs)
 also list while a question or job is outstanding and count exactly one
 initial upstream list and resume across the restarts.

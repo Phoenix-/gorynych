@@ -11,6 +11,15 @@ public sealed partial class Conductor
     // One opt-in creation in an isolated conductor. Neither a catalog row
     // nor a later resume grants write access. No key ownership is inferred.
     volatile string? nativeNewRoot;
+    volatile bool nativeCreationPublished;
+    bool NativeCreationHidden =>
+        NativeProcessForTests && options.NativeNewAdapterForTests is not null && !nativeCreationPublished;
+
+    // Apply the same selection to unsolicited list changes and diagnostics.
+    // A surviving host may still know roots outside this process's scope.
+    internal bool VisibleSession(string root) =>
+        !NativeProcessForTests || !NativeCreationHidden && SelectedNativeRoot(root);
+
     volatile JsonRpcConnection? openingNative;
     int nativeNewStarted;
 
@@ -51,7 +60,9 @@ public sealed partial class Conductor
             if (string.IsNullOrWhiteSpace(id) || removed.ContainsKey(id) || feeds.ContainsKey(id) ||
                 store.Get(id) is not null || !host.IsSoleOpening(link)) throw NativeHistoryUnavailable();
 
-            nativeNewRoot = id;
+            // The embedded test needs the ID to select the native feed.
+            // In the isolated process every feed is already native.
+            if (!NativeProcessForTests) nativeNewRoot = id;
             var feed = Feed(id);
             if (!feed.NativeHistoryOnly || OldCatalog() || keys && SessionStorage.HasLegacyInputFilesForTests(JournalPath(id)) ||
                 !host.MarkLiveFromOpen(id, rpc)) throw NativeHistoryUnavailable();
@@ -63,6 +74,24 @@ public sealed partial class Conductor
             await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer, options.ReplayNativeWorkForTests,
                 ReadOnlyOf(response.Meta));
             if (options.Answering is { } hold) await hold(id);
+            if (NativeProcessForTests)
+            {
+                // The creator may send immediately after the response delimiter.
+                // Its ordered request waits for activation on this connection.
+                // Discovering the root from another client needs the completed write.
+                nativeNewRoot = id;
+                afterAnswer(() =>
+                {
+                    if (feed.HasNativeSubscription(client, link))
+                        store.Inspect(id, row =>
+                        {
+                            if (row is not { Listed: true } || row.Agent != host.Name) return;
+                            nativeCreationPublished = true;
+                            AnnounceList(id, host.Name, "added");
+                        });
+                    return Task.CompletedTask;
+                });
+            }
             return response;
         }
         catch
@@ -117,6 +146,7 @@ public sealed partial class Conductor
         };
         bool Withdrawn() => cancelled() || Draining || feed.NativeViewOnly || feed.ActiveNativeReader(client) != sender;
         var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool completed = false;
         await feed.TurnGate.WaitAsync(ct);
         try
         {
@@ -136,10 +166,12 @@ public sealed partial class Conductor
             }
             finally { feed.ForwardGate.Release(); }
             await turn;
+            if (NativeProcessForTests) await sender.ReadUnattendedEndAsync();
+            completed = true;
         }
         finally
         {
-            feed.PendingAdapterPrompt = null;
+            sender.EndPrompt(insertion.ForwardedForAcceptance && !completed);
             feed.TurnGate.Release();
             ended.TrySetResult();
         }

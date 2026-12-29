@@ -1067,6 +1067,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         {
             string[] sessions;
             lock (linksGate) sessions = [.. link.Sessions];
+            if (conductor.NativeProcessForTests) sessions = Array.FindAll(sessions, conductor.VisibleSession);
             var row = new JsonObject
             {
                 ["hostId"] = link.HostId, ["slot"] = link.Slot, ["current"] = link.Current, ["forSession"] = link.ForSession,
@@ -1079,7 +1080,9 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             {
                 var held = new JsonObject();
                 foreach (var s in sessions) held[s] = why?.Invoke(link, s) ?? "it moves at the next look";
-                foreach (var s in PinnedTo(link)) held[s] = "its close failed there: it opens there again at its next use, and moves once a close succeeds or that host has exited";
+                foreach (var s in PinnedTo(link))
+                    if (conductor.VisibleSession(s))
+                        held[s] = "its close failed there: it opens there again at its next use, and moves once a close succeeds or that host has exited";
                 row["waiting"] = held;
             }
             hosts.Add((JsonNode)row);

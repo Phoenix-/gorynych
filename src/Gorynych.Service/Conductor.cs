@@ -698,6 +698,9 @@ public sealed partial class Conductor : IAsyncDisposable
         if (host.RouteOf(sessionId) is not { Current: false } stale) return Move.Done;
         var feed = Feed(sessionId);
         if (!OpensElsewhere(stale, feed)) return Move.Stay;
+        // A generation change gives no authority to cancel an active
+        // native reader, its question, or another root in the host.
+        if (NativeProcessForTests && (!stale.CanClose || feed.Users != 0 || feed.Clients().Length != 0)) return Move.Stay;
         if (!stale.CanClose) return await TryStopWholeAsync(host, stale, holdingTurn ? sessionId : null);
         await feed.LifeGate.WaitAsync(ct);
         var turnTaken = false;
@@ -711,7 +714,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             if (feed.AgentTurnRunning || feed.Asking > 0)
             {
-                if (!holdingTurn && host.Name == "claude-acp" && feed.AgentTurnRunning && feed.Asking == 0 && feed.PendingRequests == 0 && !feed.HasBackgroundWork &&
+                if (!NativeProcessForTests && !holdingTurn && host.Name == "claude-acp" && feed.AgentTurnRunning && feed.Asking == 0 && feed.PendingRequests == 0 && !feed.HasBackgroundWork &&
                     feed.Adopted is null && feed.PromptsInProgress().Length == 0 &&
                     options.Time.GetUtcNow() - feed.LastActivity >= StaleAgentTurnQuiet && feed.RequestStaleTurnStop())
                 {
@@ -733,7 +736,9 @@ public sealed partial class Conductor : IAsyncDisposable
                 if (options.Time.GetUtcNow() - feed.LastCleanupActivity < options.CleanupQuietPeriod) return Move.Stay;
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(MoveCloseTimeout);
-                if (await CloseInAgentAsync(host, on.Rpc, sessionId, ct, timeout.Token))
+                NativeIngress.Cursor? position = null;
+                if (NativeProcessForTests && (position = feed.TakeIdleNativePosition(on)) is null) return Move.Stay;
+                if (await CloseInAgentAsync(host, on.Rpc, sessionId, ct, timeout.Token, guardedAt: position))
                 {
                     if (host.Name == "claude-acp") feed.ClaudeMoveClosedAt = options.Time.GetTimestamp();
                     ServiceLog.Info($"{host.Name} {sessionId}: moved off host {on.HostId} ({on.Generation?.ToString() ?? "an earlier version"}); " +
@@ -2631,6 +2636,11 @@ public sealed partial class Conductor : IAsyncDisposable
         var includeArchived = request.Meta?[GorynychProtocol.MetaIncludeArchived] is JsonValue all && all.TryGetValue<bool>(out var include) && include;
         if (v2 && request.Cwd is not null && !Path.IsPathFullyQualified(request.Cwd))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "session/list cwd must be absolute.");
+        if (NativeCreationHidden)
+        {
+            _ = DecodeCursor(request.Cursor);
+            return new ListSessionsResponse { Sessions = [] };
+        }
         if (options.NativeDiscoveryForTests is { } discovery)
             return await ListNativePageAsync(discovery, request, agentScope, ct);
         var found = new Dictionary<string, SessionInfo>(StringComparer.Ordinal);
@@ -3392,6 +3402,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <summary>Resolves a session ID the client names, refreshing from the agents if needed.</summary>
     internal async Task<SessionRecord> FindAsync(string sessionId, CancellationToken ct)
     {
+        if (NativeCreationHidden) throw NativeHistoryUnavailable();
         if (options.NativeDiscoveryForTests is { } discovery)
             return await FindNativeRootAsync(discovery, sessionId, ct);
         var known = store.Get(sessionId);
@@ -5352,7 +5363,7 @@ public sealed partial class Conductor : IAsyncDisposable
             // Only negotiated ACP v2 promises that native close stops independent background work.
             var stopsBackground = canClose && host!.IsUpstreamV2(route!.Rpc);
             if (feed.HasBackgroundWork && !stopsBackground) throw BackgroundCloseUnavailable();
-            if (canClose && !await CloseInAgentAsync(host!, route!.Rpc, sessionId, ct, deadline.Token, viewer: viewer))
+            if (canClose && !await CloseInAgentAsync(host!, route!.Rpc, sessionId, ct, deadline.Token, guardedAt: viewer))
                 throw new JsonRpcException(JsonRpcException.InternalError, "The agent could not close the native session.");
             if (stopsBackground) feed.ReleaseBackground();
             else if (feed.HasBackgroundWork) throw BackgroundCloseUnavailable();
@@ -5741,10 +5752,10 @@ public sealed partial class Conductor : IAsyncDisposable
     /// leaves the original route active and the reader attached.
     /// </summary>
     async Task<bool> CloseInAgentAsync(AgentHost host, JsonRpcConnection rpc, string sessionId, CancellationToken ct,
-        CancellationToken deadline = default, SessionFeed? idle = null, NativeIngress.Cursor? viewer = null)
+        CancellationToken deadline = default, SessionFeed? idle = null, NativeIngress.Cursor? guardedAt = null)
     {
-        if (host.RouteOf(sessionId) is not { } on) return viewer is null;
-        if (viewer is not null && (on.Rpc != rpc || !on.CanClose || !on.NativeRead)) return false;
+        if (host.RouteOf(sessionId) is not { } on) return guardedAt is null;
+        if (guardedAt is not null && (on.Rpc != rpc || !on.CanClose || !on.NativeRead)) return false;
         rpc = on.Rpc;
         try
         {
@@ -5760,10 +5771,10 @@ public sealed partial class Conductor : IAsyncDisposable
                     owner == hostId && through > 0 && idle.Journal.UnloadDigest() is { } digest)
                     request["_meta"] = new JsonObject { [GorynychProtocol.MetaHost] = new JsonObject
                         { ["through"] = through, ["sha256"] = digest } };
-                if (viewer is { } cursor)
+                if (guardedAt is { } cursor)
                     request["_meta"] = new JsonObject { [NativeHostRead.Key] = NativeHostRead.PromptCursor(cursor) };
                 var response = await rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, request, both.Token);
-                if (viewer is not null && NativeHostRead.CloseRefused(response)) return false;
+                if (guardedAt is not null && NativeHostRead.CloseRefused(response)) return false;
             }
             else await rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = sessionId });
         }
@@ -5780,7 +5791,7 @@ public sealed partial class Conductor : IAsyncDisposable
             host.Pin(sessionId, on);
             return false;
         }
-        host.MarkClosed(sessionId, viewer is null ? null : rpc);
+        host.MarkClosed(sessionId, guardedAt is null ? null : rpc);
         return true;
     }
 
@@ -6947,8 +6958,10 @@ public sealed partial class Conductor : IAsyncDisposable
         if (feeds.TryGetValue(sessionId, out var feed) && feed.HasBackgroundWork) return;
         if (store.Get(sessionId) is not { } record || !agents.TryGetValue(record.Agent, out var host)) return;
         if (host.RouteOf(sessionId) is not { CanClose: true } on) return;
-        await CloseInAgentAsync(host, on.Rpc, sessionId, cleanupStop.Token, idle: feed);
-        ServiceLog.Info($"{record.Agent} {sessionId}: unloaded from its agent, {why(host)}");
+        NativeIngress.Cursor? position = null;
+        if (NativeProcessForTests && (position = feed?.TakeIdleNativePosition(on)) is null) return;
+        if (await CloseInAgentAsync(host, on.Rpc, sessionId, cleanupStop.Token, idle: feed, guardedAt: position))
+            ServiceLog.Info($"{record.Agent} {sessionId}: unloaded from its agent, {why(host)}");
     }
 
     /// <summary>The line before a spawned session's task: the words that follow are the parent's.</summary>
@@ -7118,6 +7131,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <param name="activity">Counts for <see cref="AnnounceActivity"/>'s interval; a change that is not about the session's work does not.</param>
     void AnnounceList(string sessionId, string agent, string change, bool activity = true)
     {
+        if (!VisibleSession(sessionId)) return;
         coordination?.Machines.LocalChanged();
         if (change == "removed") lastUpdateNotice.TryRemove(sessionId, out _);
         else if (activity) lastUpdateNotice[sessionId] = options.Time.GetTimestamp(); // "added" is news enough for the interval
@@ -7580,8 +7594,8 @@ public sealed partial class Conductor : IAsyncDisposable
         ["dataDirectory"] = options.DataDirectory,
         ["dataFolderOpen"] = options.DataFolderOpen,
         ["clients"] = clients.Count,
-        ["sessions"] = store.All().Count,
-        ["pendingRequests"] = feeds.Values.Sum(f => f.PendingRequests),
+        ["sessions"] = NativeProcessForTests ? store.All().Count(r => VisibleSession(r.SessionId)) : store.All().Count,
+        ["pendingRequests"] = feeds.Values.Sum(f => VisibleSession(f.SessionId) ? f.PendingRequests : 0),
         ["restarting"] = draining,
         ["hosts"] = options.Hosts is not null,
         ["build"] = HostGeneration.ThisBuild,
@@ -7603,13 +7617,13 @@ public sealed partial class Conductor : IAsyncDisposable
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var feed in feeds.Values)
         {
-            if (feed.Retired || store.Get(feed.SessionId) is not { Deleted: false } record) continue;
+            if (feed.Retired || !VisibleSession(feed.SessionId) || store.Get(feed.SessionId) is not { Deleted: false } record) continue;
             seen.Add(record.SessionId);
             rows.Add((record.SessionId, SessionRow(record, feed)));
         }
         foreach (var record in store.All())
         {
-            if (record.Deleted || seen.Contains(record.SessionId)) continue;
+            if (record.Deleted || !VisibleSession(record.SessionId) || seen.Contains(record.SessionId)) continue;
             if (record.HostOf is null && record.HostPrompts is not { Count: > 0 }) continue;
             rows.Add((record.SessionId, new JsonObject
             {

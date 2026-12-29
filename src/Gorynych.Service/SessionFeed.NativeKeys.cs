@@ -26,6 +26,9 @@ internal sealed partial class SessionFeed
     {
         lock (clientsGate)
         {
+            // Once admitted, a missing answer cannot establish that the
+            // adapter did nothing. Do not unload this opening on old idle.
+            if (id is null) stream.UncertainInput = true;
             if (stream.CurrentUnderGate && !stream.KeyWrites!.Finish(id))
                 stream.StopUnderGate(failed: true);
             else stream.SignalUnderGate();
