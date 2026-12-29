@@ -24,6 +24,7 @@ public sealed partial class ClientV2FaceTests
         internal Action<JsonObject, JsonObject>? Creating;
         internal Func<Task>? History, AfterReplayAnswer;
         internal JsonObject? ResumeMeta;
+        internal bool Steer;
         internal Func<int, CancellationToken, Task<JsonNode?>>? Answer;
         internal int New, Resumes;
         internal AgentHost Host => Service.Agent(Name);
@@ -42,7 +43,14 @@ public sealed partial class ClientV2FaceTests
                 Source = peer.Rpc;
                 switch (req.Method)
                 {
-                    case "initialize": return AdapterReceiptInit();
+                    case "initialize":
+                        var init = AdapterReceiptInit()!;
+                        if (Steer && (bool?)req.Params?["capabilities"]?["_meta"]?[SteeringId] == true)
+                            init["_meta"] = new JsonObject
+                            {
+                                ["steering"] = new JsonObject { ["supported"] = true }, [SteeringId] = true,
+                            };
+                        return init;
                     case "session/list" when pilot:
                         return new JsonObject { ["sessions"] = new JsonArray(new JsonObject
                         {

@@ -80,7 +80,7 @@ async def exercise(bridge, workspace, restart, empty, steer=False):
                 "Editor connection did not negotiate a steering echo.")
         amber = roots["Amber"]
         start = len(updates[amber])
-        await request("session/prompt", dict(sessionId=amber, prompt=[dict(type="text", text="start 207")]))
+        initial = await request("session/prompt", dict(sessionId=amber, prompt=[dict(type="text", text="start 207")]))
         await wait_until(lambda: any(u.get("state") == "running" for u in updates[amber][start:]))
         change = dict(prompt=[dict(type="text", text="update 207")],
                       _meta={"steering": {"idleBehavior": "promptRequired"}, "gorynych/promptId": "edit-207"})
@@ -92,13 +92,20 @@ async def exercise(bridge, workspace, restart, empty, steer=False):
         await wait_until(lambda: any(u.get("stopReason") == "end_turn" for u in updates[amber][start:]))
         live = [u for u in updates[amber][start:] if u["sessionUpdate"] in
                 ("user_message", "user_message_chunk", "agent_message")]
-        require(len(live) == 3 and live[0]["content"][0]["text"] == "start 207", "Unexpected turn.")
+        require(len(live) == 3 and live[0]["messageId"] == initial["messageId"] == "input-2"
+                and live[0]["content"][0]["text"] == "start 207", "Unexpected turn.")
         body = live[1]["content"]
         key = live[1]["messageId"]
         require(key and key != live[0]["messageId"] and (body[0] if isinstance(body, list) else body)["text"] == "update 207"
                 and live[2]["content"][0]["text"] == f"received {key}", "Wrong echo or answer.")
+        require(all(not set(u.get("_meta") or {}).intersection(
+            ("gorynych/promptId", "gorynych/steered", "gorynych/steeringMessageId")) for u in live),
+            "The adapter supplied private correlation metadata to the editor.")
         for root in roots.values():
             await request("session/close", dict(sessionId=root))
+        require(set(updates) == set(expected) and all(history(root) == expected[root] and
+                not any(u["sessionUpdate"] == "user_message_chunk" for u in updates[root])
+                for root in roots.values() if root != amber), "A different tab received input.")
         return roots, existing, ()
 
     sample = "same pilot input"

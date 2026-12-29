@@ -47,11 +47,31 @@ def check_steer(home: Path):
     """Check only the isolated adapter records. Rendering requires a separate observation."""
     catalog = json.loads((home / "pilot.json").read_text(encoding="utf-8-sig"))
     require([s["title"] for s in catalog] == ["Amber", "Blue", "Locked", "Outside"], "Unexpected catalog.")
-    root = catalog[0]["sessionId"]
-    require(root and (home / "await-cancel").read_text(encoding="utf-8-sig") == root, "Wrong active root.")
+    ids = [s["sessionId"] for s in catalog]
+    require(all(isinstance(i, str) and i for i in ids) and len(set(ids)) == len(ids), "Invalid fixture addresses.")
+    root = ids[0]
+    require(all((home / path).read_text(encoding="utf-8-sig") == root for path in ("await-cancel", "root.txt")),
+            "Wrong active root.")
     calls = rows(home / "calls.jsonl")
-    require(len({c["pid"] for c in calls}) == 1 and calls[0]["method"] == "initialize", "Unexpected adapter.")
-    operations = [c for c in calls[1:] if c["method"] not in ("session/list", "session/resume", "session/close")]
+    require(calls and len({c["pid"] for c in calls}) == 1 and calls[0]["method"] == "initialize" and
+            calls[0]["params"]["protocolVersion"] == 2, "Unexpected adapter.")
+    opened, closed, operations = set(), set(), []
+    for call in calls[1:]:
+        method, params = call["method"], call["params"]
+        if method == "session/list":
+            continue
+        address = params["sessionId"]
+        if method == "session/resume":
+            require(address in ids[:3] and address not in opened and params["replayFrom"] == {"type": "start"}
+                    and params["cwd"] == catalog[0]["cwd"] and not params.get("mcpServers")
+                    and not params.get("additionalDirectories"), "Unexpected resume.")
+            opened.add(address)
+        else:
+            require(address in opened and address not in closed, "Operation outside the active opening.")
+            if method == "session/close":
+                closed.add(address)
+            else:
+                operations.append(call)
     require([c["method"] for c in operations] == ["session/prompt", "_session/steering"], "Unexpected input calls.")
     for call, text in zip(operations, ["start 207", "update 207"]):
         params = call["params"]
@@ -61,15 +81,23 @@ def check_steer(home: Path):
             "Unexpected adapter metadata.")
     history = rows(home / "pilot-events.jsonl")
     require(len(history) == 11 and all(h["sessionId"] == root for h in history[8:]), "Unexpected extra updates.")
+    for index, entry in enumerate(catalog):
+        question, reply = history[2 * index:2 * index + 2]
+        for row, kind, key, text in (
+                (question, "user_message", "input-1", "Same sample question."),
+                (reply, "agent_message", "answer-1", entry["title"] + " reply 1")):
+            require(row == dict(sessionId=ids[index], update=dict(sessionUpdate=kind, messageId=key,
+                           content=[dict(type="text", text=text)])), "The initial history changed.")
     prompt, steer, answer = (h["update"] for h in history[8:])
     key = steer["messageId"]
     require(prompt["sessionUpdate"] == "user_message" and prompt["content"] == operations[0]["params"]["prompt"]
-            and key and key not in ("input-1", prompt["messageId"]), "Missing or reused input ID.")
+            and prompt["messageId"] == "input-2" and isinstance(key, str)
+            and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", key), "Missing or reused input ID.")
     require((steer["sessionUpdate"], steer["content"]) in (
         ("user_message", operations[1]["params"]["prompt"]),
         ("user_message_chunk", operations[1]["params"]["prompt"][0])), "Steer did not match the stored input.")
-    require(answer["sessionUpdate"] == "agent_message" and
-            answer["content"] == [dict(type="text", text=f"received {key}")], "Wrong answer.")
+    require(answer["sessionUpdate"] == "agent_message" and answer["messageId"] == f"answer-{key}"
+            and answer["content"] == [dict(type="text", text=f"received {key}")], "Wrong answer.")
     for name in ("gorynych.db", "journal", "mailbox.json"):
         require(not (home / "service" / name).exists(), "Unexpected service persistence.")
 

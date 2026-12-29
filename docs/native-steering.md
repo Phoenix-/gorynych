@@ -32,6 +32,11 @@ idempotency key. A request to a writable root looks like this.
   connection and the activity interval are checked at submission. The
   adapter host checks the native cursor and the turn again when writing.
   The caller cannot supply those guards or choose the native message ID.
+  The tests delay the command between those checks. Two snapshots of a
+  running turn can still admit the correction. An intervening idle or
+  read-only update blocks it, even when the last state is running again.
+  If a second reader cancels a replay, the first reader still observes
+  any restriction returned in the adapter's late answer.
 * Known idle returns `promptRequired` with `noRunningTurn`. Only the
   caller may decide to start a separate prompt. A pending question or
   uncertain activity does not authorize an insertion. Other tabs can
@@ -127,7 +132,7 @@ records independently of what the editor displayed.
 ## Reproduction
 
 ```powershell
-dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeProcessPilotSteer|FullyQualifiedName~NativeProcessMailboxSteer|FullyQualifiedName~NativeProcessPeersSteer'
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativePilotSteer|FullyQualifiedName~NativeProcessPilotSteer|FullyQualifiedName~NativeProcessMailboxSteer|FullyQualifiedName~NativeProcessPeersSteer'
 python -B research/probes/windows/native_isolation.py
 ```
 
