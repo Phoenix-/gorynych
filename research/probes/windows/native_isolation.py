@@ -57,6 +57,8 @@ TRANSPORT = {
     "NativeProcessPilotNeedsTheCreatorsSuccessfulAnswer": 2,
     "NativeProcessPilotDoesNotPublishAnUnusableCreation": 2,
     "NativePilotSteerChecksTurnUnderTheAdapterWriter": 6,
+    "NativePilotSteerCannotShareAnInputBetweenTwoCallers": 4,
+    "NativePilotSteerReaderCanLeaveOnEitherSideOfTheAdapterReply": 4,
     "NativePilotSteerHonorsLateRestrictionFromCancelledReader": 2,
     "NativeProcessPilotSteerJoinsOnlyThisTurn": 4,
     "NativeProcessPilotSteerNeverInfersAnInsertion": 12,

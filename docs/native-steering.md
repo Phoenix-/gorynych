@@ -54,6 +54,12 @@ idempotency key. A request to a writable root looks like this.
   ends with the original turn. Each attempt tracks offsets for up to
   32 candidate IDs. A conflicting response, missing evidence or a lost
   connection leaves uncertainty. No automatic replay of the request.
+* Concurrent requests can have identical text. A confirmed ID can settle
+  only one outstanding request. With two IDs, both succeed even if the
+  second request gets the first reply. When the adapter returns a single
+  ID twice, one result remains uncertain. If the caller leaves before or
+  after the adapter reply, a second reader can still see the correction
+  and the original terminal. Losing that caller sends no session cancel.
 * `gorynych/steeringEcho` tells the editor to expect the adapter's own
   user message. The service adds no synthetic input to the stream or
   durable receipt. It strips private correlation metadata from native
