@@ -17,6 +17,7 @@ python research/probes/windows/native_gui.py --adapter claude-acp --open
 python research/probes/windows/native_gui.py --adapter codex-acp --viewer --open
 python research/probes/windows/native_gui.py --adapter codex-acp --two-sessions --open
 python research/probes/windows/native_gui.py --adapter claude-acp --pilot --open
+python research/probes/windows/native_gui.py --adapter codex-acp --pilot empty --open
 ```
 
 Without `--open` the [probe](../research/probes/windows/native_gui.py) only
@@ -28,8 +29,9 @@ The fixture retains its local inputs and outputs for inspection. Use sample
 text only.
 
 For `--two-sessions`, follow the [two-tab restart check](native-multi-session.md#reproduction).
-For `--pilot`, use the [pilot procedure](#pilot-tabs). The other profiles
-use a single dialog.
+For `--pilot`, use the [pilot procedure](#pilot-tabs). To try creating both
+tabs from scratch, follow the [empty selection check](#starting-with-no-selected-dialogs).
+The other profiles use a single dialog.
 
 1. Choose **Stay in Restricted Mode**. If the threads sidebar is hidden,
    open it with the lower-left button. Select **same question**. The two
@@ -65,17 +67,20 @@ runs without Zed, a model or the installed service.
 
 ```powershell
 python research/probes/windows/native_pilot.py
+python research/probes/windows/native_pilot.py --empty
 ```
 
 By default it runs both adapter names against the scripted agent.
 Use `--adapter codex-acp` or `--adapter claude-acp` to run just one.
 Each run creates a new editor profile and starts its generated stdio
-command. The client uses ACP v2 to perform the four-tab exercise below.
-It verifies the selected rows, the read-only response, message IDs and
-texts, a new service PID on the same adapter process, and the destination
-of each resume, prompt and close. A failed check exits with an error.
-The printed directory holds the fixture and the call log. Use the
-manual procedure for editor rendering, focus and keyboard input.
+command. The client uses ACP v2 to perform the four-tab exercise below
+or the two-tab exercise with `--empty`. It verifies the selection, message
+IDs and text, a new service PID on the same adapter process, and the
+destination of each resume, prompt and close. Each created tab rejects a
+keyed request after restart. Only plain text submissions reach the adapter.
+A failed check exits with an error. The printed directory holds the fixture
+and the call log. Use the manual procedure for editor rendering, focus and
+keyboard input.
 
 ## Pilot tabs
 
@@ -105,6 +110,24 @@ used those initialization and list requests, previously recorded Zed
 resume parameters and scripted create, send and close requests. It
 verified the four-tab sequence including restart. Rendering, input
 and tab switching in this pilot still need the manual steps above.
+
+## Starting with no selected dialogs
+
+Run the launcher with `--pilot empty --open`. The scripted adapter still
+has four existing conversations. The initial selection grants access to
+none of them.
+
+1. Choose **Stay in Restricted Mode**. Under **Gorynych Test 207**, check
+   that no existing dialog is listed.
+2. Create two dialogs with that test server. Submit the same short line in
+   each. Look for `New sample 5 reply 1` and `New sample 6 reply 1` in the
+   corresponding tabs.
+3. Restart the test service using its printed command while both tabs
+   remain open. Only those two dialogs should return. Send a second line
+   in each and check the matching `reply 2` responses.
+4. Close both tabs and quit the test window. The fixture should contain
+   two creations, four prompts and no cancellation. Message IDs repeat
+   across tabs. Check the session ID when comparing those entries.
 
 ## Editor observations
 

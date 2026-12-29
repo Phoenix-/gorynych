@@ -50,7 +50,9 @@ def write_pilot(home, amber, blue, locked, excluded):
     (home / "pilot.json").write_text(json.dumps(sessions), encoding="utf-8")
 
 
-def prepare(adapter, viewer, two_sessions=False, pilot=False):
+def prepare(adapter, viewer, two_sessions=False, pilot=False, *, empty=False):
+    if empty and not pilot:
+        raise ValueError("An empty selection requires the pilot.")
     if pilot and (viewer or two_sessions):
         raise ValueError("The pilot provides its own access modes.")
     repo = Path(__file__).resolve().parents[3]
@@ -96,8 +98,10 @@ def prepare(adapter, viewer, two_sessions=False, pilot=False):
         f"--{adapter}-executable", str(fake),
     ]
     if pilot:
-        args += ["--native-test-mode", "pilot", "--native-test-write-root", root,
-                 "--native-test-write-root", second, "--native-test-root", locked]
+        args += ["--native-test-mode", "pilot"]
+        if not empty:
+            args += ["--native-test-write-root", root, "--native-test-write-root", second,
+                     "--native-test-root", locked]
     else:
         args += ["--native-test-mode", "read-many" if two_sessions else "read" if viewer else "continue",
                  "--native-test-root", root]
@@ -130,7 +134,8 @@ def fixture_environment(home):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adapter", choices=["claude-acp", "codex-acp"], default="claude-acp")
-    parser.add_argument("--pilot", action="store_true", help="Two writable conversations, one viewer and new tabs.")
+    parser.add_argument("--pilot", nargs="?", const="mixed", choices=("mixed", "empty"),
+                        help="Start with two writers and a viewer (default) or no selected dialogs.")
     parser.add_argument("--viewer", action="store_true", help="Check the read-only composer.")
     parser.add_argument("--two-sessions", action="store_true", help="List two read-only conversations on one bridge.")
     parser.add_argument("--background-seconds", type=int, default=5, metavar="1..45",
@@ -138,7 +143,7 @@ def main():
     parser.add_argument("--open", action="store_true", help="Open the disposable profile in Zed Gorynych.")
     args = parser.parse_args()
     if args.pilot and (args.viewer or args.two_sessions):
-        parser.error("--pilot already includes a read-only conversation.")
+        parser.error("--pilot selects its own access modes.")
     if not 1 <= args.background_seconds <= 45:
         parser.error("--background-seconds must be between 1 and 45")
     if os.name != "nt":
@@ -147,7 +152,8 @@ def main():
     if args.open and not zed.is_file():
         raise SystemExit(f"Zed Gorynych not found at {zed}")
 
-    home, service, pipe = prepare(args.adapter, args.viewer, args.two_sessions, args.pilot)
+    home, service, pipe = prepare(args.adapter, args.viewer, args.two_sessions,
+                                  pilot=bool(args.pilot), empty=args.pilot == "empty")
     print(f"Fixture: {home}\nPipe: {pipe}", flush=True)
     if not args.open:
         return
@@ -156,10 +162,14 @@ def main():
     env = fixture_environment(home)
     workspace = home / "workspace"
     titles = "'Amber report' and 'Blue report'" if args.two_sessions else "'same question'"
-    if args.pilot:
-        titles = "'Amber', 'Blue' and 'Locked'"
-        print("Use only Gorynych Test 207. Try two identical lines in separate writers and create a tab.", flush=True)
-    print(f"Stay in Restricted Mode. Open {titles} in the threads sidebar.", flush=True)
+    if args.pilot == "empty":
+        print("Stay in Restricted Mode. Create two tabs with Gorynych Test 207 and send the same line in each.",
+              flush=True)
+    else:
+        if args.pilot:
+            titles = "'Amber', 'Blue' and 'Locked'"
+            print("Use only Gorynych Test 207. Try two identical lines in separate writers and create a tab.", flush=True)
+        print(f"Stay in Restricted Mode. Open {titles} in the threads sidebar.", flush=True)
     if not args.viewer and not args.two_sessions and not args.pilot:
         print(f"Send one test line and choose Reject once. Background output follows in {args.background_seconds}s.",
               flush=True)

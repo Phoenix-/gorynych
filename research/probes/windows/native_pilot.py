@@ -1,4 +1,4 @@
-"""Replay the four-tab pilot through the generated editor command on Windows."""
+"""Check the pilot through the generated editor command on Windows."""
 
 import argparse
 import asyncio
@@ -16,7 +16,7 @@ def require(condition, detail):
         raise RuntimeError(detail)
 
 
-async def exercise(bridge, workspace, restart):
+async def exercise(bridge, workspace, restart, empty):
     # This fixture has one request in flight. Updates can precede its answer
     # or arrive on another tab. The same message ID occurs in multiple tabs.
     updates = defaultdict(list)
@@ -59,7 +59,8 @@ async def exercise(bridge, workspace, restart):
     require(init["protocolVersion"] == 2, "Expected ACP v2.")
     listed = (await request("session/list", {}))["sessions"]
     roots = {s["title"]: s["sessionId"] for s in listed}
-    require(len(listed) == len(set(roots.values())) == 3 and set(roots) == {"Amber", "Blue", "Locked"},
+    existing = () if empty else ("Amber", "Blue", "Locked")
+    require(len(listed) == len(set(roots.values())) == len(existing) and set(roots) == set(existing),
             "Incorrect pilot selection.")
     expected = {}
     for title, root in roots.items():
@@ -72,12 +73,7 @@ async def exercise(bridge, workspace, restart):
         require(sum(u["sessionUpdate"] == "replay_complete" for u in updates[root]) == 1, "Missing replay boundary.")
 
     sample = "same pilot input"
-    new_title = "New sample 5"
-    opened = await request("session/new", dict(cwd=workspace, additionalDirectories=[], mcpServers=[]))
-    new = opened["sessionId"]
-    require(new and new not in expected, "The new tab reused a session.")
-    roots[new_title] = new
-    expected[new] = []
+    created = ("New sample 5", "New sample 6") if empty else ("New sample 5",)
 
     async def send(title):
         root = roots[title]
@@ -99,8 +95,16 @@ async def exercise(bridge, workspace, restart):
         for title, root in roots.items():
             require(history(root) == expected[root], f"Incorrect history in {title}.")
 
-    for title in ("Amber", "Blue", "Locked", new_title):
+    for title in created:
+        opened = await request("session/new", dict(cwd=workspace, additionalDirectories=[], mcpServers=[]))
+        new = opened["sessionId"]
+        require(new and new not in expected, "The new tab reused a session.")
+        roots[title] = new
+        expected[new] = []
+    for title in (*existing, *created):
         await send(title)
+    listed = (await request("session/list", {}))["sessions"]
+    require(Counter(s["sessionId"] for s in listed) == Counter(roots.values()), "Unexpected published tabs.")
     verify_tabs()
     before = (await request("_gorynych/status", {}))["processId"]
     updates.clear()
@@ -108,12 +112,18 @@ async def exercise(bridge, workspace, restart):
     await wait_until(lambda: all(any(u.get("state") == "idle" for u in updates[root]) for root in expected))
     require((await request("_gorynych/status", {}))["processId"] != before, "The service did not restart.")
     verify_tabs()
-    await send("Locked")
-    await send(new_title)
+    require(all(u["sessionUpdate"] != "replay_complete" for rows in updates.values() for u in rows),
+            "An internal replay marker reached the editor.")
+    if not empty:
+        await send("Locked")
+    for title in created:
+        await request("session/prompt", dict(sessionId=roots[title], idempotencyKey="pilot-test-key",
+                                             prompt=[dict(type="text", text=sample)]), refused=True)
+        await send(title)
     verify_tabs()
     for root in roots.values():
         await request("session/close", dict(sessionId=root))
-    return roots
+    return roots, existing, created
 
 
 async def wait_for_exit(process, seconds):
@@ -126,8 +136,8 @@ async def wait_for_exit(process, seconds):
         raise
 
 
-async def run(adapter):
-    home, service, pipe = prepare(adapter, False, pilot=True)
+async def run(adapter, empty):
+    home, service, pipe = prepare(adapter, False, pilot=True, empty=empty)
     print(f"{adapter} fixture in {home}", flush=True)
     settings = json.loads((home / "zed/config/settings.json").read_text(encoding="utf-8"))
     server = settings["agent_servers"]["Gorynych Test 207"]
@@ -150,7 +160,8 @@ async def run(adapter):
         proc = await asyncio.create_subprocess_exec(service, *args, stdin=asyncio.subprocess.PIPE,
                                                    stdout=asyncio.subprocess.PIPE, stderr=log, **options)
         try:
-            roots = await asyncio.wait_for(exercise(proc, workspace, lambda: control("restart")), 90)
+            roots, existing, created = await asyncio.wait_for(
+                exercise(proc, workspace, lambda: control("restart"), empty), 90)
         finally:
             proc.stdin.close()
             try:
@@ -166,21 +177,23 @@ async def run(adapter):
         return Counter(c["params"]["sessionId"] for c in calls if c["method"] == method)
 
     opened = Counter(roots.values())
-    first = Counter(roots[title] for title in ("Amber", "Blue", "Locked"))
-    require(len({c["pid"] for c in calls}) == counts["initialize"] == counts["session/new"] == 1
+    first = Counter(roots[title] for title in existing)
+    require(len({c["pid"] for c in calls}) == counts["initialize"] == 1 and counts["session/new"] == len(created)
             and destinations("session/resume") == first + opened and destinations("session/close") == opened
             and counts["session/cancel"] == 0, f"Unexpected calls ({counts})")
-    require([p["sessionId"] for p in writes] == [roots[t] for t in ("Amber", "Blue", "New sample 5", "New sample 5")]
-            and all("idempotencyKey" not in p for p in writes), "Unexpected prompt routing or retry.")
-    print(f"{adapter} passed with four tabs, one restart, four prompts and no cancels.")
+    targets = [roots[t] for t in (*existing, *created, *created) if t != "Locked"]
+    require([p["sessionId"] for p in writes] == targets and all("idempotencyKey" not in p for p in writes),
+            "Unexpected prompt routing or retry.")
+    print(f"{adapter} passed with {len(roots)} tabs, one restart, {len(writes)} prompts and no cancels.")
 
 
 if __name__ == "__main__":
     profiles = ("claude-acp", "codex-acp")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adapter", choices=profiles, help="Limit the check to one scripted profile.")
+    parser.add_argument("--empty", action="store_true", help="Start without selected dialogs and create two tabs.")
     args = parser.parse_args()
     if os.name != "nt":
         raise SystemExit("This check uses Windows named pipes.")
     for name in (args.adapter,) if args.adapter else profiles:
-        asyncio.run(run(name))
+        asyncio.run(run(name, args.empty))
