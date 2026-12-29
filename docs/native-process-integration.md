@@ -84,10 +84,16 @@ from text. An explicit close keeps the [client rules](native-gui-integration.md#
 
 The [timer tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeIdle.cs)
 use a manual clock and change the stream between the service decision and
-the host write. Set `GORYNYCH_TEST_NATIVE_IDLE=1` for the
-[real deadline test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessIdle.cs).
-It uses isolated scripted processes, waits for the default ten minutes,
-then reopens each conversation and checks the IDs and adapter call counts.
+the host write. Set `GORYNYCH_TEST_NATIVE_IDLE=1` and filter on
+[`NativeProcessIdleUnloadAt`](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessIdle.cs)
+to exercise the default ten-minute delay in isolated scripted processes.
+One test disconnects two readers of the same session and reopens it after
+unload. The other disconnects one of two tabs on a shared host and finishes
+a terminal in the remaining tab. Only the unattended tab should close.
+Rejoining both must resume just that tab and preserve each dialog's IDs,
+text and address. The tests count upstream calls and check the service
+directory after shutdown. They also run against a managed test copy
+without the native SQLite library.
 
 ## Storage and reconnection
 
