@@ -28,10 +28,15 @@ An editor page can supply the workspace for a subsequent open on the same
 host connection. The in-memory hint contains only the ID and absolute path.
 A fresh list replaces the corresponding hints. Neither the title nor a
 client-supplied path grants access. A bridge can reconnect before listing.
-For a previously unknown root the service searches the upstream pages on
-one connection, checks for cycles and stops after 256 requests. Concurrent
-readers of the same root share the first successful resolution. Opening
-an existing row creates no synthetic list addition.
+With no prior list, the service looks for all selected workspaces in one
+pass on the current upstream connection. It stops at the last selected
+ID, the end of the list, a cursor cycle or 256 requests. The first resume
+can occupy the adapter, so another tab may be unable to ask for a later
+page after that point. Readers share this search and release its lock
+before any resume. An error on an optional later page cannot prove that
+a missing sibling exists. An already located root keeps its own evidence.
+Only the requested root gets a service record. Opening an existing row
+creates no synthetic list addition.
 
 ## Concurrent reads and reconnection
 
@@ -110,13 +115,19 @@ The control changes the test input only. It cannot establish completeness
 of the original export. Reconnecting with two busy roots, one busy and one
 idle root, a lost service and a surviving host are separate scripted cases.
 
-In Zed Gorynych 1.33.0-gorynych.2, a managed service using the Claude
-fixture served three list pages to the editor. Opening either existing
-dialog sent no synthetic list addition. Service replacement on the same
-host required four further list requests inside the service and a second
-resume per dialog. The editor received 14 updates in all. Both answers
-were visible under the correct titles before and after the replacement.
-The service directory contained no session database, journal or receipts.
+In Zed Gorynych 1.33.0-gorynych.2 the managed service with the Claude
+fixture and the Native AOT service with the Codex fixture each served three
+list pages to the editor. Opening an existing dialog sent no synthetic list
+addition. Service replacement on the same host required a second resume
+per dialog. The editor received 14 updates in all. Both answers were visible
+under the correct titles before and after the replacement. Neither service
+directory contained a session database, a journal or receipts.
+
+These first two editor runs used independent cold lookups. Each made four
+additional list requests after restart. A separate AOT test caught the
+first background task occupying the adapter after page two of its sibling's
+search. The staggered test forces that order on both fixtures. The shared
+search reads the three pages once before opening either busy tab.
 
 These checks cover this isolated read-only ACP v2 profile. The adapter
 names in the editor runs select fixtures. They do not measure the latency

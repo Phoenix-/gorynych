@@ -263,7 +263,8 @@ public sealed partial class ClientV2FaceTests
         }
         await lab.StopAsync(restart: false);
         lab.CheckDisk("shared question", sample.Answer(sample.First), sample.Answer(sample.Second), "viewer cannot reserve");
-        Assert.HasCount(4, lab.Calls("session/list")); // one page for the first root, three for the other
+        CollectionAssert.AreEqual(new string?[] { null, "", PageTwo },
+            lab.Calls("session/list").Select(c => (string?)c["params"]?["cursor"]).ToArray());
         Assert.HasCount(2, lab.Calls("session/resume"));
         Assert.HasCount(1, lab.Calls("session/resume").Select(c => (int)c["pid"]!).Distinct().ToArray());
         Assert.IsEmpty(lab.Calls("session/prompt"));
@@ -319,6 +320,32 @@ public sealed partial class ClientV2FaceTests
         Assert.HasCount(2, lab.Calls("session/close"));
         Assert.IsEmpty(lab.Calls("session/prompt"));
         Assert.IsEmpty(lab.Calls("session/cancel"));
+    }
+
+    [TestMethod, DoNotParallelize]
+    public async Task NativeProcessDiscoveryLatePageFailureOnlyBlocksTheUnprovenTab()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var ct = limit.Token;
+        var sample = new DiscoveryCase();
+        await using var lab = sample.Prepare("codex-acp");
+        var fail = Path.Combine(sample.Home, "fail-page");
+        File.WriteAllText(fail, PageTwo);
+        await lab.StartAsync(ReadMany, ct);
+        await using (var reader = await lab.ClientAsync(ReadMany, false, ct))
+        {
+            await reader.Resume(sample.First, ct);
+            CheckDiscoveryReader(reader, sample, sample.First);
+            Assert.HasCount(3, lab.Calls("session/list"));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => reader.Resume(sample.Second, ct));
+            Assert.IsFalse(reader.Routed.Any(r => r.Address == sample.Second));
+            Assert.HasCount(1, lab.Calls("session/resume"));
+            File.Delete(fail);
+            await reader.Resume(sample.Second, ct);
+            CheckDiscoveryReader(reader, sample, sample.Second);
+            CheckDiscoveryReader(reader, sample, sample.First);
+        }
+        await lab.StopAsync(restart: false);
     }
 
     [TestMethod, DoNotParallelize]
@@ -449,7 +476,7 @@ public sealed partial class ClientV2FaceTests
             if (listed) await reader.Resume(sample.Second, ct);
             else File.WriteAllText(barrier, "");
             await lab.CheckHostAsync(reader, 1, ct);
-            var count = listed ? 3 : 4;
+            const int count = 3;
             Assert.HasCount(count, lab.Calls("session/list"));
             await lab.StopAsync(restart: true);
             await LinkHarness.Until(() => States(sample.First) == 2 && States(sample.Second) == 2,
@@ -478,7 +505,16 @@ public sealed partial class ClientV2FaceTests
     [TestMethod, DoNotParallelize]
     [DataRow("codex-acp", true)]
     [DataRow("claude-acp", false)]
-    public async Task NativeProcessDiscoveryRestoresEachBackgroundWithoutOpeningAgain(string name, bool crash)
+    public Task NativeProcessDiscoveryRestoresEachBackgroundWithoutOpeningAgain(string name, bool crash) =>
+        CheckBackgroundPair(name, crash, staggered: false);
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", false)]
+    [DataRow("claude-acp", true)]
+    public Task NativeProcessDiscoveryRestoresEachBackgroundWithoutOpeningAgainStaggered(string name, bool crash) =>
+        CheckBackgroundPair(name, crash, staggered: true);
+
+    static async Task CheckBackgroundPair(string name, bool crash, bool staggered)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(75));
         var ct = limit.Token;
@@ -495,7 +531,17 @@ public sealed partial class ClientV2FaceTests
             int Empty(string root) => reader.Routed.Count(r => r.Address == root &&
                 (string?)r.Update["state"] == "idle" && r.Update["background"] is JsonArray { Count: 0 });
 
-            await Task.WhenAll(roots.Select(root => reader.Resume(root, ct)));
+            if (staggered)
+            {
+                // Force the first root to occupy the upstream before the
+                // next open. An additional list is already unsafe here.
+                await reader.Resume(sample.First, ct);
+                Assert.AreEqual(1, Held(sample.First));
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => DiscoveryClose(reader, sample.First, ct));
+                File.WriteAllText(Path.Combine(sample.Home, "no-list"), "");
+                await reader.Resume(sample.Second, ct);
+            }
+            else await Task.WhenAll(roots.Select(root => reader.Resume(root, ct)));
             await lab.CheckHostAsync(reader, 1, ct);
             foreach (var root in roots)
             {
@@ -503,6 +549,7 @@ public sealed partial class ClientV2FaceTests
                 await Assert.ThrowsExactlyAsync<JsonRpcException>(() => DiscoveryClose(reader, root, ct));
             }
             var initialLists = lab.Calls("session/list").Length;
+            Assert.AreEqual(3, initialLists);
             File.WriteAllText(Path.Combine(sample.Home, "no-list"), "");
             if (crash) await lab.CrashServiceAsync();
             else await lab.StopAsync(restart: true);

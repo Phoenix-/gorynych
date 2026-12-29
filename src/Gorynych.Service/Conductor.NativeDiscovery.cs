@@ -11,21 +11,24 @@ namespace Gorynych.Service;
 internal sealed record NativeDiscovery(string Adapter, IReadOnlyList<string> Roots)
 {
     internal const int Limit = 8;
-    internal bool Contains(string root) => gates.ContainsKey(root);
+    readonly HashSet<string> allowed = new(Roots, StringComparer.Ordinal);
+    internal bool Contains(string root) => allowed.Contains(root);
 
-    // Independent cold lookups. A slow page for one tab must not hold
-    // other roots, or let two simultaneous readers open it twice.
-    readonly Dictionary<string, SemaphoreSlim> gates = Roots.ToDictionary(
-        root => root, _ => new SemaphoreSlim(1, 1), StringComparer.Ordinal);
-    internal SemaphoreSlim Gate(string root) => gates[root];
+    // Share cold directory walks on one connection. Release before resume,
+    // including the first tab, which can immediately occupy the adapter.
+    sealed class DirectoryHints
+    {
+        internal readonly SemaphoreSlim Search = new(1, 1);
+        internal readonly Dictionary<string, string> Paths = new(StringComparer.Ordinal);
+    }
 
-    // Route-local locators for the selected rows the adapter just listed.
-    // Keep no title or transcript. A new RPC must resolve the root again.
-    readonly ConditionalWeakTable<JsonRpcConnection, Dictionary<string, string>> locations = new();
+    readonly ConditionalWeakTable<JsonRpcConnection, DirectoryHints> locations = new();
+    DirectoryHints Hints(JsonRpcConnection rpc) => locations.GetValue(rpc, static _ => new());
+    internal SemaphoreSlim SearchOn(JsonRpcConnection rpc) => Hints(rpc).Search;
 
     internal void Remember(JsonRpcConnection rpc, ListSessionsRequest request, ListSessionsResponse page)
     {
-        var listed = locations.GetValue(rpc, static _ => new(StringComparer.Ordinal));
+        var listed = Hints(rpc).Paths;
         lock (listed)
         {
             if (request.Cursor is null)
@@ -40,8 +43,8 @@ internal sealed record NativeDiscovery(string Adapter, IReadOnlyList<string> Roo
 
     internal string? ListedWorkspace(JsonRpcConnection rpc, string root)
     {
-        if (!locations.TryGetValue(rpc, out var listed)) return null;
-        lock (listed) return listed.GetValueOrDefault(root);
+        if (!locations.TryGetValue(rpc, out var hints)) return null;
+        lock (hints.Paths) return hints.Paths.GetValueOrDefault(root);
     }
 
     internal static bool SameWorkspace(string normalized, string query) =>
@@ -102,8 +105,8 @@ public sealed partial class Conductor
     }
 
     // A bridge can resume before the new service has seen any list.
-    // Resolve only the requested root on one connection, with a bound
-    // on the number of pages even for a faulty cursor sequence.
+    // Resolve the selected workspaces together before the first resume.
+    // Only the requested root gets a service record or an opening.
     async Task<SessionRecord> FindNativeRootAsync(NativeDiscovery selection, string root, CancellationToken ct)
     {
         if (!selection.Contains(root) || RootOfSubagent(root) is not null ||
@@ -117,50 +120,66 @@ public sealed partial class Conductor
             return Path.IsPathFullyQualified(known.Cwd) ? known : null;
         }
         if (Existing() is { } current) return current;
-        var gate = selection.Gate(root);
-        await gate.WaitAsync(ct);
-        try { return Existing() ?? await DiscoverAsync(); }
-        finally { gate.Release(); }
 
-        async Task<SessionRecord> DiscoverAsync()
+        using var operation = RegisterAgentOperation(host.Name);
+        var rpc = await host.GetAsync(ct);
+        if (TryRestoreNativeWorkspace(host, rpc, root))
+            return Existing() ?? throw NativeHistoryUnavailable();
+
+        SessionRecord Located(string cwd)
         {
-            using var operation = RegisterAgentOperation(host.Name);
-            var rpc = await host.GetAsync(ct);
-            if (TryRestoreNativeWorkspace(host, rpc, root))
-                return Existing() ?? throw NativeHistoryUnavailable();
-
-            SessionRecord Located(string cwd)
+            ct.ThrowIfCancellationRequested();
+            if (rpc.IsClosed || host.OptionsLink is not { NativeRead: true } link || link.Rpc != rpc ||
+                RootOfSubagent(root) is not null) throw NativeHistoryUnavailable();
+            return store.Update(root, host.Name, record =>
             {
-                ct.ThrowIfCancellationRequested();
-                if (rpc.IsClosed || host.OptionsLink is not { NativeRead: true } link || link.Rpc != rpc ||
-                    RootOfSubagent(root) is not null) throw NativeHistoryUnavailable();
-                return store.Update(root, host.Name, record =>
-                {
-                    if (!Owns(record)) throw NativeHistoryUnavailable();
-                    record.Cwd = cwd;
-                }) ?? throw NotFound(root);
-            }
+                if (!Owns(record)) throw NativeHistoryUnavailable();
+                record.Cwd = cwd;
+            }) ?? throw NotFound(root);
+        }
 
+        // An idle tab next to a returning background task needs a fresh
+        // resume. Its own previous workspace can bypass a blocked list
+        // only while that same host still owns both routes.
+        if (selection.Roots.Any(id => id != root && feeds.TryGetValue(id, out var sibling) &&
+                sibling.HasNativeBackgroundOn(rpc) && host.RouteOf(id)?.Rpc == rpc) &&
+            host.OnCurrentRoute(root, rpc, link => ReportedWorkspace(link, root), null) is { } prior)
+            return Located(FolderPath.Normalize(prior));
+
+        var search = selection.SearchOn(rpc);
+        await search.WaitAsync(ct);
+        try
+        {
+            if (Existing() is { } known) return known;
             if (selection.ListedWorkspace(rpc, root) is { } listed) return Located(listed);
-            // An idle tab next to a returning background task needs a fresh
-            // resume. Its own previous workspace can bypass a blocked list
-            // only while that same host still owns both routes.
-            if (selection.Roots.Any(id => id != root && feeds.TryGetValue(id, out var sibling) &&
-                    sibling.HasNativeBackgroundOn(rpc) && host.RouteOf(id)?.Rpc == rpc) &&
-                host.OnCurrentRoute(root, rpc, link => ReportedWorkspace(link, root), null) is { } prior)
-                return Located(FolderPath.Normalize(prior));
-
             string? cursor = null;
             var seen = new HashSet<string>(StringComparer.Ordinal);
+            var found = new HashSet<string>(StringComparer.Ordinal);
             for (var index = 0; index < 256; index++)
             {
-                var page = await NativePageAsync(host, rpc, selection, null, cursor, ct);
-                if (page.Sessions.Find(s => s.SessionId == root) is { } info) return Located(info.Cwd);
+                ListSessionsResponse page;
+                try { page = await NativePageAsync(host, rpc, selection, null, cursor, ct); }
+                catch (JsonRpcException) when (found.Contains(root))
+                {
+                    // Only an optional sibling lookup failed. Its open
+                    // still needs positive evidence on this connection.
+                    break;
+                }
+                selection.Remember(rpc, new() { Cursor = cursor }, page);
+                foreach (var info in page.Sessions) found.Add(info.SessionId);
+                if (found.Count == selection.Roots.Count) break;
                 cursor = page.NextCursor;
-                if (cursor is null) throw NotFound(root);
-                if (!seen.Add(cursor)) throw NativeHistoryUnavailable();
+                if (cursor is null)
+                {
+                    if (!found.Contains(root)) throw NotFound(root);
+                    break;
+                }
+                if (!seen.Add(cursor)) break;
             }
-            throw NativeHistoryUnavailable();
+            if (!found.Contains(root) || selection.ListedWorkspace(rpc, root) is not { } target)
+                throw NativeHistoryUnavailable();
+            return Located(target);
         }
+        finally { search.Release(); }
     }
 }
