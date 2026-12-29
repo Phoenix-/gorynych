@@ -178,6 +178,12 @@ in `GORYNYCH_TEST_STREAM_CLI` and two authorized test session IDs in
 `GORYNYCH_TEST_STREAM_FIRST` and `GORYNYCH_TEST_STREAM_SECOND`.
 Run `node research/probes/windows/native_stream_check.js` on Windows.
 
+Run `node --test research/probes/windows/native_stream_check.test.js`
+to check the fixture without a service, session IDs or agent installation.
+Its scripted source accepts only initialization and reads from the two
+expected IDs. The tests exercise rejected methods and aliases, a missing
+child marker, refusal after partial output and the retry boundary.
+
 The test adapter calls only `initialize` and `_session/read` on the actual
 source. It supplies test titles and a scripted idle state after verifying
 all replay markers. It checks the ordered stream in memory using a digest
