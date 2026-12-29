@@ -35,7 +35,11 @@ apply to native subagents. Each announced address needs its own
    that page. This keeps an invalid tail from releasing the same root
    to a new open while the previous load still owns it. The response
    position must agree with the end of the stream. A live update after
-   the response cannot complete a broken opening.
+   the response cannot complete a broken opening. When the source refuses
+   the load, the private page reply indicates this with `loadFailed`.
+   The client receives the error from the load RPC even if the page reply
+   arrived first. A missing page during an unfinished load still aborts
+   the transfer immediately.
    Historical tool content and terminal output go directly to the
    client without a second compatibility transcript or a permanent index
    of completed messages. The pilot forwards

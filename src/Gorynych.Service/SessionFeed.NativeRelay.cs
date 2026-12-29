@@ -49,8 +49,10 @@ internal sealed partial class SessionFeed
                 // tail must not release this root to an immediate retry until
                 // that handler has finished. Earlier pages can fill the queue
                 // while the load is pending and must keep draining.
-                if (page.End is not null) await load.WaitAsync(ct);
-                if (!current()) throw Conductor.NativeHistoryUnavailable();
+                // If the load itself failed, let that RPC report the native
+                // error even when its private page response arrived first.
+                if (page is null || page.End is not null) await load.WaitAsync(ct);
+                if (page is null || !current()) throw Conductor.NativeHistoryUnavailable();
                 foreach (var item in page.Rows)
                 {
                     if (feed.ProjectNative(Transcript, item, ref Restriction) is not { } row) continue;

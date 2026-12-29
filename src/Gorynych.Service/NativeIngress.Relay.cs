@@ -210,6 +210,16 @@ internal sealed partial class NativeIngress
         }
     }
 
+    // Only a failed load that has actually ended has an ordered response
+    // on its way. A malformed request or a failure mid-stream must still
+    // abort the transfer immediately, so that a full producer can unwind.
+    internal bool RelayLoadFailed(string root, CancellationToken owner, Guid id, long index)
+    {
+        lock (gate)
+            return relays.GetValueOrDefault(root) is { Failed: true, End: not null, Released: false } relay &&
+                relay.Owner == owner && relay.Id == id && relay.Page == index && !owner.IsCancellationRequested;
+    }
+
     internal async Task<RelayPage?> NextRelayPageAsync(string root, CancellationToken owner, Guid id, long index)
     {
         Relay relay;
