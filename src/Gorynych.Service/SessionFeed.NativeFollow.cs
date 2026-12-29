@@ -12,6 +12,23 @@ internal sealed partial class SessionFeed
     // we share an ordered, bounded sequence of immutable patches. A slow
     // reader holds only an index and never delays a peer or a host pull.
     NativeStream? native; // membership, frames and offsets under clientsGate
+    // Keep only the last proven idle position while the idle timer runs.
+    // The host will check for intervening work under its upstream writer.
+    sealed record Unattended(HostLink Link, long Epoch, NativeIngress.Cursor Position);
+    Unattended? unattended; // clientsGate
+
+    internal NativeIngress.Cursor? TakeIdleNativePosition(HostLink link)
+    {
+        lock (clientsGate)
+        {
+            if (unattended is not { } last || last.Link != link || link.Rpc.IsClosed ||
+                Volatile.Read(ref routeEvidenceEpoch) != last.Epoch || native is not null ||
+                retired || clients.Count != 0 || Users != 0 || PendingRequests != 0 || Asking != 0)
+                return null;
+            unattended = null;
+            return last.Position;
+        }
+    }
 
     // Only the native reader consumes these lists. Pin this particular
     // route independently of the compatibility feed's activity snapshots.
@@ -73,6 +90,7 @@ internal sealed partial class SessionFeed
             if (native is { } stream && (source is null || stream.Link.Rpc == source))
                 stream.StopUnderGate(failed: true);
             if (source is null || nativeUse?.Source == source) nativeUse = null;
+            if (source is null || unattended?.Link.Rpc == source) unattended = null;
         }
     }
 
@@ -227,6 +245,7 @@ internal sealed partial class SessionFeed
                 throw Conductor.NativeHistoryUnavailable();
             if (!stream.Readers.TryAdd(client, reader))
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "This client already follows the session.");
+            unattended = null;
             native = stream;
         }
         try
@@ -269,7 +288,7 @@ internal sealed partial class SessionFeed
         NativeIngress.Cursor next = start;
         internal NativeIngress.Cursor LastReadUnderGate => next;
         internal bool AwaitingCreator = created, InputRetired;
-        internal bool GuardsInput, GuardsClose;
+        internal bool GuardsInput, GuardsClose, HadActiveReader, UncertainInput;
         internal ReadOnlyState? Restriction = Conductor.ReadOnlyOf(result["_meta"]);
         internal readonly HostLink Link = link;
         internal readonly bool Created = created;
@@ -287,7 +306,7 @@ internal sealed partial class SessionFeed
         internal TaskCompletionSource Changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         internal bool UnusedUnderGate => Readers.Count == 0 && feed.nativeUse is null &&
-            (!work || feed.Asking == 0 && feed.PendingRequests == 0);
+            (!work || feed.Asking == 0 && feed.PendingRequests == 0 && feed.PendingAdapterPrompt?.NativeTurn is null);
 
         internal bool CurrentUnderGate => feed.native == this && !feed.retired && !Link.Rpc.IsClosed &&
             Volatile.Read(ref feed.routeEvidenceEpoch) == epoch;
@@ -313,6 +332,10 @@ internal sealed partial class SessionFeed
         internal void StopUnderGate(bool failed)
         {
             if (feed.native != this) return;
+            if (!failed && work && GuardsClose && HadActiveReader && !UncertainInput &&
+                CurrentUnderGate && UnusedUnderGate && ForegroundActive == false &&
+                (KeyWrites is null || KeyWrites.CanClose(feed.SessionId, Frames)))
+                feed.unattended = new(Link, epoch, LastReadUnderGate);
             _ = RevokeKeysUnderGate();
             feed.native = null;
             _ = lifetime.CancelAsync();
@@ -485,6 +508,27 @@ internal sealed partial class SessionFeed
             }
         }
 
+        // The last reader can disconnect between the unkeyed ACK and
+        // running. The host has observed the terminal when the turn ends.
+        // Pull through it before releasing the stream, outside clientsGate.
+        internal Task ReadUnattendedEndAsync()
+        {
+            lock (feed.clientsGate)
+                if (!stream.CurrentUnderGate || stream.Readers.Count != 0) return Task.CompletedTask;
+            return stream.RefreshAsync(stream.Lifetime);
+        }
+
+        internal void EndPrompt(bool uncertain)
+        {
+            lock (feed.clientsGate)
+            {
+                feed.PendingAdapterPrompt = null;
+                if (!stream.CurrentUnderGate) return;
+                stream.UncertainInput |= uncertain;
+                if (stream.UnusedUnderGate) stream.StopUnderGate(failed: false);
+            }
+        }
+
         internal Task RefreshAsync(CancellationToken ct) => stream.RefreshAsync(ct);
         internal readonly TaskCompletionSource Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal bool Active, LiteralReplay, Paused;
@@ -558,6 +602,7 @@ internal sealed partial class SessionFeed
                         if (stream.AwaitingCreator && stream.KeyOpening is { } opening)
                             stream.KeyActivation = NativeHostRead.ActivateKeysAsync(Link, feed.SessionId, opening);
                         stream.AwaitingCreator = false;
+                        stream.HadActiveReader = true;
                         Active = true;
                         feed.Attach(Client);
                     }

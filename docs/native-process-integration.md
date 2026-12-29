@@ -56,6 +56,35 @@ readers share one source. A successful response to an unkeyed prompt carries
 the ID returned by the adapter. The bridge never resends an ambiguous unkeyed
 call.
 
+## Disconnect and idle unload
+
+A reader disconnect does not cancel the user's work. An unkeyed prompt
+can return its ID before the first `running` update. When the last client
+leaves in this interval, the runtime continues following the dispatched
+turn. Once the host reports its end, the service reads through that
+boundary and releases the stream if no work remains.
+
+For an unattended, verified idle session the service keeps the host link,
+route epoch and last read position. The idle timer and generation sweep
+can use that position once. The existing conditional close checks it
+under the adapter writer. An intervening row for this root or one of its
+children, a gap, a replaced opening or a host without the guard prevents
+automatic close. An unrelated root can advance without blocking it.
+A generation change cannot evict an active reader or stop a shared host.
+
+A dispatched input with an uncertain outcome leaves no automatic close
+permission on that opening. A key response alone also cannot prove that
+the turn ended. If the last reader leaves before a keyed input and its
+terminal are visible, the host may remain loaded. An ID is never inferred
+from text. An explicit close keeps the [client rules](native-gui-integration.md#closing-a-viewer).
+
+The [timer tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeIdle.cs)
+use a manual clock and change the stream between the service decision and
+the host write. Set `GORYNYCH_TEST_NATIVE_IDLE=1` for the
+[real deadline test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessIdle.cs).
+It uses isolated scripted processes, waits for the default ten minutes,
+then reopens each conversation and checks the IDs and adapter call counts.
+
 ## Storage and reconnection
 
 In this profile the service and adapter host can start with no SQLite

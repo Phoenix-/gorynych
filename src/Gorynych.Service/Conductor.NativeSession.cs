@@ -134,6 +134,7 @@ public sealed partial class Conductor
         };
         bool Withdrawn() => cancelled() || Draining || feed.NativeViewOnly || feed.ActiveNativeReader(client) != sender;
         var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool completed = false;
         await feed.TurnGate.WaitAsync(ct);
         try
         {
@@ -153,10 +154,12 @@ public sealed partial class Conductor
             }
             finally { feed.ForwardGate.Release(); }
             await turn;
+            if (NativeProcessForTests) await sender.ReadUnattendedEndAsync();
+            completed = true;
         }
         finally
         {
-            feed.PendingAdapterPrompt = null;
+            sender.EndPrompt(insertion.ForwardedForAcceptance && !completed);
             feed.TurnGate.Release();
             ended.TrySetResult();
         }
