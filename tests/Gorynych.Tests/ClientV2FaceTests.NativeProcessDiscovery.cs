@@ -44,11 +44,11 @@ public sealed partial class ClientV2FaceTests
         Assert.ThrowsExactly<UsageException>(() => Read([.. options[..^1], .. command]));
     }
 
-    sealed class DiscoveryCase
+    sealed class DiscoveryCase(string? home = null)
     {
-        internal readonly string Home = TestDirs.New();
-        internal readonly string First = Guid.NewGuid().ToString();
-        internal readonly string Second = Guid.NewGuid().ToString();
+        internal readonly string Home = home ?? TestDirs.New();
+        internal string First { get; init; } = Guid.NewGuid().ToString();
+        internal string Second { get; init; } = Guid.NewGuid().ToString();
         internal readonly string Outside = Guid.NewGuid().ToString();
         internal string Cwd => Path.Combine(Home, "workspace");
 
@@ -383,9 +383,12 @@ public sealed partial class ClientV2FaceTests
                 Assert.AreEqual(1, Held(root));
                 await Assert.ThrowsExactlyAsync<JsonRpcException>(() => DiscoveryClose(reader, root, ct));
             }
+            var initialLists = lab.Calls("session/list").Length;
+            File.WriteAllText(Path.Combine(sample.Home, "no-list"), "");
             if (crash) await lab.CrashServiceAsync();
             else await lab.StopAsync(restart: true);
             await LinkHarness.Until(() => roots.All(root => Held(root) >= 2), "both background holds", 25000).WaitAsync(ct);
+            Assert.HasCount(initialLists, lab.Calls("session/list"));
             await lab.CheckHostAsync(reader, 1, ct);
             Assert.HasCount(2, lab.Calls("session/resume"));
             foreach (var root in roots)
@@ -402,10 +405,7 @@ public sealed partial class ClientV2FaceTests
                     Assert.AreEqual(0, Empty(root));
                     await Assert.ThrowsExactlyAsync<JsonRpcException>(() => DiscoveryClose(reader, root, ct));
                 }
-                // Signal the scripted agent via its fixture. The list is
-                // only a deterministic point to emit the pending updates.
-                File.WriteAllText(Path.Combine(sample.Home, "finish.txt"), root);
-                await DiscoveryList(reader, null, ct);
+                File.WriteAllText(Path.Combine(sample.Home, root == sample.First ? "release-first" : "release-second"), "");
                 await LinkHarness.Until(() => Empty(root) == 1, "the selected terminal ended", 10000).WaitAsync(ct);
                 Assert.AreEqual(1, reader.Routed.Count(r => r.Address == root && r.Update["exitStatus"] is not null));
                 await DiscoveryClose(reader, root, ct);

@@ -14,7 +14,7 @@ internal static partial class NativeProcessAgent
         var history = Path.Combine(directory, "source.jsonl");
         var calls = Path.Combine(directory, "calls.jsonl");
         var recording = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_RECORDING");
-        var discovery = File.Exists(Path.Combine(directory, "pages.jsonl")) ? new Discovery(directory) : null;
+        var discovery = File.Exists(Path.Combine(directory, "pages.jsonl")) ? new Discovery(directory, root, recording) : null;
         var receipts = new Dictionary<string, string>(StringComparer.Ordinal);
         async Task Pause(string point)
         {
@@ -74,24 +74,9 @@ internal static partial class NativeProcessAgent
                 case "session/resume" when ((string?)parameters?["sessionId"] == root):
                     if (!string.IsNullOrEmpty(recording))
                     {
-                        // A root-only export has no RPC envelope. Read the
-                        // recording in place, including the negative case.
-                        bool addressed = Path.GetFileName(recording) == "wire-1.jsonl";
-                        var control = Path.Combine(directory, "empty-children.txt");
-                        foreach (var saved in File.ReadLines(recording))
-                        {
-                            var row = JsonNode.Parse(saved)!.AsObject();
-                            if (!addressed)
-                            {
-                                if ((string?)row["sessionUpdate"] == "replay_complete" && File.Exists(control))
-                                    foreach (var child in File.ReadLines(control))
-                                        Emit(new JsonObject { ["sessionUpdate"] = "replay_complete" }, child);
-                                Emit(row);
-                            }
-                            else if (row.ContainsKey("reply")) Reply([]);
-                            else Emit(row["update"]!.DeepClone(), (string)row["sessionId"]!);
-                        }
-                        if (!addressed) Reply([]);
+                        foreach (var item in RecordedFrames(directory, recording, root))
+                            if (item is null) Reply([]);
+                            else Emit(item["update"]!.DeepClone(), (string)item["sessionId"]!);
                         break;
                     }
                     foreach (var row in File.ReadLines(history)) Emit(JsonNode.Parse(row)!);

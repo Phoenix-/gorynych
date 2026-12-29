@@ -20,6 +20,7 @@ public sealed partial class ClientV2FaceTests
         internal readonly string Workspace = cwd ?? Directory.CreateDirectory(Path.Combine(home, "workspace")).FullName;
         internal readonly string Root = root;
         internal string? Recording { get; init; }
+        internal string? TreeRecording { get; init; }
         internal string[] OtherRoots { get; init; } = [];
         readonly string exe = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_EXE") ?? BridgeTests.ServiceExe();
         Process? service;
@@ -86,6 +87,7 @@ public sealed partial class ClientV2FaceTests
                 info.Environment["PATH"] = home + Path.PathSeparator + info.Environment["PATH"];
                 info.Environment["GORYNYCH_TEST_NATIVE_FIXTURE"] = home;
                 info.Environment["GORYNYCH_TEST_NATIVE_RECORDING"] = Recording;
+                info.Environment["GORYNYCH_TEST_NATIVE_TREE_RECORDING"] = TreeRecording;
             }
             return info;
         }
