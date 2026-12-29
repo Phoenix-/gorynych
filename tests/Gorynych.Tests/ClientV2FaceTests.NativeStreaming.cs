@@ -52,6 +52,81 @@ public sealed partial class ClientV2FaceTests
         lab.NoJournal();
     }
 
+    // A harness may never emit an exit or final status for abandoned
+    // work. Only a quiet snapshot of the owner releases the old declarations.
+    [TestMethod]
+    [DataRow("terminal", true)]
+    [DataRow("terminal", false)]
+    [DataRow("tool_call", true)]
+    [DataRow("tool_call", false)]
+    public void NativeStreamingQuietOwnerForgetsAbandonedWork(string kind, bool duringReplay)
+    {
+        var transcript = new NativeTranscript(Session, follow: true, work: true, streaming: true);
+        string field = kind == "terminal" ? "terminalId" : "toolCallId";
+        void Declare(string id, bool history = false) => transcript.Project(new NativeSessionUpdate(Session, null, new()
+        {
+            ["sessionUpdate"] = kind + "_update", [field] = id,
+        }) { History = history });
+        void State(string state, JsonArray? list) => transcript.Project(new NativeSessionUpdate(Session, null, new()
+        {
+            ["sessionUpdate"] = "state_update", ["state"] = state, ["background"] = list,
+        }));
+        JsonArray Work() => new(new JsonObject { ["type"] = kind, [field] = "job-0" });
+
+        if (duringReplay)
+            for (int i = 0; i < 2048; ++i) Declare("job-" + i, history: true);
+        transcript.Project(new NativeSessionUpdate(Session, null, new() { ["sessionUpdate"] = "replay_complete" }));
+        if (!duringReplay)
+        {
+            State("running", []);
+            transcript.ValidateOpening();
+            for (int i = 0; i < 2048; ++i) Declare("job-" + i);
+        }
+        State("idle", []);
+        transcript.ValidateOpening();
+        Assert.ThrowsExactly<JsonRpcException>(() => State("running", Work()));
+        Assert.IsFalse(transcript.HasBackground);
+
+        // Unreported background, foreground waits and listed work preserve it.
+        transcript = new NativeTranscript(Session, follow: true, work: true, streaming: true);
+        Declare("job-0", history: true);
+        transcript.Project(new NativeSessionUpdate(Session, null, new() { ["sessionUpdate"] = "replay_complete" }));
+        State("idle", null);
+        transcript.ValidateOpening();
+        State("running", []);
+        State("idle", Work());
+        Assert.IsTrue(transcript.HasBackground);
+        State("running", []);
+        State("idle", Work());
+        Assert.IsTrue(transcript.CanSnapshot);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void NativeStreamingQuietOwnerDoesNotForgetAnotherOwnersWork(bool rootQuiet)
+    {
+        var transcript = new NativeTranscript(Session, follow: true, work: true, streaming: true);
+        void Project(string address, JsonObject row) =>
+            transcript.Project(new NativeSessionUpdate(address, address == Session ? null : Session, row));
+        JsonObject Quiet() => FollowRow("""{"sessionUpdate":"state_update","state":"idle","background":[]}""");
+        JsonObject Active() => FollowRow("""
+            {"sessionUpdate":"state_update","state":"running","background":[{"type":"terminal","terminalId":"same"}]}
+            """);
+        Project(Session, new() { ["sessionUpdate"] = "replay_complete" });
+        Project(Session, Quiet());
+        transcript.ValidateOpening();
+        Project(Session, new() { ["sessionUpdate"] = "subagent_update", ["sessionId"] = "worker" });
+        foreach (var owner in new[] { Session, "worker" })
+            Project(owner, new() { ["sessionUpdate"] = "terminal_update", ["terminalId"] = "same" });
+        var quiet = rootQuiet ? Session : "worker";
+        var other = rootQuiet ? "worker" : Session;
+        Project(quiet, Quiet());
+        Project(other, Active());
+        Assert.IsTrue(transcript.HasBackground && transcript.CanSnapshot);
+        Assert.ThrowsExactly<JsonRpcException>(() => Project(quiet, Active()));
+    }
+
     [TestMethod]
     [DataRow("codex-acp")]
     [DataRow("claude-acp")]

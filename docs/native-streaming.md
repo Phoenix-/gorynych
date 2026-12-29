@@ -80,6 +80,16 @@ discards delivered rows as the readers advance. A gap requires an explicit
 new opening. The pilot also keeps current ownership, subagent addresses
 and unfinished work for routing and lifecycle decisions.
 
+The pilot releases terminal and tool IDs on their final updates. Some
+abandoned work never gets a final update. Under the
+[ACP v2 background rules](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+an explicit `idle` with `background: []` from the owner also clears
+its remaining declarations, provided a child mirror is not still listing
+work. A missing list, an empty list during a foreground wait or another
+address becoming idle cannot clear them. The next list needs current
+evidence for each terminal and tool. An address or a tool ID alone
+cannot restart work.
+
 A busy adapter can be waiting for approval or running a foreground or
 background task. Opening another reader in that state requires a complete
 retained opening. If the prefix has left the buffer, the service refuses
