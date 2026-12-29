@@ -142,6 +142,23 @@ the test window. Run the printed `native_pilot.py --steer --check`
 command for the recorded directory. It verifies adapter calls and
 records independently of what the editor displayed.
 
+## Reopening after a correction
+
+When a long history no longer fits in the shared opening, a second
+reader needs another replay from the adapter. During a foreground turn
+that request fails before it reaches the adapter. After a correction,
+the first reader can see the transition from running to idle before
+the host's private turn result arrives at the conductor.
+
+The [ordering test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeSteeringBoundary.cs)
+holds back just that result. The second reader waits for the prompt
+whose end the first reader saw, then the service checks the current
+route and activity again. The wait is cancellable. Closing that request
+does not cancel the original prompt. A new foreground blocks the replay.
+An idle snapshot before the prompt starts cannot trigger the wait, even
+with a stop reason. Once the turn has started, the transition to idle
+is sufficient even if the adapter omits the stop reason.
+
 ## Two tabs on one bridge
 
 [The recovery test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessSteeringRestore.cs)

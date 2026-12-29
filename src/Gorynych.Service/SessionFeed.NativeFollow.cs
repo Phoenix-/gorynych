@@ -325,6 +325,7 @@ internal sealed partial class SessionFeed
         internal Guid? SteerInterval;
         internal readonly HashSet<NativeSteer> SteeringInputs = [];
         internal bool Idle;
+        internal Task? PublishedTerminal; // clientsGate, set only by a root terminal
         internal bool CanSnapshot;
         internal readonly JsonObject Result = result;
         internal readonly List<NativeTranscript.Frame> Frames = [];
@@ -475,9 +476,18 @@ internal sealed partial class SessionFeed
                         if (rows.LastOrDefault(f => f.Session == feed.SessionId && f.Kind == "state_update") is { } state)
                         {
                             var activity = UpdateMetadata.Text(state.Value["state"]);
+                            // As in the host projection, a foreground must
+                            // precede idle. A stop reason alone cannot bind
+                            // a stale snapshot to a newly submitted prompt.
+                            Idle = activity == "idle";
+                            if (!Idle) PublishedTerminal = null;
+                            else if (feed.PendingAdapterPrompt is { Insertion.ForwardedForAcceptance: true } pending &&
+                                pending.Route == Link && (ForegroundActive == true ||
+                                    rows.Any(f => f.Session == feed.SessionId && f.Kind == "state_update" &&
+                                        UpdateMetadata.Text(f.Value["state"]) is "running" or "requires_action")))
+                                PublishedTerminal = pending.NativeTurn;
                             ForegroundActive = activity is "running" or "requires_action";
                             SteerInterval = activity == "running" ? interval : null;
-                            Idle = activity == "idle";
                         }
                         var busy = work && ForegroundActive == true;
                         if (!busy && !transcript.HasBackground) feed.nativeUse = null;
@@ -570,14 +580,24 @@ internal sealed partial class SessionFeed
             return stream.RefreshAsync(stream.Lifetime);
         }
 
-        internal void EndPrompt(bool uncertain)
+        internal void EndPrompt(bool uncertain, TaskCompletionSource ended)
         {
             lock (feed.clientsGate)
             {
+                // A concurrent terminal page must see either the pending
+                // prompt or its released turn gate, never a gap in between.
                 feed.PendingAdapterPrompt = null;
-                if (!stream.CurrentUnderGate) return;
-                stream.UncertainInput |= uncertain;
-                if (stream.UnusedUnderGate) stream.StopUnderGate(failed: false);
+                try
+                {
+                    if (!stream.CurrentUnderGate) return;
+                    stream.UncertainInput |= uncertain;
+                    if (stream.UnusedUnderGate) stream.StopUnderGate(failed: false);
+                }
+                finally
+                {
+                    feed.TurnGate.Release();
+                    ended.TrySetResult();
+                }
             }
         }
 

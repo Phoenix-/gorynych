@@ -11,6 +11,27 @@ internal sealed partial class SessionFeed
     internal readonly SemaphoreSlim NativeResume = new(1, 1);
     internal volatile bool Relaying;
 
+    // A follow page can publish the terminal to a reader ahead of the
+    // host's internal prompt result. Only join that particular turn. An
+    // idle snapshot before the next prompt starts is no reason to await it.
+    // The usual route, work and turn checks still run under OpenGate.
+    internal async Task DrainRefetchTerminalAsync(ClientConnection client, CancellationToken ct)
+    {
+        NativeStream stream;
+        Task ending;
+        lock (clientsGate)
+        {
+            if (native is not { Partial: true, Idle: true, CurrentUnderGate: true,
+                    PublishedTerminal: { IsCompleted: false } terminal } current ||
+                current.Readers.ContainsKey(client) || nativeUse is not null) return;
+            stream = current;
+            ending = terminal;
+        }
+        await ending.WaitAsync(ct);
+        lock (clientsGate)
+            if (!stream.CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
+    }
+
     internal NativeStream? RefetchFor(ClientConnection client)
     {
         lock (clientsGate)

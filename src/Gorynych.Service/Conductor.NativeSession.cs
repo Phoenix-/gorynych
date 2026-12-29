@@ -215,9 +215,7 @@ public sealed partial class Conductor
         }
         finally
         {
-            sender.EndPrompt(insertion.ForwardedForAcceptance && !completed);
-            feed.TurnGate.Release();
-            ended.TrySetResult();
+            sender.EndPrompt(insertion.ForwardedForAcceptance && !completed, ended);
         }
     }
 

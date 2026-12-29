@@ -95,6 +95,7 @@ public sealed partial class Conductor
                 HostPrompts: null or { Count: 0 } } current && current.Agent == record.Agent;
 
         await host.AwaitHostOfAsync(record, ct);
+        if (NativePilot) await feed.DrainRefetchTerminalAsync(client, ct);
         bool follow = options.FollowNativeHistoryForTests;
         SessionFeed.NativeReader? reader = null;
         (HostLink Link, NativeIngress.Cursor Start)? opening = null;

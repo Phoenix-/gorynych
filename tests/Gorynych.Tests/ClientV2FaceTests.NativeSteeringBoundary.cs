@@ -6,6 +6,107 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
+    [TestMethod]
+    [DataRow("claude-acp", false)]
+    [DataRow("codex-acp", false)]
+    [DataRow("claude-acp", true)]
+    [DataRow("codex-acp", true)]
+    public async Task NativePilotSteerRefetchWaitsForTheVisibleEndToReachTheConductor(string name, bool nextTurn)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(name, existing: name, pilot: true, process: true) { Steer = true };
+        await using var first = await lab.Connect(ct);
+        await using var second = await lab.Connect(ct);
+        lab.History = async () =>
+        {
+            for (int i = 0; i < 310; ++i) await lab.Message("agent_message", "old-" + i, "before");
+            if (lab.Resumes == 1) return;
+            await lab.Message("user_message", "original", "start");
+            await lab.Message("user_message", "corrected", PilotText);
+        };
+        lab.Answer = async (_, _) =>
+        {
+            await lab.Message("user_message", "original", "start");
+            return new JsonObject { ["messageId"] = "original" };
+        };
+        await FollowLab.Open(first, ct);
+        await lab.Active(1, ct);
+        var accepted = await first.Rpc.SendRequestAsync("session/prompt", Prompt("start"), ct);
+        Assert.AreEqual("original", (string?)accepted?["messageId"]);
+        // A prior idle snapshot cannot complete this just-acknowledged
+        // prompt or make a reader wait for a turn which has yet to start.
+        await lab.State("idle");
+        await LinkHarness.Until(() => first.Rows.Any(TurnEnd), "stale idle").WaitAsync(ct);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => FollowLab.Open(second, ct));
+        await lab.State("running");
+        await LinkHarness.Until(() => first.Rows.Any(r => (string?)r["state"] == "running"), "running").WaitAsync(ct);
+        EchoPilotCorrection(lab);
+        var answer = await first.Rpc.SendRequestAsync(GorynychProtocol.MethodSteering, PilotSteer(Session), ct);
+        Assert.AreEqual("injected", (string?)answer?["outcome"]);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => FollowLab.Open(second, ct));
+
+        // The reader can see idle through an independent page before the
+        // host's internal turn result releases the conductor's turn gate.
+        var wire = lab.Hosts.WireOf(lab.Hosts[name]);
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        wire.HoldBackFromService(line => line.Contains("\"stopReason\"") &&
+            JsonNode.Parse(line)?["result"]?["stopReason"] is not null && held.TrySetResult());
+        Task reopen;
+        try
+        {
+            if (!nextTurn) await lab.State("idle");
+            else await lab.Emit(new JsonObject
+            {
+                ["sessionUpdate"] = "state_update", ["state"] = "idle", ["background"] = new JsonArray(),
+            });
+            await held.Task.WaitAsync(ct);
+            await LinkHarness.Until(() => first.Rows.LastOrDefault(r => r["state"] is not null)?["state"]?.ToString() == "idle",
+                "visible end of turn").WaitAsync(ct);
+            Assert.IsFalse(lab.Feed.HasNativeWork);
+            Assert.AreEqual(0, lab.Feed.TurnGate.CurrentCount);
+            using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var abandoned = FollowLab.Open(second, cancel.Token);
+            await Pending(abandoned);
+            await cancel.CancelAsync();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => abandoned);
+            await LinkHarness.Until(() => lab.Feed.NativeResume.CurrentCount == 1, "cancelled wait").WaitAsync(ct);
+            Assert.AreEqual(0, lab.Feed.TurnGate.CurrentCount);
+
+            reopen = FollowLab.Open(second, ct);
+            await Pending(reopen);
+            if (nextTurn)
+            {
+                await lab.State("running");
+                await LinkHarness.Until(() => lab.Feed.HasNativeWork, "new foreground").WaitAsync(ct);
+            }
+        }
+        finally { await wire.LetGoToServiceAsync(); }
+        if (nextTurn)
+        {
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => reopen);
+            Assert.AreEqual(1, lab.Resumes);
+            await lab.State("idle");
+            await LinkHarness.Until(() => !lab.Feed.HasNativeWork, "new foreground ended").WaitAsync(ct);
+            await FollowLab.Open(second, ct);
+        }
+        else await reopen;
+        await lab.Active(2, ct);
+        Assert.AreEqual(2, lab.Resumes);
+        Assert.HasCount(2, lab.Calls);
+        foreach (var reader in new[] { first, second })
+            Assert.AreEqual(1, reader.Rows.Count(r => (string?)r["messageId"] == "corrected"));
+        lab.NoJournal();
+
+        async Task Pending(Task open)
+        {
+            await LinkHarness.Until(() => lab.Feed.NativeResume.CurrentCount == 0 || open.IsCompleted,
+                "second opening").WaitAsync(ct);
+            Assert.IsFalse(open.IsCompleted);
+            Assert.AreEqual(1, lab.Resumes);
+        }
+    }
+
     static void EchoPilotCorrection(NativeSessionLab lab)
     {
         lab.Answer = async (_, _) =>

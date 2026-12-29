@@ -79,9 +79,9 @@ The probe makes a pair of disposable service directories under
 and a missing-library failure in the runtime copy. Both test phases use
 the second copy. The queue retains its own SQLite library. The probe
 selects scripted inputs only and leaves the two TRX reports and smoke logs
-in the printed directory. The transport phase covers 150 cases. There
-are 31 discovery checks and 113 [pilot checks](native-pilot.md) on one
-hosted adapter at a time. Of those pilot cases, 43 cover
+in the printed directory. The transport phase covers 154 cases. There
+are 31 discovery checks and 117 [pilot checks](native-pilot.md) on one
+hosted adapter at a time. Of those pilot cases, 47 cover
 [steering](native-steering.md). Six further checks verify that other
 profiles cannot borrow the pilot's steering grant.
 The queue phase has 104 cases. The original 26 cover delivery, interruption
