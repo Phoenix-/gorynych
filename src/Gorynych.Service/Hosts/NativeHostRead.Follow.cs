@@ -6,7 +6,10 @@ namespace Gorynych.Service.Hosts;
 
 internal static partial class NativeHostRead
 {
-    internal sealed record NewStart(HostLink Link, Guid Connection, long Position, Guid? KeyOpening = null);
+    internal sealed record NewStart(HostLink Link, Guid Connection, long Position, Guid? KeyOpening = null)
+    {
+        internal long? PilotThrough { get; init; }
+    }
 
     // The host does not know the new ID yet. Take a source boundary before
     // session/new, then filter the retained suffix by the ID in its response.

@@ -33,7 +33,11 @@ An empty selection supports starting from scratch. A successful
 limit is eight roots including viewers and creations. An unanswered
 creation reserves space until the service exits. A ninth creation is
 refused before dispatch. A returned ID already used by another tab
-cannot grant access, including an unopened viewer.
+cannot grant access, including an unopened viewer. The adapter-facing
+reader checks the ID against its live roots and child addresses before
+registering the new root. A duplicate child ID must leave the parent
+connected and able to announce that child again. The reader also records
+the response position before any subsequent live notification.
 
 The creator can submit as soon as its answer has reached the wire.
 Other clients discover the new root through an `added` notification

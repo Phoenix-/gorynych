@@ -64,6 +64,15 @@ internal static partial class NativeProcessAgent
                     return;
                 case "session/resume" when selected is not null:
                     foreach (var row in Messages()) emit(row.DeepClone(), root);
+                    var announced = Path.Combine(home, "announce-child");
+                    if (File.Exists(announced))
+                    {
+                        var child = File.ReadAllText(announced);
+                        emit(new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = child }, root);
+                        emit(new JsonObject { ["sessionUpdate"] = "agent_message", ["messageId"] = "answer-1",
+                            ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "Child answer" }) }, child);
+                        emit(new JsonObject { ["sessionUpdate"] = "replay_complete" }, child);
+                    }
                     emit(new JsonObject { ["sessionUpdate"] = "replay_complete" }, root);
                     State("idle");
                     reply([]);
@@ -74,6 +83,15 @@ internal static partial class NativeProcessAgent
                     Message(new JsonObject { ["sessionUpdate"] = "user_message", ["messageId"] = id,
                         ["content"] = parameters["prompt"]!.DeepClone() });
                     State("running");
+                    var childPath = Path.Combine(home, "announce-child");
+                    if (File.Exists(childPath))
+                    {
+                        var knownChild = File.ReadAllText(childPath);
+                        emit(new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = knownChild }, root);
+                        emit(new JsonObject { ["sessionUpdate"] = "agent_message", ["messageId"] = "answer-" + number,
+                            ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "Child continues" }) },
+                            knownChild);
+                    }
                     JsonObject Answer() => new()
                     {
                         ["sessionUpdate"] = "agent_message", ["messageId"] = "answer-" + number,

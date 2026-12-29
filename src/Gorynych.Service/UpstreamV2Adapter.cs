@@ -242,7 +242,9 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         if (Ingress is not null && request.Method == AcpMethods.Agent.SessionNew &&
             parameters?["_meta"] is JsonObject creation &&
             creation.Remove(Hosts.NativeHostRead.Key, out var reservation))
-            return await CreateWithKeysAsync(request, parameters, creation, reservation, ct);
+            return UpdateMetadata.Text(reservation) == "pilot"
+                ? await CreatePilotAsync(request, parameters, creation, ct)
+                : await CreateWithKeysAsync(request, parameters, creation, reservation, ct);
         if (request.Method == AcpMethods.Agent.SessionPrompt && sessionId is not null)
         {
             try

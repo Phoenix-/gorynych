@@ -231,7 +231,7 @@ internal sealed partial class SessionFeed
             throw Conductor.NativeHistoryUnavailable();
         var stream = new NativeStream(this, link, RouteEvidenceEpoch,
             new(start.Connection, SessionId, start.Position), new() { ["sessionId"] = SessionId }, created: true, work)
-            { KeyOpening = start.KeyOpening, Restriction = restriction };
+            { KeyOpening = start.KeyOpening, Restriction = restriction, PriorReply = start.PilotThrough };
         var reader = await RegisterNativeAsync(client, stream, first: true, ct);
         // No replay marker on session/new. Drain from index zero, including
         // notifications the host observed before we even knew the new ID.
@@ -257,7 +257,7 @@ internal sealed partial class SessionFeed
             await stream.RefreshAsync(ct, initial: first);
             lock (clientsGate)
             {
-                var literal = first && stream.PriorReply is null;
+                var literal = first && (stream.Created || stream.PriorReply is null);
                 if (!reader.CurrentUnderGate || !literal && (stream.ForegroundActive is null || !stream.CanSnapshot))
                     throw Conductor.NativeHistoryUnavailable();
                 if (!first || !stream.Created)

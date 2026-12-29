@@ -17,8 +17,8 @@ public sealed partial class AdapterHost
     {
         if (parameters?["_meta"] is not JsonObject meta ||
             meta[NativeHostRead.Key] is not JsonObject start || !start.ContainsKey("pilot")) return null;
-        meta.Remove(NativeHostRead.Key);
-        if (meta.Count == 0) parameters.Remove("_meta");
+        // The projection consumes this flag before the upstream write.
+        meta[NativeHostRead.Key] = "pilot";
         if (options.Ingress is not { } ingress || start.Count != 2 || NativeHostRead.Id(start["pilot"]) is not { } id ||
             start["position"] is not JsonValue at || !at.TryGetValue<long>(out var position) || position < 0 ||
             Text(parameters["cwd"]) is not { } folder || !Path.IsPathFullyQualified(folder) ||
@@ -37,14 +37,14 @@ public sealed partial class AdapterHost
         if (request.Pilot is not { } start || current != request.Connection || request.Connection.IsLost ||
             subagents.RootOf(root) is not null || publishedPilot.Contains(root) ||
             request.Connection.PilotCreations.Count >= NativeDiscovery.Limit) return;
-        var boundary = options.Ingress!.Boundary();
-        if (boundary.Connection != start.Connection) return;
+        if (NativeHostRead.PilotReply(result["_meta"] as JsonObject, start.Connection, start.Position) is not { } through)
+            return;
         var response = (JsonObject)result.DeepClone();
         (response["_meta"] ??= new JsonObject())[NativeHostRead.Key] = new JsonObject
         {
             ["connection"] = start.Connection.ToString("D"), ["position"] = start.Position,
         };
-        request.Connection.PilotCreations.TryAdd(root, new(start, boundary.Position, response.ToJsonString()));
+        request.Connection.PilotCreations.TryAdd(root, new(start, through, response.ToJsonString()));
     }
 
     bool PublishPilot(Connection connection, string root, string scope, NativeIngress ingress)

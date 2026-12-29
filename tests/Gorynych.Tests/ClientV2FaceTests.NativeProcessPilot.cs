@@ -409,6 +409,42 @@ public sealed partial class ClientV2FaceTests
         lab.CheckDisk(PilotText, "New sample", "Review sample report");
     }
 
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task NativeProcessPilotCreationCannotClaimAChild(string name)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        string child = sample.Outside;
+        File.WriteAllText(Path.Combine(sample.Home, "announce-child"), child);
+        File.WriteAllText(Path.Combine(sample.Home, "repeat-id"), child);
+        await lab.StartAsync(PilotMode, ct);
+        await using (var user = await lab.ClientAsync(PilotMode, false, ct))
+        {
+            await user.Resume(sample.First, ct);
+            await lab.CheckHostAsync(user, 1, ct);
+            Assert.AreEqual(1, user.Routed.Count(r => r.Address == child &&
+                (string?)r.Update["sessionUpdate"] == "replay_complete"));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotNew(user, lab.Workspace, ct));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => user.Resume(child, ct));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(user, child, ct));
+            Assert.IsFalse(user.ListChanges.Any(r => (string?)r["sessionId"] == child));
+            Assert.AreEqual("input-2", await PilotSend(user, sample.First, ct));
+            await PilotWait(user, sample.First, "Amber reply 2", ct);
+            Assert.IsFalse(user.Routed.Any(r => r.Address == child && (string?)r.Update["messageId"] == "input-2"));
+            await PilotWait(user, child, "Child continues", ct);
+            CollectionAssert.AreEqual(new[] { "Child answer", "Child continues" }, PilotAnswers(user, child));
+        }
+        await lab.StopAsync(restart: false);
+        Assert.HasCount(1, lab.Calls("session/prompt"));
+        Assert.HasCount(1, lab.Calls("session/new"));
+        Assert.HasCount(1, lab.Calls("session/resume"));
+        lab.CheckDisk(PilotText, "Amber reply");
+    }
+
     static async Task<string> PilotNew(ProcessReader client, string cwd, CancellationToken ct)
     {
         var result = await client.Rpc.SendRequestAsync("session/new", new JsonObject

@@ -209,6 +209,11 @@ internal sealed class UpstreamV2Session
         lock (gate) nativeReply = true;
     }
 
+    internal void FollowCreation()
+    {
+        lock (gate) nativeFollow = true;
+    }
+
     public bool NativeFollow { get { lock (gate) return nativeFollow; } }
 
     public Task BeginReplay(bool follow = false)

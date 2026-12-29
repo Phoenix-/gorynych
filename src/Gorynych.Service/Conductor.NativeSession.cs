@@ -84,6 +84,15 @@ public sealed partial class Conductor
                     NativeHostRead.Id(bound) != start.KeyOpening) throw NativeHistoryUnavailable();
                 if (meta.Count == 0) response.Meta = null;
             }
+            else if (pilot is not null)
+            {
+                if (response.Meta is not { } meta ||
+                    NativeHostRead.PilotReply(meta, start.Connection, start.Position) is not { } through)
+                    throw NativeHistoryUnavailable();
+                start = start with { PilotThrough = through };
+                meta.Remove(NativeHostRead.Key);
+                if (meta.Count == 0) response.Meta = null;
+            }
             var id = response.SessionId;
             if (string.IsNullOrWhiteSpace(id) || removed.ContainsKey(id) || feeds.ContainsKey(id) ||
                 store.Get(id) is not null || !host.AllowsNativeCreation(link, pilot) ||
