@@ -1,0 +1,144 @@
+using Gorynych.Service;
+
+namespace Gorynych.Tests;
+
+[TestClass]
+public sealed class NativeAssignmentClientTests
+{
+    readonly string db = TestDirs.StoragePath(Path.Combine(TestDirs.New(), "mailbox.json"));
+    readonly string directory = TestDirs.New();
+    readonly NativeMailRoute pair = new(new("local", "claude-acp", "parent"), new("local", "codex-acp", "child"));
+
+    (MailboxStore Box, ReportStore Reports, NativeAssignmentClient Client) Open()
+    {
+        var box = new MailboxStore(db);
+        var reports = new ReportStore(directory, sqliteDatabase: db);
+        return (box, reports, new(box, reports, pair));
+    }
+
+    MailboxStore.AcpClaim Start(string id, bool confirm)
+    {
+        var (box, _, worker) = Open();
+        var task = worker.Delegate(pair.Sender, id, "same instruction");
+        var permit = worker.Current(id);
+        var claim = box.ClaimAcpHeadForTests(permit.Child, pair.Target.Agent, (long)task["sequence"]!, permit)!;
+        Assert.IsNotNull(claim);
+        Assert.IsTrue(box.RecordAcpReplyForTests(claim, "native-" + id));
+        if (confirm) Assert.IsTrue(box.ConfirmAcpInsertionForTests(claim, "native-" + id));
+        return claim;
+    }
+
+    [TestMethod]
+    public void PlainDeliveryCannotEscalateOrReuseAnOldAssignmentRevision()
+    {
+        var (box, _, worker) = Open();
+        Assert.ThrowsExactly<UnauthorizedAccessException>(() => worker.Delegate(pair.Target, "work", "task"));
+        var row = worker.Delegate(pair.Sender, "work", "task");
+        var seq = (long)row["sequence"]!;
+        var task = worker.Current("work");
+        Assert.IsNull(box.ClaimAcpHeadForTests(task.Child, pair.Target.Agent, seq));
+        Assert.IsNull(box.ClaimAcpHeadForTests(task.Child, pair.Target.Agent, seq, task with { Parent = "other" }));
+        Assert.IsNull(box.ClaimAcpHeadForTests(task.Child, pair.Target.Agent, seq, task with { Generation = "old" }));
+        box.TransitionAssignment(task.Id, task.Child, 1, "b", "blocked", "paused", generation: task.Generation);
+        box.TransitionAssignment(task.Id, task.Child, 2, "o", "open", "", generation: task.Generation);
+        Assert.IsNull(box.ClaimAcpHeadForTests(task.Child, pair.Target.Agent, seq, task));
+        var revised = worker.Current("work");
+        Assert.AreEqual(3L, revised.Revision);
+        var claim = box.ClaimAcpHeadForTests(task.Child, pair.Target.Agent, seq, revised);
+        Assert.IsNotNull(claim);
+        Assert.IsFalse(box.RecordAcpReplyForTests(claim with { Assignment = task }, "native"));
+        var cold = Open();
+        Assert.AreEqual(claim, MailboxStore.AcpClaimOf(cold.Box.Find("work")!));
+        Assert.IsTrue(cold.Box.InterruptAcpClaimForTests(claim));
+        Assert.ThrowsExactly<InvalidOperationException>(() => cold.Client.Publish(pair.Target, claim, "native", "result"));
+        Assert.AreEqual("uncertain", (string?)cold.Box.FindAssignment("work", task.Child)!["delivery"]);
+        Assert.IsEmpty(cold.Reports.List(task.Parent).Items);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void InputObservationAndAssignmentDeliveryCommitTogether(bool committed)
+    {
+        var claim = Start("work", confirm: false);
+        var (box, _, _) = Open();
+        static void Fail() => throw new IOException("lost commit response");
+        if (committed)
+        {
+            box.SqliteForTests.AfterCommitForTests = Fail;
+            box.SqliteForTests.ReadCommitIdentityForTests = () => throw new IOException("unavailable");
+        }
+        else box.SqliteForTests.BeforeCommitForTests = Fail;
+        Assert.ThrowsExactly<IOException>(() => box.ConfirmAcpInsertionForTests(claim, "native-work"));
+        var cold = Open();
+        Assert.AreEqual(committed, (bool)cold.Box.Find("work")!["delivered"]!);
+        Assert.AreEqual(committed ? "delivered" : "started",
+            (string?)cold.Box.FindAssignment("work", pair.Target.Participant)!["delivery"]);
+        Assert.IsNull(cold.Box.ClaimAcpHeadForTests(claim.Recipient, claim.Agent, claim.Sequence, claim.Assignment));
+        Assert.IsTrue(cold.Box.ConfirmAcpInsertionForTests(claim, "native-work"));
+        Assert.AreEqual("delivered", (string?)Open().Box.FindAssignment("work", pair.Target.Participant)!["delivery"]);
+    }
+
+    [TestMethod]
+    public void AssignmentResultsRequireTheExactParentChildAttemptAndNativeInput()
+    {
+        var one = Start("one", confirm: true);
+        var two = Start("two", confirm: true);
+        var (_, reports, worker) = Open();
+        string Publish(MailboxStore.AcpClaim claim, string user = "native-one", string result = "résultat") =>
+            worker.Publish(pair.Target, claim, user, result);
+        Assert.ThrowsExactly<UnauthorizedAccessException>(() => worker.Publish(pair.Sender, one, "native-one", "text"));
+        Assert.ThrowsExactly<InvalidOperationException>(() => Publish(one, "native-two"));
+        Assert.ThrowsExactly<InvalidOperationException>(() => Publish(one with { Assignment = two.Assignment }));
+        Assert.ThrowsExactly<InvalidOperationException>(() => Publish(one with { Key = two.Key }));
+        Assert.ThrowsExactly<InvalidOperationException>(() => Publish(one with { Agent = pair.Sender.Agent }));
+        Assert.IsEmpty(reports.List(pair.Sender.Participant).Items);
+        var id = Publish(one);
+        Assert.AreEqual(id, Publish(one));
+        Assert.ThrowsExactly<InvalidOperationException>(() => Publish(one, result: "different"));
+        Assert.ThrowsExactly<InvalidOperationException>(() => worker.QueueNotice(two, id));
+        Assert.ThrowsExactly<InvalidOperationException>(() => worker.Complete(pair.Target, two, id, "op", "done"));
+        Assert.ThrowsExactly<UnauthorizedAccessException>(() => worker.Complete(pair.Sender, one, id, "op", "done"));
+        var wrong = pair.Sender with { Agent = pair.Target.Agent };
+        Assert.ThrowsExactly<UnauthorizedAccessException>(() => reports.Read(id, wrong.Participant));
+        Assert.IsEmpty(reports.List(wrong.Participant).Items);
+        Assert.AreEqual("résultat", reports.Read(id, pair.Sender.Participant).Text);
+        var other = Publish(two, "native-two");
+        Assert.AreNotEqual(id, other);
+        Assert.HasCount(2, reports.List(pair.Sender.Participant).Items);
+        worker.Complete(pair.Target, one, id, "op", "done");
+        var cold = Open();
+        Assert.ThrowsExactly<InvalidOperationException>(() => cold.Client.Complete(pair.Target, one, id, "op", "different"));
+        Assert.AreEqual("open", (string?)cold.Box.FindAssignment("two", pair.Target.Participant)!["status"]);
+    }
+
+    [TestMethod]
+    [DataRow(1)]
+    [DataRow(2)]
+    [DataRow(3)]
+    public void PublicationRecoversTheSameExplicitResult(int at)
+    {
+        var attempt = Start("work", confirm: true);
+        var (_, reports, worker) = Open();
+        int writes = 0;
+        reports.SqliteForTests.BeforeCommitForTests = () =>
+        {
+            if (++writes == at) throw new IOException("publication interrupted");
+        };
+        const string body = "Résultat — 結果 🧭";
+        Assert.ThrowsExactly<IOException>(() => worker.Publish(pair.Target, attempt, "native-work", body));
+        var cold = Open();
+        if (at > 1)
+        {
+            Assert.ThrowsExactly<InvalidOperationException>(() =>
+                cold.Client.Publish(pair.Target, attempt, "native-work", "substituted"));
+        }
+        var id = cold.Client.Publish(pair.Target, attempt, "native-work", body);
+        Assert.IsTrue(cold.Reports.GetReport(id).ProducerAck);
+        cold.Client.QueueNotice(attempt, id);
+        var after = Open();
+        Assert.AreEqual(body, after.Reports.Read(id, pair.Sender.Participant).Text);
+        Assert.HasCount(1, after.Reports.List(pair.Sender.Participant).Items);
+        Assert.HasCount(1, after.Box.Read(pair.Sender.Participant, 0, 10, true));
+    }
+}

@@ -6,16 +6,46 @@ namespace Gorynych.Service;
 // tests creates these claims. The normal worker and Session Runtime never do.
 internal sealed partial class MailboxStore
 {
-    internal sealed record AcpClaim(string Id, long Sequence, string Recipient, string Agent, string Key);
+    internal sealed record AcpAssignment(string Id, string Generation, long Revision, string Parent, string Child);
+    internal sealed record AcpClaim(string Id, long Sequence, string Recipient, string Agent, string Key,
+        AcpAssignment? Assignment = null);
 
-    internal static AcpClaim? AcpClaimOf(JsonObject row) =>
-        row["acpSubmission"] is JsonObject submission && (bool?)row["started"] == true &&
-        (string?)submission["agent"] is { Length: > 0 } agent && (string?)submission["key"] is { Length: > 0 } key
-            ? new((string)row["id"]!, (long)row["sequence"]!, (string)row["recipient"]!, agent, key) : null;
+    internal static AcpClaim? AcpClaimOf(JsonObject row)
+    {
+        if (row["acpSubmission"] is not JsonObject submission || (bool?)row["started"] != true ||
+            (string?)submission["agent"] is not { Length: > 0 } agent || (string?)submission["key"] is not { Length: > 0 } key)
+            return null;
+        var id = (string)row["id"]!;
+        var recipient = (string)row["recipient"]!;
+        AcpAssignment? assignment = null;
+        if (row["assignmentId"] is not null || submission["revision"] is not null)
+        {
+            if ((string?)row["assignmentId"] != id || (bool?)row["delegation"] != true ||
+                (string?)row["assignmentGeneration"] is not { Length: > 0 } generation ||
+                (long?)submission["revision"] is not { } revision) return null;
+            assignment = new(id, generation, revision, (string)row["sender"]!, recipient);
+        }
+        return new(id, (long)row["sequence"]!, recipient, agent, key, assignment);
+    }
 
-    // One authorized local recipient, one queue head. Leave every other
-    // policy (holds, delegation, notices, steering and remote mail) alone.
-    internal AcpClaim? ClaimAcpHeadForTests(string recipient, string agent, long sequence)
+    // The test coordinator supplies the authorized parent-child pair.
+    // A letter or ordinary send permission cannot establish that relationship.
+    internal bool AcpAssignmentCurrentForTests(AcpAssignment task, long sequence, bool started = false)
+    {
+        lock (gate)
+            return SqliteEntry(task.Id, task.Child) is { } row && IsPending(row) &&
+                (long?)row["sequence"] == sequence && (string?)row["sender"] == task.Parent &&
+                (bool?)row["delegation"] == true && (bool?)row["spawnAssignment"] != true &&
+                (string?)row["assignmentId"] == task.Id && (string?)row["assignmentGeneration"] == task.Generation &&
+                assignments[task.Id] is JsonObject item && (string?)item["source"] == "delegation" &&
+                (bool?)item["coordinatorLifecycle"] != true && (long?)item["sequence"] == sequence &&
+                (string?)item["parent"] == task.Parent && (string?)item["child"] == task.Child &&
+                (string?)item["generation"] == task.Generation && (long?)item["revision"] == task.Revision &&
+                (string?)item["status"] == "open" && (string?)item["delivery"] == (started ? "started" : "queued");
+    }
+
+    // Only the queue head, never a hold, spawn, notice, steer or remote delivery.
+    internal AcpClaim? ClaimAcpHeadForTests(string recipient, string agent, long sequence, AcpAssignment? task = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(agent);
         lock (gate)
@@ -24,17 +54,35 @@ internal sealed partial class MailboxStore
             if (head is null || (long?)head["sequence"] != sequence || (string?)head["delivery"] != "queue" ||
                 (bool?)head["started"] == true || head["queueReason"] is not null ||
                 head["acpSubmission"] is not null || head["machineOrigin"] is not null ||
-                head["assignmentOutcomeNotice"] is not null || head["assignmentId"] is not null ||
+                head["assignmentOutcomeNotice"] is not null ||
                 (bool?)head["parentMessage"] == true || (bool?)head["approvedFullAccess"] == true ||
                 (bool?)head["forcedQueue"] == true || IsCoordinatorNotice(head) ||
                 (string?)head["sender"] is not { Length: > 0 } sender || sender == "service" ||
                 sender.StartsWith("outside:", StringComparison.Ordinal))
                 return null;
 
-            var claim = new AcpClaim((string)head["id"]!, sequence, recipient, agent, Guid.NewGuid().ToString());
-            return TryMarkStartedSqlite(claim.Id, recipient, sequence, null, true, null, null, 0, null,
-                new JsonObject { ["agent"] = agent, ["key"] = claim.Key }) ? claim : null;
+            var id = (string)head["id"]!;
+            if (task is null
+                ? head["assignmentId"] is not null || (bool?)head["delegation"] == true
+                : task.Id != id || task.Child != recipient || !AcpAssignmentCurrentForTests(task, sequence))
+                return null;
+
+            var claim = new AcpClaim(id, sequence, recipient, agent, Guid.NewGuid().ToString(), task);
+            var submission = new JsonObject { ["agent"] = agent, ["key"] = claim.Key };
+            if (task is not null) submission["revision"] = task.Revision;
+            return TryMarkStartedSqlite(id, recipient, sequence, null, true, null, null, 0, null, submission) ? claim : null;
         }
+    }
+
+    // A replacement coordinator can invalidate the writer while its
+    // successful COMMIT is still returning. Never use that stale cache
+    // to authorize transport, even if the cached task still looks open.
+    internal bool AcpClaimCurrentForTests(AcpClaim claim)
+    {
+        lock (gate)
+            return sqlite.IsCurrent() && SqliteEntry(claim.Id, claim.Recipient) is { } row &&
+                IsPending(row) && AcpClaimOf(row) == claim && row["acpSubmission"]!["messageId"] is null &&
+                (claim.Assignment is null || AcpAssignmentCurrentForTests(claim.Assignment, claim.Sequence, started: true));
     }
 
     // Called only after the previous writer has stopped. A missing reply
@@ -81,7 +129,14 @@ internal sealed partial class MailboxStore
             var copy = changes.Edit(row);
             if (observed) copy["delivered"] = true;
             else copy["acpSubmission"]!["messageId"] = messageId;
-            SaveSqliteChanges(changes, next, trimmedThrough);
+            // Observation settles the insertion without changing the outcome.
+            // A cancellation after dispatch can coexist with an observed input.
+            if (claim.Assignment is { } task && (assignments[task.Id] is not JsonObject item ||
+                (string?)item["generation"] != task.Generation || (long?)item["sequence"] != claim.Sequence ||
+                (string?)item["parent"] != task.Parent || (string?)item["child"] != task.Child ||
+                (string?)item["delivery"] != "started")) return false;
+            SaveSqliteChanges(changes, next, trimmedThrough,
+                observed && claim.Assignment is not null ? WithAssignmentDelivery(claim.Id, "delivered") : null);
             return true;
         }
     }

@@ -22,7 +22,8 @@ internal sealed record NativeMailRoute(NativeMailAddress Sender, NativeMailAddre
 
     internal JsonObject Accept(MailboxStore store, string id, string body, string? replyTo = null)
     {
-        if (!LocalTo(Target.Machine)) throw new InvalidOperationException("No local route.");
+        if (!LocalTo(Target.Machine) || id.StartsWith("report-", StringComparison.Ordinal))
+            throw new InvalidOperationException("Expected a local route and an ordinary request ID.");
         return store.Accept(id, Sender.Participant, Target.Participant, body, replyTo);
     }
 
@@ -34,7 +35,7 @@ internal sealed record NativeMailRoute(NativeMailAddress Sender, NativeMailAddre
         if (!Owns(entry)) throw new InvalidOperationException("Wrong mail route.");
         var copy = entry.DeepClone().AsObject();
         copy["sender"] = Sender.Root;
-        return MailboxLetter.Format(copy);
+        return (bool?)copy["delegation"] == true ? MailboxLetter.FormatDelegation(copy) : MailboxLetter.Format(copy);
     }
 }
 
@@ -50,7 +51,14 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
     readonly HashSet<string> previousIds = new(StringComparer.Ordinal);
     bool complete, idle, answered, invalid, withdrawn, consumed, dispatched;
     int evidenceBytes, liveStart;
-    (string Id, long Sequence)? approval;
+    sealed record Permission(string Id, long Sequence, MailboxStore.AcpAssignment? Assignment,
+        NativeAssignmentClient? Coordinator = null, string? Report = null)
+    {
+        internal bool CanSend(NativeMailRoute route, JsonObject head) =>
+            Report is null ? !Id.StartsWith("report-", StringComparison.Ordinal) :
+            Coordinator is not null && Coordinator.Ready(route, Report, head);
+    }
+    Permission? approval;
 
     NativeMailboxOpening(MailboxStore store, NativeMailRoute route, Stream pipe)
     {
@@ -184,15 +192,25 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
 
     // Policy can approve exactly this outstanding letter, once, on this
     // opening. Opening a writable user tab supplies no such authorization.
-    internal bool Approve(string id, long sequence)
+    internal bool Approve(string id, long sequence) => ApproveHead(new(id, sequence, null));
+
+    internal bool ApproveAssignment(MailboxStore.AcpAssignment task, long sequence) =>
+        route.Sender.Participant == task.Parent && route.Target.Participant == task.Child &&
+        store.AcpAssignmentCurrentForTests(task, sequence) && ApproveHead(new(task.Id, sequence, task));
+
+    internal bool ApproveNotice(NativeAssignmentClient coordinator, string report, long sequence) =>
+        ApproveHead(new("report-" + report, sequence, null, coordinator, report));
+
+    bool ApproveHead(Permission permit)
     {
         var head = store.Read(route.Target.Participant, 0, 1, pendingOnly: true).FirstOrDefault();
-        if (head is null || !route.Owns(head) || (string?)head["id"] != id || (long?)head["sequence"] != sequence ||
-            (bool?)head["started"] == true) return false;
+        if (head is null || !route.Owns(head) || (string?)head["id"] != permit.Id ||
+            (long?)head["sequence"] != permit.Sequence || (bool?)head["started"] == true ||
+            (head["assignmentId"] is not null) != (permit.Assignment is not null) || !permit.CanSend(route, head)) return false;
         lock (gate)
         {
             if (!Eligible || consumed || approval is not null) return false;
-            approval = (id, sequence);
+            approval = permit;
             return true;
         }
     }
@@ -208,7 +226,7 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
     internal async Task<MailboxStore.AcpClaim?> SubmitHeadAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        (string Id, long Sequence) offer;
+        Permission offer;
         lock (gate)
         {
             if (!Eligible || consumed || approval is not { } granted) return null;
@@ -230,10 +248,12 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
         bool Commit()
         {
             lock (gate) if (!Eligible) return false;
-            claim = store.ClaimAcpHeadForTests(route.Target.Participant, route.Target.Agent, offer.Sequence);
+            if (!offer.CanSend(route, entry)) return false;
+            claim = store.ClaimAcpHeadForTests(route.Target.Participant, route.Target.Agent, offer.Sequence, offer.Assignment);
+            if (claim is null || claim.Id != offer.Id || !store.AcpClaimCurrentForTests(claim)) return false;
             lock (gate)
             {
-                if (claim is null || claim.Id != offer.Id || !Eligible || ct.IsCancellationRequested) return false;
+                if (!Eligible || ct.IsCancellationRequested) return false;
                 liveStart = evidence.Count;
                 dispatched = true;
                 return true;
@@ -261,7 +281,7 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
             return false;
         lock (gate)
         {
-            if (!answered || invalid || !complete || dispatched && approval != (id, claim.Sequence) ||
+            if (!answered || invalid || !complete || dispatched && (approval?.Id != id || approval.Sequence != claim.Sequence) ||
                 !NativeMailboxEvidence.Matches(dispatched ? evidence.Skip(liveStart) : evidence,
                     route.Target.Root, message, route.Envelope(entry), replay: !dispatched)) return false;
         }

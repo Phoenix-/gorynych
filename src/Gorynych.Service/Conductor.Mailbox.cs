@@ -1291,10 +1291,7 @@ public sealed partial class Conductor
                 $"A review request allows read-only investigation, not edits. To answer, use reply_message with message_id \"{id}\". " +
                 "When you have no independent work, end this turn; that does not mean the whole task is complete.";
         }
-        if ((bool?)item["delegation"] == true)
-            return $"[Delegation · from parent session_id {sender} · assignment_id {item["assignmentId"]} · message_id {id}]\n{item["text"]}\n\n" +
-                $"{DelegationGuidance} {ParentAuthority} " +
-                $"Read this assignment with read_assignment (source {((bool?)item["spawnAssignment"] == true ? "spawn" : "delegation")}). {OutcomeOnce} End your turn when independent work is exhausted; later messages resume you.";
+        if ((bool?)item["delegation"] == true) return MailboxLetter.FormatDelegation(item);
         if ((bool?)item["parentMessage"] == true)
             return $"[Delegation · from parent session_id {sender} · message_id {id}]\n{item["text"]}\n\n" +
                 $"{DelegationGuidance} {ParentAuthority}";
