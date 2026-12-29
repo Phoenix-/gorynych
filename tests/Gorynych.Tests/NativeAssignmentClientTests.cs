@@ -126,6 +126,75 @@ public sealed class NativeAssignmentClientTests
     }
 
     [TestMethod]
+    public void NotificationKeepsTheAssignmentIfCancelledDuringReservation()
+    {
+        var task = Start("work", confirm: true);
+        var (_, reports, worker) = Open();
+        reports.BeforePublishForTests = _ => throw new IOException("lost report reservation");
+        Assert.ThrowsExactly<IOException>(() => worker.Publish(pair.Target, task, "native-work", "original"));
+
+        var stopped = Open();
+        Assert.IsTrue((bool?)stopped.Box.Find(task.Id)!["acpSubmission"]!["reservingReport"] == true);
+        Assert.IsEmpty(stopped.Reports.Inventory().Items);
+        var permit = task.Assignment!;
+        stopped.Box.TransitionAssignment(task.Id, permit.Parent, permit.Revision, "stop", "cancelled",
+            "withdrawn", generation: permit.Generation);
+        var cold = Open();
+        cold.Box.AssignmentCapacityForTests = 1;
+        Assert.ThrowsExactly<InvalidOperationException>(() => cold.Client.Delegate(pair.Sender, "new", "next"));
+        Assert.AreEqual(permit.Generation, cold.Client.Current(task.Id).Generation);
+        Assert.AreEqual("cancelled", (string?)cold.Box.FindAssignment(task.Id, permit.Parent)!["status"]);
+        Assert.IsNull(cold.Box.Find("new"));
+        Assert.IsEmpty(cold.Box.Read(permit.Parent, 0, 5, true));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void NotificationPreservesCompletedAssignmentUntilRelease(bool alternate)
+    {
+        var task = Start("work", confirm: true);
+        var (_, _, worker) = Open();
+        var id = worker.Publish(pair.Target, task, "native-work", "original");
+        worker.Complete(pair.Target, task, id, "finish", "complete");
+        worker.ReconcileNotice(task, id);
+        if (alternate)
+        {
+            // The newer terminal assignment has no report in flight.
+            var other = Start("other", confirm: true).Assignment!;
+            Open().Box.TransitionAssignment(other.Id, other.Parent, other.Revision, "cancel", "cancelled",
+                "withdrawn", generation: other.Generation);
+        }
+
+        var pressure = Open();
+        int limit = alternate ? 2 : 1;
+        pressure.Box.AssignmentCapacityForTests = limit;
+        if (alternate) pressure.Client.Delegate(pair.Sender, "next", "new work");
+        else
+        {
+            var refusal = Assert.ThrowsExactly<InvalidOperationException>(() => pressure.Client.Delegate(pair.Sender, "next", "new work"));
+            StringAssert.Contains(refusal.Message, "Assignment storage is full");
+        }
+
+        var cold = Open();
+        var notice = cold.Box.Read(pair.Sender.Participant, 0, 5, true).Single();
+        Assert.IsTrue(cold.Client.Ready(new(pair.Target, pair.Sender), id, notice));
+        Assert.AreEqual(task.Assignment!.Generation, cold.Client.Current(task.Id).Generation);
+        Assert.AreEqual("completed", (string?)cold.Box.FindAssignment(task.Id, pair.Sender.Participant)!["status"]);
+        if (alternate) Assert.IsNull(cold.Box.FindAssignment("other", pair.Sender.Participant));
+        var delivery = cold.Box.ClaimAcpHeadForTests(pair.Sender.Participant, pair.Sender.Agent,
+            (long)notice["sequence"]!, notice: id)!;
+        Assert.IsTrue(cold.Box.RecordAcpReplyForTests(delivery, "returned"));
+        Assert.IsTrue(cold.Box.ConfirmAcpInsertionForTests(delivery, "returned"));
+        cold.Client.ReconcileNotice(task, id);
+        Assert.AreEqual("retained", cold.Reports.GetReport(id).Status);
+        cold.Box.AssignmentCapacityForTests = limit;
+        cold.Client.Delegate(pair.Sender, "last", "unblocked");
+        Assert.IsNull(cold.Box.FindAssignment(task.Id, pair.Sender.Participant));
+        Assert.IsEmpty(cold.Box.Read(pair.Sender.Participant, 0, 5, true));
+    }
+
+    [TestMethod]
     public void NotificationCannotEvictItsSourceWhenOnlyOneLetterFits()
     {
         var task = Start("work", confirm: true);

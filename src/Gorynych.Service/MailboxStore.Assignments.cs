@@ -16,7 +16,10 @@ internal sealed partial class MailboxStore
         var copy = PrepareMap(assignments);
         while (copy.Count >= assignmentCapacity)
         {
-            var victim = sqliteAssignmentEligible.Where(p => copy.ContainsKey(p.Key)).Select(p => p.Key).FirstOrDefault();
+            // The assignment index uses the original message sequence as its sort key.
+            var victim = sqliteAssignmentEligible
+                .Where(p => copy.ContainsKey(p.Key) && !AcpReportNeedsAssignment(p.Key, p.Ticks))
+                .Select(p => p.Key).FirstOrDefault();
             if (victim is null) throw new InvalidOperationException("Assignment storage is full of active or unresolved assignments");
             copy.Remove(victim);
         }

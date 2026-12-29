@@ -10,6 +10,15 @@ internal sealed partial class MailboxStore
     internal sealed record AcpClaim(string Id, long Sequence, string Recipient, string Agent, string Key,
         AcpAssignment? Assignment = null);
 
+    static bool AcpReportPinned(JsonObject row) => row["acpSubmission"] is JsonObject attempt &&
+        (attempt["reservingReport"] is not null || attempt["pendingReport"] is not null);
+
+    // The message and assignment have independent retention limits. Keep
+    // the same generation resolvable even if its outcome is already final.
+    bool AcpReportNeedsAssignment(string id, long sequence) =>
+        sqlitePositions.TryGetValue(id, out var index) && entries[index] is JsonObject source &&
+        (long?)source["sequence"] == sequence && (string?)source["assignmentId"] == id && AcpReportPinned(source);
+
     internal static AcpClaim? AcpClaimOf(JsonObject row)
     {
         if (row["acpSubmission"] is not JsonObject submission || (bool?)row["started"] != true ||
