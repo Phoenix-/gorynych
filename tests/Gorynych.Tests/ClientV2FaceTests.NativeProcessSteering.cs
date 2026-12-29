@@ -56,6 +56,7 @@ public sealed partial class ClientV2FaceTests
                 : await user.Rpc.SendRequestAsync("session/resume", NativeHistoryCase.Request(sample.First), ct);
             root = created ? (string)opened!["sessionId"]! : sample.First;
             Assert.AreEqual(true, (bool?)opened?["_meta"]?[GorynychProtocol.MetaSessionSteering]);
+            await lab.CheckHostAsync(user, 1, ct);
             if (!created) await watcher.Resume(root, ct);
             await user.Resume(sample.Second, ct);
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotInject(user, sample.Watch, ct));
@@ -104,6 +105,7 @@ public sealed partial class ClientV2FaceTests
         await using (var cold = await lab.ClientAsync(PilotMode, bridge, ct))
         {
             await cold.Resume(root, ct);
+            await lab.CheckHostAsync(cold, 2, ct);
             CheckInput(cold);
             Assert.IsTrue(PilotAnswers(cold, root).Contains("received " + id));
         }
@@ -156,6 +158,8 @@ public sealed partial class ClientV2FaceTests
         {
             var opened = await user.Rpc.SendRequestAsync("session/resume", NativeHistoryCase.Request(root), ct);
             Assert.AreEqual(scenario != "unidentified", (bool?)opened?["_meta"]?[GorynychProtocol.MetaSessionSteering]);
+            // StopAsync needs the host slot to wait for its final log write before CheckDisk.
+            await lab.CheckHostAsync(user, 1, ct);
             await PilotSend(user, root, ct);
             await LinkHarness.Until(() => PilotRunning(user, root), "initial prompt").WaitAsync(ct);
             var keyed = PilotSteer(root);
@@ -207,6 +211,7 @@ public sealed partial class ClientV2FaceTests
         await using (var user = await lab.ClientAsync(PilotMode, true, ct, steeringIds: true))
         {
             await user.Resume(root, ct);
+            await lab.CheckHostAsync(user, 1, ct);
             await PilotSend(user, root, ct);
             await LinkHarness.Until(() => PilotRunning(user, root), "initial prompt").WaitAsync(ct);
             var attempt = PilotInject(user, root, ct);
@@ -266,6 +271,7 @@ public sealed partial class ClientV2FaceTests
         await using (var joining = await lab.ClientAsync(PilotMode, !bridge, ct))
         {
             await user.Resume(root, ct);
+            await lab.CheckHostAsync(user, 1, ct);
             if (!resumed) await PilotSend(user, root, ct);
             await LinkHarness.Until(() => PilotRunning(user, root), "a steerable turn").WaitAsync(ct);
             var attempt = PilotInject(user, root, ct);
