@@ -187,7 +187,7 @@ public sealed partial class Conductor
             ["prompt"] = request.Params!["prompt"]!.DeepClone(),
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = attempt },
         };
-        bool Withdrawn() => cancelled() || Draining || feed.NativeViewOnly || feed.ActiveNativeReader(client) != sender;
+        bool Withdrawn() => cancelled() || Draining || feed.Relaying || feed.NativeViewOnly || feed.ActiveNativeReader(client) != sender;
         var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         bool completed = false;
         await feed.TurnGate.WaitAsync(ct);

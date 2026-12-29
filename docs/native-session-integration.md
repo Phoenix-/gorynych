@@ -45,6 +45,11 @@ cards, independent background output and client reconnection.
 
 ## From opening to live output
 
+This section describes the original snapshot experiment. The multi-session
+[pilot](native-streaming.md) uses a bounded transfer buffer and starts
+sending pages before the upstream response. The cumulative snapshot limits
+below apply only to the earlier profiles.
+
 1. [Conductor.NativeHistory.cs](../src/Gorynych.Service/Conductor.NativeHistory.cs)
    admits an existing session only with `replayFrom: { "type": "start" }`.
    A client position in a local journal has no meaning here. The first client

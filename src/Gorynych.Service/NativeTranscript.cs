@@ -4,15 +4,18 @@ using Gorynych.Service.Hosts;
 
 namespace Gorynych.Service;
 
-// One native opening, read in increasing cursor order. A bad page ends
-// the opening. Nothing from a partly validated pull is published.
-internal sealed partial class NativeTranscript(string root, bool follow, bool created = false, bool work = false)
+// A failed opening cannot authorize a reader. A streamed prefix stays
+// provisional until all child markers, current state and the reply arrive.
+internal sealed partial class NativeTranscript(string root, bool follow, bool created = false, bool work = false,
+    bool streaming = false)
 {
     internal sealed record Frame(string Session, string Kind, JsonObject Value)
     {
         // A child first seen after the upstream resume has no upstream
         // replay. Only a client currently replaying needs a marker for it.
         internal string? LiveChild { get; init; }
+        internal int Bytes { get; init; }
+        internal long Position { get; init; }
 
         internal static Frame ReplayEnd(string id) =>
             new(id, "replay_complete", new() { ["sessionUpdate"] = "replay_complete" });
@@ -33,6 +36,9 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
         if (!isNew && (marked.Count != parents.Count + 1 || !hasState))
             throw Conductor.NativeHistoryUnavailable();
         opened = true;
+        initialized.Clear();
+        initialized.TrimExcess();
+        marked.Clear();
     }
 
     internal Frame? Project(NativeSessionUpdate item)
@@ -81,10 +87,10 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
         var visible = V2ClientProjection.Update(item, history: false) ?? throw Conductor.NativeHistoryUnavailable();
         if (visible["_meta"] is JsonObject meta && meta.Remove(NativeHostRead.Key) && meta.Count == 0)
             visible.Remove("_meta");
-        if (follow && (++count > NativeIngress.FollowMaxRows ||
-            (bytes += Encoding.UTF8.GetByteCount(visible.ToJsonString())) > NativeIngress.FollowMaxBytes))
+        int size = follow ? Encoding.UTF8.GetByteCount(visible.ToJsonString()) : 0;
+        if (follow && !streaming && (++count > NativeIngress.FollowMaxRows || (bytes += size) > NativeIngress.FollowMaxBytes))
             throw Conductor.NativeHistoryUnavailable();
-        return new(session, kind, visible) { LiveChild = liveChild };
+        return new(session, kind, visible) { LiveChild = liveChild, Bytes = size, Position = item.Position };
     }
 
     // Only the first reader consumes the adapter's literal replay. For a

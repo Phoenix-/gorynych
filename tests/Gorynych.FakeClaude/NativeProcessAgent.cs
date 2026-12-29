@@ -31,6 +31,11 @@ internal static partial class NativeProcessAgent
             var frame = JsonNode.Parse(line)!.AsObject();
             if ((string?)frame["method"] is not { } method) continue;
             var parameters = frame["params"];
+            var target = root;
+            if (method == "session/prompt" && discovery is not null &&
+                File.Exists(Path.Combine(directory, "recorded-writers")) &&
+                (string?)parameters?["sessionId"] == File.ReadAllText(Path.Combine(directory, "recorded-writers")))
+                target = (string)parameters!["sessionId"]!;
             File.AppendAllText(calls, new JsonObject
             {
                 ["pid"] = Environment.ProcessId, ["method"] = method, ["params"] = peers is not null && method == "session/new" ? null : parameters?.DeepClone(),
@@ -43,8 +48,21 @@ internal static partial class NativeProcessAgent
             void Emit(JsonNode update, string? address = null) => Console.WriteLine(new JsonObject
             {
                 ["jsonrpc"] = "2.0", ["method"] = "session/update",
-                ["params"] = new JsonObject { ["sessionId"] = address ?? root, ["update"] = update },
+                ["params"] = new JsonObject { ["sessionId"] = address ?? target, ["update"] = update },
             }.ToJsonString());
+            void StreamRows(string prefix)
+            {
+                var stream = Path.Combine(directory, "stream-rows");
+                if (!File.Exists(stream)) return;
+                var count = int.Parse(File.ReadAllText(stream));
+                var text = new string('x', 1792);
+                for (int i = 0; i < count; ++i)
+                    Emit(new JsonObject
+                    {
+                        ["sessionUpdate"] = "agent_message", ["messageId"] = prefix + i,
+                        ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }),
+                    });
+            }
             void State(string state, string? stop = null)
             {
                 var row = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state, ["background"] = new JsonArray() };
@@ -97,6 +115,7 @@ internal static partial class NativeProcessAgent
                             else Emit(item["update"]!.DeepClone(), (string)item["sessionId"]!);
                         break;
                     }
+                    StreamRows("stream-line-");
                     foreach (var row in File.ReadLines(history)) Emit(JsonNode.Parse(row)!);
                     if (!File.Exists(Path.Combine(directory, "omit-marker"))) Emit(new JsonObject { ["sessionUpdate"] = "replay_complete" });
                     if (File.Exists(Path.Combine(directory, "advertise-input")))
@@ -106,7 +125,7 @@ internal static partial class NativeProcessAgent
                         ? new JsonObject { ["_meta"] = new JsonObject { ["fixture/padding"] = new string('a', 512 << 10) } }
                         : []);
                     break;
-                case "session/prompt" when ((string?)parameters?["sessionId"] == root):
+                case "session/prompt" when ((string?)parameters?["sessionId"] == target):
                     var key = (string?)parameters!["idempotencyKey"];
                     if (key is not null && receipts.TryGetValue(key, out var retained))
                     {
@@ -139,6 +158,7 @@ internal static partial class NativeProcessAgent
                         await WorkAsync(directory, root, answer, Emit, Pause);
                         break;
                     }
+                    StreamRows("live-line-");
                     File.AppendAllLines(history, [answer.ToJsonString()]);
                     Emit(answer);
                     State("idle", "end_turn");

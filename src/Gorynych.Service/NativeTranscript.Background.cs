@@ -15,10 +15,15 @@ internal sealed partial class NativeTranscript
 
     void ObserveWork(string session, Entity entity, JsonObject row)
     {
+        var done = entity.Kind == "terminal_update" ? row["exitStatus"] is not null :
+            UpdateMetadata.Text(row["status"]) is "completed" or "failed" or "cancelled";
+        if (streaming && done)
+        {
+            declaredWork.Remove((session, entity));
+            return;
+        }
         declaredWork.Add((session, entity));
-        if (entity.Kind == "terminal_update" ? row["exitStatus"] is not null :
-            UpdateMetadata.Text(row["status"]) is "completed" or "failed" or "cancelled")
-            finishedWork.Add((session, entity));
+        if (done) finishedWork.Add((session, entity));
     }
 
     void ObserveMirror(string child, JsonObject row)

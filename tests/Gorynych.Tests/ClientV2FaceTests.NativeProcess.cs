@@ -258,6 +258,7 @@ public sealed partial class ClientV2FaceTests
         readonly Process? process;
         readonly Task<string>? errors;
         internal Task<string>? BridgeErrors => errors;
+        internal long BridgePeak => process?.PeakWorkingSet64 ?? 0;
         internal readonly JsonRpcConnection Rpc;
         internal readonly ConcurrentQueue<JsonObject> ListChanges = new();
         internal readonly ConcurrentQueue<(string Address, JsonObject Update)> Routed = new();

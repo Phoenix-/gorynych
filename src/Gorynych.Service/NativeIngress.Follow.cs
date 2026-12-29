@@ -1,12 +1,12 @@
 namespace Gorynych.Service;
 
-// Concurrent openings share one bounded allowance of entry references
-// until their last pages. The producer never waits for a reader or writes
-// a file. Each connection keeps its original shared live ring.
+// The original snapshot probes share a bounded allowance of entry
+// references. The pilot sends pages during the opening via Relay instead.
+// Both paths use the same live ring after the adapter reply.
 internal sealed partial class NativeIngress
 {
     internal const int FollowMaxRows = 65536, FollowMaxBytes = 64 << 20;
-    const int PageRows = 256, PageBytes = 512 << 10;
+    internal const int PageRows = 256, PageBytes = 512 << 10;
     internal sealed record Page(Batch Batch, long Through, Task<bool>? Changed);
 
     sealed class Opening(Cursor start, Entry marker)
@@ -142,6 +142,8 @@ internal sealed partial class NativeIngress
             scope.Revoked = true;
         if (entry is null)
         {
+            foreach (var active in relays.Values)
+                if (active.Start is not null) active.Fail();
             follows.Clear();
             pendingBytes = pendingRows = 0;
             foreach (var signal in watches.Values) signal.TrySetResult(true);
@@ -152,6 +154,9 @@ internal sealed partial class NativeIngress
         if (watches.Remove(root, out var changed)) changed.TrySetResult(true);
         if (entry.Json is null)
         {
+            // Forget or a different opening invalidates any queued pages,
+            // even if the same root immediately gets a new follow.
+            if (relays.GetValueOrDefault(root) is { Start: not null } active) active.Fail();
             RemoveFollow(root);
             return;
         }
@@ -207,7 +212,7 @@ internal sealed partial class NativeIngress
     // other roots count towards it and can produce an empty final page.
     internal Page Follow(Cursor after, long? through = null)
     {
-        var selected = new List<Entry>();
+        var selected = new List<(long At, Entry Row)>();
         Cursor next;
         long end;
         Task<bool>? pulse = null;
@@ -233,7 +238,7 @@ internal sealed partial class NativeIngress
                 }
                 last = at;
                 bytes += row.Bytes;
-                selected.Add(row);
+                selected.Add((at, row));
                 return true;
             }
 
@@ -284,7 +289,7 @@ internal sealed partial class NativeIngress
                 }
             }
         }
-        return new(new(next, false, selected.Select(row => row.Decode()).ToArray()), end, pulse);
+        return new(new(next, false, selected.Select(item => item.Row.Decode() with { Position = item.At }).ToArray()), end, pulse);
     }
 
     internal void Disarm(string root, Task<bool> signal)

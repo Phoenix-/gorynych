@@ -73,6 +73,14 @@ public sealed partial class Conductor
     async Task<JsonObject> OpenNativeHistoryAsync(ClientConnection client, SessionUse use,
         SessionOpenTiming timing, Action<Func<Task>> afterAnswer, CancellationToken ct)
     {
+        if (NativePilot) await use.Feed.NativeResume.WaitAsync(ct);
+        try { return await OpenNativeReaderAsync(client, use, timing, afterAnswer, ct); }
+        finally { if (NativePilot) use.Feed.NativeResume.Release(); }
+    }
+
+    async Task<JsonObject> OpenNativeReaderAsync(ClientConnection client, SessionUse use,
+        SessionOpenTiming timing, Action<Func<Task>> afterAnswer, CancellationToken ct)
+    {
         var feed = use.Feed;
         var record = use.Record;
         var root = record.SessionId;
@@ -90,12 +98,22 @@ public sealed partial class Conductor
         bool follow = options.FollowNativeHistoryForTests;
         SessionFeed.NativeReader? reader = null;
         (HostLink Link, NativeIngress.Cursor Start)? opening = null;
+        SessionFeed.NativeStream? previous = null;
         (JsonObject Answer, List<JsonObject> Rows, Func<bool> Current)? once = null;
         using (timing.Measure(SessionOpenTiming.Phase.Queue)) await feed.OpenGate.WaitAsync(ct);
         try
         {
             var neighbor = feed.Adopted is null && feed.ReturningNativeBackground is null ? PilotNeighbor(host, root) : null;
-            if (follow && feed.JoinNativeAsync(client, ct) is { } join) reader = await join;
+            previous = follow && NativePilot ? feed.RefetchFor(client) : null;
+            if (previous is not null)
+            {
+                if (neighbor is not null || !previous.OnRoute() || feed.HasNativeWork || feed.AgentTurnRunning ||
+                    feed.Adopted is not null || feed.Asking != 0 || feed.PendingRequests != 0 ||
+                    previous.ForegroundActive != false || !feed.TurnGate.Wait(0)) throw NativeHistoryUnavailable();
+                try { feed.Relaying = true; }
+                finally { feed.TurnGate.Release(); }
+            }
+            else if (follow && feed.JoinNativeAsync(client, ct) is { } join) reader = await join;
             else if (follow && NativeProcessForTests &&
                 (feed.Adopted is not null || feed.ReturningNativeBackground is not null || neighbor is not null))
             {
@@ -134,7 +152,11 @@ public sealed partial class Conductor
             else
             {
                 if (!Ready() || !feed.TurnGate.Wait(0)) throw NativeHistoryUnavailable();
-                try { await OpenAsync(); }
+                try
+                {
+                    if (follow && NativePilot) feed.Relaying = true;
+                    else await OpenAsync();
+                }
                 finally { feed.TurnGate.Release(); }
             }
         }
@@ -145,6 +167,15 @@ public sealed partial class Conductor
         }
 
         // Do not hold an open, turn or routing lock across downstream I/O.
+        if (feed.Relaying)
+        {
+            try
+            {
+                reader = await StreamNativeAsync(client, use, host, previous, timing,
+                    () => previous?.OnRoute() ?? Ready(), ct);
+            }
+            finally { feed.Relaying = false; }
+        }
         timing.FirstHistory = "native replay from start";
         if (reader is not null)
         {

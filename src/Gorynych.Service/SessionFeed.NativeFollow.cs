@@ -143,7 +143,7 @@ internal sealed partial class SessionFeed
             if (link is null) return null; // Only the local subscription will be released.
             if (native is not { GuardsClose: true } stream || stream.Link != link ||
                 stream.Readers.GetValueOrDefault(client) is not { Paused: true, CurrentUnderGate: true } reader ||
-                reader.Next != stream.Frames.Count)
+                reader.Next != stream.End)
                 throw Conductor.NativeHistoryUnavailable();
             return stream.LastReadUnderGate;
         }
@@ -157,6 +157,7 @@ internal sealed partial class SessionFeed
         NativeReader reader;
         lock (clientsGate)
         {
+            if (Relaying) throw Conductor.NativeHistoryUnavailable();
             stream = native ?? throw Conductor.NativeHistoryUnavailable();
             reader = stream.Readers.GetValueOrDefault(client) ?? throw Conductor.NativeHistoryUnavailable();
         }
@@ -178,7 +179,7 @@ internal sealed partial class SessionFeed
             {
                 if (!reader.CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
                 CheckViewerIdleUnderGate();
-                if (stream.ForegroundActive != true && reader.Next == stream.Frames.Count &&
+                if (stream.ForegroundActive != true && reader.Next == stream.End &&
                     (stream.KeyWrites is null || stream.KeyWrites.CanClose(SessionId, stream.Frames)))
                 {
                     reader.Paused = true;
@@ -241,7 +242,7 @@ internal sealed partial class SessionFeed
     }
 
     async Task<NativeReader> RegisterNativeAsync(ClientConnection client, NativeStream stream, bool first,
-        CancellationToken ct)
+        CancellationToken ct, NativeTransfer? transfer = null)
     {
         var reader = new NativeReader(this, stream, client);
         if (!NativeHistoryOnly || !client.IsV2 || !stream.OnRoute()) throw Conductor.NativeHistoryUnavailable();
@@ -251,6 +252,9 @@ internal sealed partial class SessionFeed
                 throw Conductor.NativeHistoryUnavailable();
             if (!stream.Readers.TryAdd(client, reader))
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "This client already follows the session.");
+            // This reader already has its own replay. It will consume
+            // only the suffix after the adapter's exact reply position.
+            if (!first && transfer is not null) reader.Next = stream.End;
             unattended = null;
             native = stream;
         }
@@ -259,14 +263,24 @@ internal sealed partial class SessionFeed
             await stream.RefreshAsync(ct, initial: first);
             lock (clientsGate)
             {
-                var literal = first && (stream.Created || stream.PriorReply is null);
+                var literal = transfer is not null || first && (stream.Created || stream.PriorReply is null);
                 if (!reader.CurrentUnderGate || !literal && (stream.ForegroundActive is null || !stream.CanSnapshot))
                     throw Conductor.NativeHistoryUnavailable();
                 if (!first || !stream.Created)
                 {
-                    reader.Prefix = stream.Frames.ToArray();
+                    if (transfer is not null)
+                    {
+                        reader.Prefix = stream.JoinThrough(transfer);
+                        reader.Result = transfer.Result;
+                        if (Conductor.ReadOnlyOf(transfer.Result["_meta"]) is { } denied) stream.Restriction = denied;
+                    }
+                    else
+                    {
+                        if (!first && stream.Partial) throw Conductor.NativeHistoryUnavailable();
+                        reader.Prefix = stream.Frames.ToArray();
+                    }
                     reader.LiteralReplay = literal;
-                    reader.Next = reader.Prefix.Length;
+                    reader.Next = stream.End;
                 }
             }
             return reader;
@@ -285,15 +299,16 @@ internal sealed partial class SessionFeed
         }
     }
 
-    internal sealed class NativeStream(SessionFeed feed, HostLink link, long epoch, NativeIngress.Cursor start,
-        JsonObject result, bool created, bool work = false, bool priorCreation = false)
+    internal sealed partial class NativeStream(SessionFeed feed, HostLink link, long epoch, NativeIngress.Cursor start,
+        JsonObject result, bool created, bool work = false, bool priorCreation = false, NativeTranscript? replay = null)
     {
         readonly SemaphoreSlim reading = new(1, 1);
         readonly CancellationTokenSource lifetime = new();
         // A returning reader replays a creation's rows without becoming
         // the creator or inheriting any right to use an idempotency key.
         internal readonly bool FromCreation = created || priorCreation;
-        readonly NativeTranscript transcript = new(feed.SessionId, follow: true, created || priorCreation, work);
+        readonly NativeTranscript transcript = replay ?? new(feed.SessionId, follow: true, created || priorCreation, work,
+            streaming: feed.NativeSelection is { Pilot: true });
         NativeIngress.Cursor next = start;
         internal NativeIngress.Cursor LastReadUnderGate => next;
         internal bool AwaitingCreator = created, InputRetired;
@@ -404,21 +419,20 @@ internal sealed partial class SessionFeed
                         guarded &= supportsGuard;
                         guardedClose &= supportsClose;
                         through = end;
+                        long last = cursor.Position;
                         foreach (var item in batch.Updates)
                         {
-                            if (feed.NativeSelection is { } reserved && SubagentRouting.Announcement(item.Update) is { } child &&
-                                reserved.Reserved(child)) throw Conductor.NativeHistoryUnavailable();
-                            if (transcript.Project(item) is not { } frame) continue;
-                            rows.Add(frame);
-                            if (!item.History && frame.Session == feed.SessionId && frame.Kind == "session_info_update" &&
-                                frame.Value["_meta"] is JsonObject meta && meta.ContainsKey(GorynychProtocol.MetaInteractivity))
-                            {
-                                if (Conductor.ReadOnlyOf(meta) is { } denied) restriction = denied;
-                                else if (UpdateMetadata.Text(meta[GorynychProtocol.MetaInteractivity]) == GorynychProtocol.InteractivityFull)
-                                    restriction = null;
-                            }
+                            if (feed.NativeSelection is { Pilot: true } &&
+                                (item.Position <= last || item.Position > batch.Next.Position))
+                                throw Conductor.NativeHistoryUnavailable();
+                            last = item.Position;
+                            if (feed.ProjectNative(transcript, item, ref restriction) is { } frame) rows.Add(frame);
                         }
                         cursor = batch.Next;
+                        // Release live rows in page-sized batches too. Only
+                        // the final page carries the next admission cursor.
+                        if (!initial && feed.NativeSelection is { Pilot: true } && cursor.Position < through)
+                            Publish(tail: false);
                     } while (cursor.Position < through);
                     transcript.ValidateOpening();
                     // The initial pages end at the reply. A restriction in
@@ -426,38 +440,45 @@ internal sealed partial class SessionFeed
                     if (openingRestriction is not null) restriction = openingRestriction;
                     openingRestriction = null;
                 }
-                var canSnapshot = transcript.CanSnapshot;
-                bool released = false;
-                if (!OnRoute()) throw Conductor.NativeHistoryUnavailable();
-                lock (feed.clientsGate)
+                Publish(tail: true);
+
+                void Publish(bool tail)
                 {
-                    if (!CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
-                    next = cursor;
-                    GuardsInput = guarded;
-                    GuardsClose = guardedClose;
-                    Restriction = restriction;
-                    if (rows.Count == 0) return;
-                    Frames.AddRange(rows);
-                    CanSnapshot = canSnapshot;
-                    if (rows.LastOrDefault(f => f.Session == feed.SessionId && f.Kind == "state_update") is { } state)
+                    var canSnapshot = transcript.CanSnapshot;
+                    bool released = false;
+                    if (!OnRoute()) throw Conductor.NativeHistoryUnavailable();
+                    lock (feed.clientsGate)
                     {
-                        var activity = UpdateMetadata.Text(state.Value["state"]);
-                        ForegroundActive = activity is "running" or "requires_action";
-                        Idle = activity == "idle";
+                        if (!CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
+                        if (tail) next = cursor;
+                        GuardsInput = tail && guarded;
+                        GuardsClose = tail && guardedClose;
+                        Restriction = restriction;
+                        if (rows.Count == 0 && !(initial && replay is not null)) return;
+                        AppendUnderGate(rows);
+                        if (!CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
+                        CanSnapshot = canSnapshot;
+                        if (rows.LastOrDefault(f => f.Session == feed.SessionId && f.Kind == "state_update") is { } state)
+                        {
+                            var activity = UpdateMetadata.Text(state.Value["state"]);
+                            ForegroundActive = activity is "running" or "requires_action";
+                            Idle = activity == "idle";
+                        }
+                        var busy = work && ForegroundActive == true;
+                        if (!busy && !transcript.HasBackground) feed.nativeUse = null;
+                        else if (feed.nativeUse is not { Returning: false } held || held.Source != Link.Rpc ||
+                            held.Foreground != busy || held.Background != transcript.HasBackground)
+                            feed.nativeUse = new(Link.Rpc, busy, transcript.HasBackground);
+                        if (tail && UnusedUnderGate)
+                        {
+                            StopUnderGate(failed: false);
+                            released = true;
+                        }
+                        else SignalUnderGate();
                     }
-                    var busy = work && ForegroundActive == true;
-                    if (!busy && !transcript.HasBackground) feed.nativeUse = null;
-                    else if (feed.nativeUse is not { Returning: false } held || held.Source != Link.Rpc ||
-                        held.Foreground != busy || held.Background != transcript.HasBackground)
-                        feed.nativeUse = new(Link.Rpc, busy, transcript.HasBackground);
-                    if (UnusedUnderGate)
-                    {
-                        StopUnderGate(failed: false);
-                        released = true;
-                    }
-                    else SignalUnderGate();
+                    if (released) feed.LastClientLeft?.Invoke();
+                    rows.Clear();
                 }
-                if (released) feed.LastClientLeft?.Invoke();
             }
             catch
             {
@@ -548,7 +569,8 @@ internal sealed partial class SessionFeed
         internal Task RefreshAsync(CancellationToken ct) => stream.RefreshAsync(ct);
         internal readonly TaskCompletionSource Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal bool Active, LiteralReplay, Paused;
-        internal int Next;
+        internal long Next;
+        internal JsonObject? Result;
         internal NativeTranscript.Frame[] Prefix = [];
 
         internal bool CurrentUnderGate => stream.CurrentUnderGate && !Client.Rpc.IsClosed &&
@@ -577,17 +599,17 @@ internal sealed partial class SessionFeed
                 // Check for a gap during client I/O, then finish a fixed
                 // suffix. Anything later is already queued by index.
                 await stream.RefreshAsync(ct);
-                int end;
-                lock (feed.clientsGate) end = stream.Frames.Count;
+                long end;
+                lock (feed.clientsGate) end = stream.End;
                 while (Next < end)
                 {
                     NativeTranscript.Frame row;
-                    lock (feed.clientsGate) row = stream.Frames[Next];
+                    lock (feed.clientsGate) row = stream.At(Next);
                     // An in-flight live list may still lack its child state
                     // mirror. Deliver it and the rest as live after the reply.
                     if (row.Kind == "state_update" && row.Value["background"] is JsonArray { Count: > 0 }) break;
-                    Next++;
                     await WriteAsync(row, ct);
+                    lock (feed.clientsGate) Next++;
                     // The initial history is already on the wire. This
                     // child's first update belongs to the live suffix, so
                     // its replay for this one reader is empty.
@@ -595,7 +617,7 @@ internal sealed partial class SessionFeed
                 }
                 ct.ThrowIfCancellationRequested();
                 if (!Current()) throw Conductor.NativeHistoryUnavailable();
-                var result = stream.Result.DeepClone().AsObject();
+                var result = (Result ?? stream.Result).DeepClone().AsObject();
                 afterAnswer(ActivateAsync);
                 return result;
             }
@@ -671,7 +693,7 @@ internal sealed partial class SessionFeed
                     lock (feed.clientsGate)
                     {
                         if (!CurrentUnderGate) return;
-                        if (!Paused && Next < stream.Frames.Count) row = stream.Frames[Next];
+                        if (!Paused && Next < stream.End) row = stream.At(Next);
                         else changed = stream.Changed.Task;
                     }
                     if (changed is not null)
@@ -683,6 +705,7 @@ internal sealed partial class SessionFeed
                     lock (feed.clientsGate)
                     {
                         Next++;
+                        stream.TrimUnderGate();
                         if (Client.IsClosingV2(feed.SessionId)) stream.SignalUnderGate();
                     }
                 }
