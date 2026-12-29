@@ -2,7 +2,7 @@
 
 This isolated probe runs the second [architecture check](ideal-architecture.md#tests-for-the-boundary).
 The test process owns a real SQLite [mailbox](messaging.md#persistence-and-failure).
-Another runs [Session Runtime](native-process-integration.md) with peer tools
+A separate process runs [Session Runtime](native-process-integration.md) with peer tools
 disabled, its own empty directory and no coordination store. Only the test
 harness knows both paths. The queue client uses the same ACP v2 requests
 and notifications as any other direct client. No private host API, journal
@@ -59,6 +59,9 @@ ACP endpoint and an on-disk mailbox. They interrupt each of three writes
 before commit and after commit with an unavailable verification read.
 Only rollback of the initial claim leaves the original submission eligible
 for a first send. A retained claim cannot produce a second request.
+The interruption tests also fail the transaction that creates the
+uncertainty notice. The disposition and the sender's notice appear
+together, including after a lost commit response.
 
 The [process tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessMailbox.cs)
 use the real executables and a scripted upstream under each adapter name.
@@ -81,3 +84,41 @@ created opening and the experiment assumes a single authorized local
 queue owner. It does not expose a production worker, run a model or
 enable peer tools. AHP, active-turn delivery, holds, assignments and
 cross-machine routing remain outside this check.
+
+## Losing the coordinator alone
+
+The [interruption tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessMailboxCrash.cs)
+keep the user's connection, Session Runtime, adapter host and scripted
+adapter alive. A [separate process](../tests/Gorynych.ReportHostProbe/NativeMailInterrupt.cs)
+runs the same queue client. It exits immediately inside the SQLite writer
+before or after one of three commits. Reopening its database and attaching a
+new writer to the original session exercises a route that can still send.
+The service never receives the mailbox path. An owner that loaded the
+queue before the interruption cannot overwrite another process's committed
+claim. The mailbox rejects the stale write before dispatch.
+
+| Commit | Exit before commit | Exit after commit |
+| --- | --- | --- |
+| Claim queue head and key | No claim. First send permitted. | Claim only. No request reached the adapter. |
+| Save reply ID | Claim only. The adapter already inserted the message. | Replay can confirm the saved ID. |
+| Complete delivery | Replay can confirm the saved ID. | Already complete. Repeating the check is harmless. |
+
+The two claim-only cases are indistinguishable from the mailbox alone.
+The recovered writer sends nothing in both cases. One notice tells the
+sender the outcome is uncertain. This deliberately sacrifices automatic
+progress after a crash between the claim and the first send. The intended
+guarantee is no blind repeat. The experiment cannot promise exactly-once
+execution.
+
+Across both adapter fixtures these twelve exits produced ten initial
+requests, eight confirmed letters and four uncertainty notices. No letter
+was submitted twice. A separate set of six fresh-runtime cases produced
+eight requests, six confirmed letters and two notices. The two cold readers
+shared one upstream resume per case and never submitted work.
+
+On Windows the same eighteen process cases passed with a managed copy of
+the service missing `e_sqlite3.dll`. The control `--internal-sqlite-smoke`
+on this copy failed to load that library before creating a database.
+The unmodified executable passed the WAL control. Only the service copy
+and its host lacked the library. Coordination kept its own working SQLite
+and the replay fixtures used their own synthetic source files.

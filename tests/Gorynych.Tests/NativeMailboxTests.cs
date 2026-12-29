@@ -179,6 +179,41 @@ public sealed class NativeMailboxTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void InterruptionAndSenderNoticeCommitTogether(bool committed)
+    {
+        var path = Database();
+        var store = new MailboxStore(path);
+        var row = Accept(store);
+        var claim = store.ClaimAcpHeadForTests(Recipient, Agent, (long)row["sequence"]!)!;
+        static void Fault() => throw new IOException("lost disposition write");
+        if (committed)
+        {
+            store.SqliteForTests.AfterCommitForTests = Fault;
+            store.SqliteForTests.ReadCommitIdentityForTests = () => throw new IOException("cannot verify");
+        }
+        else store.SqliteForTests.BeforeCommitForTests = Fault;
+        Assert.ThrowsExactly<IOException>(() => store.InterruptAcpClaimForTests(claim));
+
+        var after = new MailboxStore(path);
+        var recovered = after.Find(Letter)!;
+        Assert.AreEqual(claim, MailboxStore.AcpClaimOf(recovered));
+        Assert.AreEqual(committed, (bool)recovered["delivered"]!);
+        Assert.AreEqual(committed, (bool?)recovered["handoffUncertain"] == true);
+        Assert.HasCount(committed ? 1 : 0, after.Read("sender", 0, 5, true));
+        Assert.IsNull(after.ClaimAcpHeadForTests(Recipient, Agent, claim.Sequence));
+        Assert.AreEqual(!committed, after.InterruptAcpClaimForTests(claim));
+        Assert.IsFalse(after.InterruptAcpClaimForTests(claim));
+
+        var settled = new MailboxStore(path);
+        Assert.IsEmpty(settled.Read(Recipient, 0, 5, true));
+        var notice = settled.Read("sender", 0, 5, true).Single();
+        Assert.AreEqual("service", (string?)notice["sender"]);
+        StringAssert.Contains((string)notice["text"]!, Letter);
+    }
+
+    [TestMethod]
     [DataRow(1, false)]
     [DataRow(2, false)]
     [DataRow(3, false)]
