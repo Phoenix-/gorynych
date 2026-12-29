@@ -22,6 +22,10 @@ apply to native subagents. Each announced address needs its own
    two pages per opening. The next page applies backpressure to the ordered
    adapter reader. A page closes at 256 updates or about 512 KiB. An ACP
    notification stays whole, so the final notification can exceed that target.
+   While a pull is waiting, the host checks every 250 ms for an unfinished
+   history page and forwards its available rows. A slow source can show
+   progress without first producing 256 messages. Flushing part of a page
+   does not renew the space available for a short shared replay.
    The reader, writer and JSON encoder also hold in-flight frames. The
    process working set also includes those copies and the runtime.
 3. [The service](../src/Gorynych.Service/SessionFeed.NativeRelay.cs) checks
@@ -57,6 +61,15 @@ the exact host position of the reply and appends any later updates once.
 Opens of the same root serialize. Different roots can replay concurrently.
 A slow reader can apply backpressure to other traffic sharing the same
 ordered adapter connection.
+
+If a second client cancels partway through a new replay, the host keeps
+that replay out of the first client's live stream through the adapter's
+reply. The same opening rejects new input and idle close at the adapter
+writer until that reply arrives. The adapter can return a read-only
+restriction even after the second client has left. The host relays just
+that restriction as a current `session_info_update` to existing readers.
+A subsequent explicit `full` update allows input again for an otherwise
+authorized reader. Another root and a replacement opening are independent.
 
 There are still limits on lag. The host has a bounded live ring. A reader
 that cannot catch up with the live feed can lose its subscription at

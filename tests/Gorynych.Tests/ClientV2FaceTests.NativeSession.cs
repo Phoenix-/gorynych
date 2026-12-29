@@ -22,7 +22,7 @@ public sealed partial class ClientV2FaceTests
         internal JsonRpcConnection? Source;
         internal Func<CancellationToken, Task>? BeforeNew;
         internal Action<JsonObject, JsonObject>? Creating;
-        internal Func<Task>? History;
+        internal Func<Task>? History, AfterReplayAnswer;
         internal JsonObject? ResumeMeta;
         internal Func<int, CancellationToken, Task<JsonNode?>>? Answer;
         internal int New, Resumes;
@@ -59,6 +59,7 @@ public sealed partial class ClientV2FaceTests
                     case "session/resume":
                         Interlocked.Increment(ref Resumes);
                         if (History is { } history) await history();
+                        if (AfterReplayAnswer is { } done) req.AfterResult(done);
                         await Emit(new JsonObject { ["sessionUpdate"] = "replay_complete" });
                         await State("idle");
                         return ResumeMeta is null ? new JsonObject() : new JsonObject { ["_meta"] = ResumeMeta.DeepClone() };

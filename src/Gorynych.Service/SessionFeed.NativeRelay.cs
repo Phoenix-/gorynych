@@ -24,14 +24,16 @@ internal sealed partial class SessionFeed
     }
 
     // Only the last page waits for a successful answer. Earlier pages have
-    // already left the service and cannot grant a subscription or input.
+    // already reached the client and cannot grant a subscription or input.
+    // A short opening can fit in the join window even after an early flush.
     internal sealed class NativeTransfer(SessionFeed feed, bool work)
     {
         internal readonly NativeTranscript Transcript = new(feed.SessionId, follow: true, work: work, streaming: true);
         internal readonly List<NativeTranscript.Frame> Tail = [];
         internal NativeIngress.Cursor Through;
         internal JsonObject Result = null!;
-        internal bool Paged;
+        internal List<NativeTranscript.Frame>? Shared = [];
+        long remaining = NativeIngress.PageBytes;
         internal string? Activity;
         internal Guid? Interval;
         internal ReadOnlyState? Restriction;
@@ -52,6 +54,12 @@ internal sealed partial class SessionFeed
                         Activity = UpdateMetadata.Text(row.Value["state"]);
                         Interval = item.ForegroundInterval;
                     }
+                    if (Shared is { } cache)
+                    {
+                        if (cache.Count + 1 >= NativeIngress.PageRows || (remaining -= row.Bytes) <= 0)
+                            Shared = null;
+                        else cache.Add(row);
+                    }
                     if (page.End is not null) Tail.Add(row);
                     else await feed.SendNativeRowAsync(client, row.Value, current, ct, row.Session);
                 }
@@ -61,7 +69,6 @@ internal sealed partial class SessionFeed
                     Transcript.ValidateOpening();
                     return;
                 }
-                Paged = true;
             }
         }
     }
@@ -92,12 +99,12 @@ internal sealed partial class SessionFeed
         var stream = new NativeStream(this, link, epoch, transfer.Through, transfer.Result, created: false, work,
             replay: transfer.Transcript)
         {
-            Partial = transfer.Paged, Idle = transfer.Activity == "idle",
+            Partial = transfer.Shared is null, Idle = transfer.Activity == "idle",
             ForegroundActive = transfer.Activity is "running" or "requires_action",
             SteerInterval = transfer.Activity == "running" ? transfer.Interval : null,
             Restriction = Conductor.ReadOnlyOf(transfer.Result["_meta"]) ?? transfer.Restriction,
         };
-        if (!transfer.Paged) stream.AppendUnderGate(transfer.Tail);
+        if (transfer.Shared is { } cache) stream.AppendUnderGate(cache);
         return RegisterNativeAsync(client, stream, first: true, ct, transfer);
     }
 
