@@ -32,7 +32,8 @@ public sealed partial class ClientV2FaceTests
 
         internal NativeSessionLab(string name = "codex-acp", int ring = 128, Func<string, Task>? answering = null,
             string? existing = null, bool work = true, bool keys = false, NativeIngress? keySource = null,
-            bool process = false, bool viewer = false, ManualTime? idleClock = null, TimeSpan? unloadAfter = null)
+            bool process = false, bool viewer = false, ManualTime? idleClock = null, TimeSpan? unloadAfter = null,
+            bool pilot = false)
         {
             Name = name;
             Ingress = new NativeIngress(ring, 128 * 1024);
@@ -42,6 +43,11 @@ public sealed partial class ClientV2FaceTests
                 switch (req.Method)
                 {
                     case "initialize": return AdapterReceiptInit();
+                    case "session/list" when pilot:
+                        return new JsonObject { ["sessions"] = new JsonArray(new JsonObject
+                        {
+                            ["sessionId"] = Session, ["cwd"] = Dir, ["title"] = "One pilot root",
+                        }) };
                     case "session/new":
                         Interlocked.Increment(ref New);
                         if (BeforeNew is { } before) await before(token);
@@ -70,7 +76,9 @@ public sealed partial class ClientV2FaceTests
             {
                 DataDirectory = Dir, ServiceId = "native-new", AcpV2 = true, Hosts = Hosts, HostToken = InProcessHosts.Token,
                 NativeNewAdapterForTests = existing is null ? name : null, FollowNativeHistoryForTests = true, Answering = answering,
-                NativeHistoryRootForTests = existing is null ? null : Session, NativeContinueAdapterForTests = viewer ? null : existing,
+                NativeHistoryRootForTests = existing is null ? null : Session,
+                NativeContinueAdapterForTests = pilot ? name : viewer ? null : existing,
+                NativeDiscoveryForTests = pilot ? new(name, [], []) : null,
                 NativeProcessForTests = process, ReplayNativeWorkForTests = (existing is not null || process) && work,
                 NativePromptKeysForTests = keys,
                 Time = idleClock ?? TimeProvider.System,

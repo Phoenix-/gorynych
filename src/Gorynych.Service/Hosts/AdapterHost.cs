@@ -507,8 +507,14 @@ public sealed partial class AdapterHost
                 break;
             case AcpMethods.Agent.SessionNew when Text(result?["sessionId"]) is { } created:
                 unloaded.Remove(created);
-                if (live.Add(created)) NotePilotResult(request, created, result!);
-                else if (request.Pilot is not null) break;
+                var added = live.Add(created);
+                if (request.Pilot is not null && (!added || !NotePilotResult(request, created, result!)))
+                {
+                    // Without a bounded, unique host opening the conductor
+                    // cannot confirm this creation to its client.
+                    (result?["_meta"] as JsonObject)?.Remove(NativeHostRead.Key);
+                    break;
+                }
                 nativeWorkspaces.Remove(created);
                 Configuration(created).Capture(result);
                 break;
@@ -1460,10 +1466,14 @@ public sealed partial class AdapterHost
                         else if (beforeNew) reply = NativeHostRead.NewBoundary(ingress);
                         else if (read.ContainsKey("retakeBackground"))
                         {
-                            if (read.Count == 2 && read["retakeBackground"] is JsonValue bg &&
-                                bg.TryGetValue<bool>(out var requestedWork) && requestedWork &&
-                                connection.ReturnedBackgrounds.TryGetValue(root!, out var previous))
-                                reply = NativeHostRead.RetakeReply(ingress, previous);
+                            if (read["retakeBackground"] is JsonValue bg && bg.TryGetValue<bool>(out var requestedWork) && requestedWork)
+                            {
+                                if (read.Count == 2 && connection.ReturnedBackgrounds.TryGetValue(root!, out var previous))
+                                    reply = NativeHostRead.RetakeReply(ingress, previous);
+                                else if (read.Count == 3 && Text(read["neighbor"]) is { } busy &&
+                                    ReturnedPilotTab(connection, ingress, root!, busy) is { } tab)
+                                    reply = NativeHostRead.RetakeReply(ingress, tab);
+                            }
                         }
                         else if (read.ContainsKey("retake"))
                         {

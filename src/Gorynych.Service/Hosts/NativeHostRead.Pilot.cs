@@ -6,9 +6,9 @@ namespace Gorynych.Service.Hosts;
 
 internal static partial class NativeHostRead
 {
-    internal static JsonObject PilotCreation(NewStart start) => new()
+    internal static JsonObject PilotCreation(NewStart start, string scope) => new()
     {
-        ["pilot"] = start.Connection.ToString("D"), ["position"] = start.Position,
+        ["pilot"] = start.Connection.ToString("D"), ["position"] = start.Position, ["scope"] = scope,
     };
 
     internal static long? PilotReply(JsonObject? meta, Guid source, long position)

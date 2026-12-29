@@ -48,20 +48,23 @@ public sealed partial class Conductor
         return true;
     }
 
-    // A resumed bridge can ask for its quiet tabs before the tab whose
-    // pending question occupies the adapter. Both must still belong to the
-    // exact returning host. The host checks both openings again at read time.
-    (string Root, SessionFeed.AdoptedTurn Turn)? PilotNeighbor(AgentHost host, string root)
+    // A resumed bridge can ask for quiet tabs before a question or job
+    // that occupies the adapter. The host verifies both openings again
+    // at read time, including the original turn or background boundary.
+    (string Root, HostLink Link, SessionFeed.AdoptedTurn? Turn)? PilotNeighbor(AgentHost host, string root)
     {
         if (!NativePilot || options.NativeDiscoveryForTests is not { } selection ||
             host.RouteOf(root) is not { NativeRead: true } link || ReportedWorkspace(link, root) is null)
             return null;
         foreach (var id in selection.Roots)
-            if (id != root && selection.CanWrite(id) && feeds.TryGetValue(id, out var other) &&
-                other.Adopted is { HostTurn: > 0, PromptId.Length: > 0 } held &&
-                held.Agent == host.Name && held.NativeOwner == link.Rpc && held.HostId == link.HostId &&
-                host.RouteOf(id) == link)
-                return (id, held);
+        {
+            if (id == root || !selection.CanWrite(id) || !feeds.TryGetValue(id, out var other) ||
+                host.RouteOf(id) != link) continue;
+            if (other.Adopted is { HostTurn: > 0, PromptId.Length: > 0 } held &&
+                held.Agent == host.Name && held.NativeOwner == link.Rpc && held.HostId == link.HostId)
+                return (id, link, held);
+            if (other.HasNativeBackgroundOn(link.Rpc)) return (id, link, null);
+        }
         return null;
     }
 
@@ -116,9 +119,9 @@ public sealed partial class Conductor
                 }
                 else if (neighbor is { } other)
                 {
-                    if (other.Turn.NativeOwner != link.Rpc || !Ready() || other.Turn.HostTurn is not { } turn ||
-                        other.Turn.PromptId is not { } id) throw NativeHistoryUnavailable();
-                    attempt = (turn, id);
+                    if (other.Link != link || !Ready()) throw NativeHistoryUnavailable();
+                    if (other.Turn is { HostTurn: { } turn, PromptId: { } id })
+                        attempt = (turn, id);
                 }
                 else if (feed.ReturningNativeBackground != link.Rpc) throw NativeHistoryUnavailable();
                 var (answer, through, creation) = await NativeHostRead.RetakeAsync(link, root, attempt, ct, neighbor?.Root);

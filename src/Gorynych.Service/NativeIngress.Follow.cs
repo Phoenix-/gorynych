@@ -83,13 +83,15 @@ internal sealed partial class NativeIngress
     // copy of the transcript, or accept a later state in place of the reply.
     internal sealed record Retake(Cursor Start, long Through, string Answer, bool Creation = false);
 
+    internal static bool FitsOpening(string answer) => System.Text.Encoding.UTF8.GetByteCount(answer) <= PageBytes;
+
     // A published session/new has no replay marker. Its first row is
     // strictly after Start, which may be zero on an empty connection.
     // Keep only the real opening reply. Any lost part of the interval
     // still vetoes retake, including a close or a replay for this root.
     internal bool RememberCreation(Cursor start, long through, string answer)
     {
-        if (System.Text.Encoding.UTF8.GetByteCount(answer) > PageBytes) return false;
+        if (!FitsOpening(answer)) return false;
         lock (gate)
         {
             if (start.Position < 0 || through < start.Position || through > position ||
@@ -102,7 +104,7 @@ internal sealed partial class NativeIngress
 
     internal void RememberOpening(Cursor start, string answer)
     {
-        if (System.Text.Encoding.UTF8.GetByteCount(answer) > PageBytes) return;
+        if (!FitsOpening(answer)) return;
         lock (gate)
             if (follows.GetValueOrDefault(start.Root)?.Pending is { Accepted: true, Reply: not null, Answer: null } pending &&
                 pending.Start == start && pending.Next == start)
@@ -124,7 +126,7 @@ internal sealed partial class NativeIngress
         {
             if (follows.GetValueOrDefault(input.Root)?.Completed is not { } saved || input.Connection != connection ||
                 input.Position < saved.Through || input.Position > position ||
-                !saved.Creation && saved.Start.Position <= position - retained.Count || !CoversUnderGate(saved.Start))
+                (!saved.Creation && saved.Start.Position <= position - retained.Count) || !CoversUnderGate(saved.Start))
                 return null;
             return saved;
         }

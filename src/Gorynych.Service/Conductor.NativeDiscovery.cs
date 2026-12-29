@@ -81,11 +81,36 @@ internal sealed partial class NativeDiscovery(string adapter, IReadOnlyList<stri
     {
         internal readonly SemaphoreSlim Search = new(1, 1);
         internal readonly Dictionary<string, string> Paths = new(StringComparer.Ordinal);
+        internal string[]? Returning;
     }
 
     readonly ConditionalWeakTable<JsonRpcConnection, DirectoryHints> locations = new();
     DirectoryHints Hints(JsonRpcConnection rpc) => locations.GetValue(rpc, static _ => new());
     internal SemaphoreSlim SearchOn(JsonRpcConnection rpc) => Hints(rpc).Search;
+
+    // The host sends its replay snapshot before the new service has
+    // validated its inventory. Stage only busy IDs on this exact RPC.
+    // Apply them once, after publication, and only to selected roots.
+    internal void StageBackgrounds(JsonRpcConnection rpc, JsonObject activities)
+    {
+        var hints = Hints(rpc);
+        lock (hints)
+            hints.Returning = activities.Where(p => Hosts.NativeHostRead.HasBackground(p.Value))
+                .Select(p => p.Key).ToArray();
+    }
+
+    internal void ApplyBackgrounds(JsonRpcConnection rpc, Func<string, SessionFeed> feed)
+    {
+        if (!Pilot) return;
+        var hints = Hints(rpc);
+        lock (hints)
+        {
+            if (hints.Returning is not { } returning) return;
+            foreach (var id in returning)
+                if (Contains(id)) feed(id).ExpectNativeBackground(rpc);
+            hints.Returning = null;
+        }
+    }
 
     internal void Remember(JsonRpcConnection rpc, ListSessionsRequest request, ListSessionsResponse page)
     {
@@ -125,6 +150,7 @@ public sealed partial class Conductor
             throw NativeHistoryUnavailable();
         using var operation = RegisterAgentOperation(host.Name);
         var rpc = await host.GetAsync(ct);
+        selection.ApplyBackgrounds(rpc, Feed);
         var page = await NativePageAsync(host, rpc, selection, request.Cwd, request.Cursor, ct);
         selection.Remember(rpc, request, page);
         return page;
@@ -186,6 +212,7 @@ public sealed partial class Conductor
 
         using var operation = RegisterAgentOperation(host.Name);
         var rpc = await host.GetAsync(ct);
+        selection.ApplyBackgrounds(rpc, Feed);
         if (TryRestoreNativeWorkspace(host, rpc, root))
             return Existing() ?? throw NativeHistoryUnavailable();
 
@@ -201,9 +228,9 @@ public sealed partial class Conductor
             }) ?? throw NotFound(root);
         }
 
-        // An idle tab next to a returning background task needs a fresh
-        // resume. Its own previous workspace can bypass a blocked list
-        // only while that same host still owns both routes.
+        // A quiet tab can skip a blocked list using its own previous
+        // workspace only while the same host still owns both routes.
+        // The pilot separately validates its original opening on retake.
         if ((PilotNeighbor(host, root) is not null || selection.Roots.Any(id => id != root &&
                 feeds.TryGetValue(id, out var sibling) && sibling.HasNativeBackgroundOn(rpc) && host.RouteOf(id)?.Rpc == rpc)) &&
             host.OnCurrentRoute(root, rpc, link => ReportedWorkspace(link, root), null) is { } prior)

@@ -139,7 +139,16 @@ public sealed partial class ClientV2FaceTests
     [DataRow(true, "prepared")]
     [DataRow(false, "writing")]
     [DataRow(true, "writing")]
-    public async Task NativeProcessDiscoveryNeedsTheCreatorsSuccessfulAnswer(bool keys, string phase)
+    public Task NativeProcessDiscoveryNeedsTheCreatorsSuccessfulAnswer(bool keys, string phase) =>
+        CheckCreationPublication(keys, phase, pilot: false);
+
+    [TestMethod]
+    [DataRow("prepared")]
+    [DataRow("writing")]
+    public Task NativeProcessPilotNeedsTheCreatorsSuccessfulAnswer(string phase) =>
+        CheckCreationPublication(false, phase, pilot: true);
+
+    static async Task CheckCreationPublication(bool keys, string phase, bool pilot)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = limit.Token;
@@ -150,7 +159,7 @@ public sealed partial class ClientV2FaceTests
             started.TrySetResult();
             return release.Task.WaitAsync(ct);
         }
-        await using var lab = new NativeSessionLab(process: true, keys: keys,
+        await using var lab = new NativeSessionLab(process: true, keys: keys, pilot: pilot,
             answering: _ => phase == "prepared" ? Hold() : Task.CompletedTask);
         var wire = new Wire(lab.Service, "paused creator");
         await using var creator = await lab.Connect(ct, wire);
@@ -195,12 +204,23 @@ public sealed partial class ClientV2FaceTests
     [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
-    public async Task NativeProcessDiscoveryDoesNotPublishAfterARejectedOpening(bool keys)
+    public Task NativeProcessDiscoveryDoesNotPublishAfterARejectedOpening(bool keys) =>
+        CheckUnpublishedCreation(keys, pilot: false, large: false);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task NativeProcessPilotDoesNotPublishAnUnusableCreation(bool oversized) =>
+        CheckUnpublishedCreation(false, pilot: true, large: oversized);
+
+    static async Task CheckUnpublishedCreation(bool keys, bool pilot, bool large)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = limit.Token;
-        await using var lab = new NativeSessionLab(process: true, keys: keys, answering: _ =>
+        await using var lab = new NativeSessionLab(process: true, keys: keys, pilot: pilot, answering: large ? null : _ =>
             throw new JsonRpcException(JsonRpcException.RequestCancelled, "no creation response"));
+        if (large) lab.Creating = (_, result) =>
+            result["_meta"] = new JsonObject { ["fixture/padding"] = new string('x', 512 << 10) };
         await using var creator = await lab.Connect(ct);
         await using var other = await lab.Connect(ct);
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => lab.Create(creator, ct));

@@ -1965,9 +1965,12 @@ public sealed partial class Conductor : IAsyncDisposable
                 // first list rebuilds the catalog. Retake still checks the
                 // original opening and RPC. The hold alone grants no rights.
                 if (source is not null && @params?["sessionActivities"] is JsonObject running)
+                {
+                    if (NativePilot) options.NativeDiscoveryForTests!.StageBackgrounds(source, running);
                     foreach (var (id, value) in running)
                         if (SelectedNativeRoot(id) && value is JsonObject activity && NativeHostRead.HasBackground(activity))
                             Feed(id).ExpectNativeBackground(source);
+                }
                 return;
             }
             if ((string?)@params?["_meta"]?[GorynychProtocol.CapHostReportNote]?["failure"] is { } receiptFailure)

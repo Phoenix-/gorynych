@@ -74,7 +74,7 @@ public sealed partial class Conductor
             if (start.KeyOpening is { } opening)
                 (request.Meta ??= new())[NativeHostRead.Key] = NativeHostRead.Creation(opening, start.Connection, start.Position);
             else if (pilot is not null)
-                (request.Meta ??= new())[NativeHostRead.Key] = NativeHostRead.PilotCreation(start);
+                (request.Meta ??= new())[NativeHostRead.Key] = NativeHostRead.PilotCreation(start, pilot.Scope);
             if (IsStopping(host.Name) || !host.AllowsNativeCreation(link, pilot)) throw NativeHistoryUnavailable();
             var response = await rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(
                 AcpMethods.Agent.SessionNew, request, ct);

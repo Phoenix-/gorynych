@@ -41,6 +41,17 @@ internal static partial class NativeProcessAgent
                 emit(update, root);
             }
 
+            void NewChild(string at)
+            {
+                var path = Path.Combine(home, at);
+                if (!File.Exists(path)) return;
+                var child = File.ReadAllText(path);
+                emit(new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = child }, root);
+                emit(new JsonObject { ["sessionUpdate"] = "agent_message", ["messageId"] = "answer-1",
+                    ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "Live child" }) }, child);
+                emit(new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "idle", ["background"] = new JsonArray() }, child);
+            }
+
             switch ((string)frame["method"]!)
             {
                 case "session/list":
@@ -61,7 +72,9 @@ internal static partial class NativeProcessAgent
                     late?.Invoke();
                     late = null;
                     await pause("hold-new");
+                    NewChild("before-child");
                     reply(new JsonObject { ["sessionId"] = root });
+                    NewChild("after-child");
                     return;
                 case "session/resume" when selected is not null:
                     foreach (var row in Messages()) emit(row.DeepClone(), root);
