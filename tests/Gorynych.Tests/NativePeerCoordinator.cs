@@ -8,7 +8,7 @@ namespace Gorynych.Tests;
 
 // One isolated, local pair. The two stock "peers" processes call this ACP
 // endpoint. Neither session service can open the coordinator's stores.
-internal sealed class NativePeerCoordinator : IAsyncDisposable
+internal sealed partial class NativePeerCoordinator : IAsyncDisposable
 {
     internal sealed class Creator(string agent, string pipe, JsonRpcConnection rpc)
     {
@@ -18,6 +18,20 @@ internal sealed class NativePeerCoordinator : IAsyncDisposable
         internal NativeMailAddress? Address { get; private set; }
         internal bool Active => Address is not null && !rpc.IsClosed;
         int issued;
+
+        // The test supervisor, not the MCP caller, selects an existing
+        // writable root. Keep the two original connections alive throughout.
+        internal async Task ResumeAsync(string root, CancellationToken ct)
+        {
+            if (Interlocked.Exchange(ref issued, 1) != 0) throw Denied();
+            var result = await rpc.SendRequestAsync("session/resume", new JsonObject
+            {
+                ["sessionId"] = root, ["replayFrom"] = new JsonObject { ["type"] = "start" },
+            }, ct);
+            if (rpc.IsClosed || (bool?)result?["_meta"]?[GorynychProtocol.MetaSessionSteering] != true)
+                throw Denied();
+            Address = new NativeMailAddress("test-station", agent, root);
+        }
 
         internal async Task<string> NewAsync(string cwd, string executable, string coordinator, CancellationToken ct)
         {
@@ -64,13 +78,16 @@ internal sealed class NativePeerCoordinator : IAsyncDisposable
     internal string? AssignmentId { get { lock (gate) return assignment; } }
     internal string? ReportId { get { lock (gate) return report; } }
 
-    internal NativePeerCoordinator(Creator parent, Creator child, MailboxStore box, ReportStore reports)
+    internal NativePeerCoordinator(Creator parent, Creator child, MailboxStore box, ReportStore reports,
+        bool pauseList = false)
     {
         this.parent = parent;
         this.child = child;
         this.box = box;
         this.reports = reports;
-        listener = ListenAsync();
+        // A held tools/call must not prevent the second peer's send.
+        if (pauseList) listing = new();
+        listener = pauseList ? Task.WhenAll(ListenAsync(), ListenAsync()) : ListenAsync();
     }
 
     // Only the test supervisor can enroll a pair and authorize one exact
@@ -94,6 +111,7 @@ internal sealed class NativePeerCoordinator : IAsyncDisposable
         lock (gate)
         {
             revoked = true;
+            listing?.Release.TrySetResult(false);
             dispatch?.TrySetResult(false);
         }
     }
@@ -142,6 +160,8 @@ internal sealed class NativePeerCoordinator : IAsyncDisposable
         if (args is null) throw Denied();
         if (method == GorynychProtocol.MethodPeers && (bool?)args["offeredOnly"] == true)
             return new JsonObject { ["offeredAgents"] = new JsonArray() };
+        if (method == GorynychProtocol.MethodPeers && listing is not null)
+            return await ListPeerAsync(args, ct);
         var meta = args["_meta"] as JsonObject;
         var token = (string?)meta?[GorynychProtocol.MetaPeerToken];
         var fromParent = token == parent.Token;
@@ -152,7 +172,8 @@ internal sealed class NativePeerCoordinator : IAsyncDisposable
             if (!Current()) throw Denied();
             // The native turn can request a tool before the separate ACP
             // reader receives the response and user echo. Never infer either.
-            if (dispatch == taskSeen && !fromParent && method == GorynychProtocol.MethodListAssignments)
+            if (dispatch == taskSeen && !fromParent && (method == GorynychProtocol.MethodListAssignments ||
+                conversation is not null && method == GorynychProtocol.MethodReplyMessage))
                 wait = taskSeen.Task;
             if (dispatch == noticeSeen && fromParent && method == GorynychProtocol.MethodReadReport &&
                 (string?)args["reportId"] == report)
@@ -167,6 +188,8 @@ internal sealed class NativePeerCoordinator : IAsyncDisposable
         {
             ct.ThrowIfCancellationRequested();
             if (!Current()) throw Denied();
+            if (conversation is { } chat)
+                return AcceptLetter(chat, fromParent, method, args, (string?)meta?[GorynychProtocol.MetaMessageRequestId]);
             if (fromParent && method == GorynychProtocol.MethodSendMessage)
             {
                 var id = (string?)meta?[GorynychProtocol.MetaMessageRequestId];
@@ -233,22 +256,34 @@ internal sealed class NativePeerCoordinator : IAsyncDisposable
     {
         NativeMailRoute route;
         JsonObject row;
+        bool steer = false;
         var ready = notice ? noticeSeen : taskSeen;
         lock (gate)
         {
-            if (!Current() || assignment is null || dispatch is not null || ready.Task.IsCompleted ||
-                notice && report is null) throw Denied();
+            if (!Current() || dispatch is not null || ready.Task.IsCompleted) throw Denied();
             route = notice ? new NativeMailRoute(pair!.Target, pair.Sender) : pair!;
-            row = box.Find(notice ? "report-" + report : assignment) ?? throw Denied();
+            if (conversation is { } chat)
+            {
+                var id = (notice ? chat.Replied : chat.Sent) ?? throw Denied();
+                row = box.Find(id) ?? throw Denied();
+                steer = !notice || chat.SteerReply;
+            }
+            else
+            {
+                if (assignment is null || notice && report is null) throw Denied();
+                row = box.Find(notice ? "report-" + report : assignment) ?? throw Denied();
+            }
             dispatch = ready;
         }
         try
         {
             await using var opening = await NativeMailboxOpening.OpenAsync(box, route, route.Target.Machine,
-                notice ? parent.Pipe : child.Pipe, ct);
+                notice ? parent.Pipe : child.Pipe, ct, steer);
             var sequence = (long)row["sequence"]!;
-            if (!(notice ? opening.ApproveNotice(worker!, report!, sequence)
-                : opening.ApproveAssignment(worker!.Current(assignment), sequence))) throw Denied();
+            var authorized = conversation is not null ? opening.Approve((string)row["id"]!, sequence) :
+                notice ? opening.ApproveNotice(worker!, report!, sequence) :
+                opening.ApproveAssignment(worker!.Current(assignment!), sequence);
+            if (!authorized) throw Denied();
             var claim = await opening.SubmitHeadAsync(ct, Current) ?? throw Denied();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(15));
@@ -260,9 +295,9 @@ internal sealed class NativePeerCoordinator : IAsyncDisposable
             lock (gate)
             {
                 if (!Current()) throw Denied();
-                if (notice)
+                if (conversation is null && notice)
                     worker!.ReconcileNotice(work!, report!);
-                else
+                else if (conversation is null)
                 {
                     work = claim;
                     nativeInput = (string)box.Find(claim.Id)!["acpSubmission"]!["messageId"]!;

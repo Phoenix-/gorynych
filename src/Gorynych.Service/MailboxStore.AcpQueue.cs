@@ -56,13 +56,14 @@ internal sealed partial class MailboxStore
     // Only the queue head. A delegation or a report notice also needs
     // the corresponding grant from the separate coordinator.
     internal AcpClaim? ClaimAcpHeadForTests(string recipient, string agent, long sequence,
-        AcpAssignment? task = null, string? notice = null)
+        AcpAssignment? task = null, string? notice = null, bool steer = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(agent);
         lock (gate)
         {
             var head = PendingSqliteRows(recipient).FirstOrDefault();
-            if (head is null || (long?)head["sequence"] != sequence || (string?)head["delivery"] != "queue" ||
+            if (head is null || (long?)head["sequence"] != sequence || (string?)head["delivery"] != (steer ? "steer" : "queue") ||
+                steer && (task is not null || notice is not null) ||
                 (bool?)head["started"] == true || head["queueReason"] is not null ||
                 head["acpSubmission"] is not null || head["machineOrigin"] is not null ||
                 head["assignmentOutcomeNotice"] is not null ||

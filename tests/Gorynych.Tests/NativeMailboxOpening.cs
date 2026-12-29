@@ -20,11 +20,11 @@ internal sealed record NativeMailRoute(NativeMailAddress Sender, NativeMailAddre
     internal bool LocalTo(string machine) => Sender != Target && Sender.LocalTo(machine) && Target.LocalTo(machine) &&
         Sender.Root != "service" && !Sender.Root.StartsWith("outside:", StringComparison.Ordinal);
 
-    internal JsonObject Accept(MailboxStore store, string id, string body, string? replyTo = null)
+    internal JsonObject Accept(MailboxStore store, string id, string body, string? replyTo = null, bool steer = false)
     {
         if (!LocalTo(Target.Machine) || id.StartsWith("report-", StringComparison.Ordinal))
             throw new InvalidOperationException("Expected a local route and an ordinary request ID.");
-        return store.Accept(id, Sender.Participant, Target.Participant, body, replyTo);
+        return store.Accept(id, Sender.Participant, Target.Participant, body, replyTo, delivery: steer ? "steer" : "queue");
     }
 
     internal bool Owns(JsonObject entry) =>
@@ -49,7 +49,8 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
     readonly Lock gate = new();
     readonly List<(string Address, JsonObject Update)> evidence = [];
     readonly HashSet<string> previousIds = new(StringComparer.Ordinal);
-    bool complete, idle, answered, invalid, withdrawn, consumed, dispatched;
+    readonly bool steer;
+    bool complete, ready, answered, invalid, withdrawn, consumed, dispatched;
     int evidenceBytes, liveStart;
     sealed record Permission(string Id, long Sequence, MailboxStore.AcpAssignment? Assignment,
         NativeAssignmentClient? Coordinator = null, string? Report = null)
@@ -60,24 +61,25 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
     }
     Permission? approval;
 
-    NativeMailboxOpening(MailboxStore store, NativeMailRoute route, Stream pipe)
+    NativeMailboxOpening(MailboxStore store, NativeMailRoute route, Stream pipe, bool steer)
     {
         this.store = store;
         this.route = route;
+        this.steer = steer;
         rpc = new JsonRpcConnection(pipe, pipe, "isolated mail reader");
         rpc.NotificationHandler = OnNotification;
         rpc.Start();
     }
 
     internal static async Task<NativeMailboxOpening> OpenAsync(MailboxStore store, NativeMailRoute route,
-        string machine, string pipe, CancellationToken ct)
+        string machine, string pipe, CancellationToken ct, bool steer = false)
     {
         if (!route.LocalTo(machine) || !pipe.StartsWith("gyn207-", StringComparison.Ordinal) ||
             !Guid.TryParseExact(pipe[7..], "N", out _))
             throw new InvalidOperationException("Expected a local test endpoint.");
         var stream = await ServicePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(15), ct)
             ?? throw new IOException("Isolated endpoint unavailable.");
-        var reader = new NativeMailboxOpening(store, route, stream);
+        var reader = new NativeMailboxOpening(store, route, stream, steer);
         try
         {
             await reader.ResumeAsync(ct);
@@ -96,7 +98,10 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
         {
             ["protocolVersion"] = 2,
             ["info"] = new JsonObject { ["name"] = "mail-reader", ["version"] = "1" },
-            ["capabilities"] = new JsonObject(),
+            ["capabilities"] = steer ? new JsonObject
+            {
+                ["_meta"] = new JsonObject { [GorynychProtocol.MetaSteeringMessageId] = true },
+            } : new JsonObject(),
             ["_meta"] = new JsonObject
             {
                 [GorynychProtocol.MetaAgent] = route.Target.Agent,
@@ -105,7 +110,8 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
         }, ct);
         if ((int?)init?["protocolVersion"] != 2 ||
             init?["_meta"]?[GorynychProtocol.MetaAgents] is not JsonArray { Count: 1 } agents ||
-            (string?)agents[0]?["name"] != route.Target.Agent)
+            (string?)agents[0]?["name"] != route.Target.Agent ||
+            steer && (bool?)init?["_meta"]?[GorynychProtocol.MetaSteeringMessageId] != true)
             throw new InvalidDataException("Expected a single, matching ACP v2 adapter.");
 
         await await rpc.StartRequestWithResultObserverAsync("session/resume", new JsonObject
@@ -116,7 +122,8 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
             lock (gate)
             {
                 if (!complete || answer is not JsonObject result) invalid = true;
-                else if (Restricted(result)) withdrawn = true;
+                else if (Restricted(result) || steer && (bool?)result["_meta"]?[GorynychProtocol.MetaSessionSteering] != true)
+                    withdrawn = true;
                 answered = true;
             }
         }, ct);
@@ -178,8 +185,9 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
         }
         if (kind == "state_update")
         {
-            idle = Text(update["state"]) == "idle" && update["background"] is JsonArray { Count: 0 };
-            if (!idle) withdrawn = true;
+            ready = Text(update["state"]) == (steer ? "running" : "idle") &&
+                update["background"] is JsonArray { Count: 0 };
+            if (!ready) withdrawn = true;
         }
         else if (kind == "session_info_update")
         {
@@ -192,10 +200,13 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
         {
             if (Restricted(update)) withdrawn = true;
         }
-        else if (kind != "usage_update") withdrawn = true;
+        // A running peer can keep typing while the letter is committed.
+        // Another input, request for action or turn boundary revokes approval.
+        else if (kind != "usage_update" && !(steer && kind is "agent_message" or "agent_message_chunk" or "agent_thought_chunk"
+            or "tool_call" or "tool_call_update")) withdrawn = true;
     }
 
-    bool Eligible => answered && complete && idle && !invalid && !withdrawn && !rpc.IsClosed;
+    bool Eligible => answered && complete && ready && !invalid && !withdrawn && !rpc.IsClosed;
 
     // Policy can approve exactly this outstanding letter, once, on this
     // opening. Opening a writable user tab supplies no such authorization.
@@ -211,7 +222,8 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
     bool ApproveHead(Permission permit)
     {
         var head = store.Read(route.Target.Participant, 0, 1, pendingOnly: true).FirstOrDefault();
-        if (head is null || !route.Owns(head) || (string?)head["id"] != permit.Id ||
+        if (head is null || (string?)head["delivery"] != (steer ? "steer" : "queue") ||
+            steer && (permit.Assignment is not null || permit.Report is not null) || !route.Owns(head) || (string?)head["id"] != permit.Id ||
             (long?)head["sequence"] != permit.Sequence || (bool?)head["started"] == true ||
             (head["assignmentId"] is not null) != (permit.Assignment is not null) || !permit.CanSend(route, head)) return false;
         lock (gate)
@@ -249,6 +261,12 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
             ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = body }),
         };
 
+        if (steer)
+            request["_meta"] = new JsonObject
+            {
+                [GorynychProtocol.MetaSteering] = new JsonObject { ["idleBehavior"] = "promptRequired" },
+            };
+
         // Commit the attempt under this RPC's writer before the first byte.
         // Changes while SQLite is busy must still be able to revoke the send.
         MailboxStore.AcpClaim? claim = null;
@@ -256,7 +274,8 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
         {
             lock (gate) if (!Eligible) return false;
             if (stillAuthorized?.Invoke() == false || !offer.CanSend(route, entry)) return false;
-            claim = store.ClaimAcpHeadForTests(route.Target.Participant, route.Target.Agent, offer.Sequence, offer.Assignment, offer.Report);
+            claim = store.ClaimAcpHeadForTests(route.Target.Participant, route.Target.Agent, offer.Sequence,
+                offer.Assignment, offer.Report, steer);
             if (claim is null || claim.Id != offer.Id || !store.AcpClaimCurrentForTests(claim)) return false;
             lock (gate)
             {
@@ -270,12 +289,16 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
         JsonNode? reply;
         try
         {
-            var pending = await rpc.StartForwardRequestAsync("session/prompt", request, Commit, ct,
+            var pending = await rpc.StartForwardRequestAsync(steer ? GorynychProtocol.MethodSteering : "session/prompt",
+                request, Commit, ct,
                 canWithdraw: () => false);
             reply = await pending.WaitAsync(ct);
         }
         catch (JsonRpcException) when (claim is null) { return null; }
-        if (claim is null || reply is not JsonObject response || Text(response["messageId"]) is not { Length: > 0 } id ||
+        var id = steer
+            ? Text(reply?["outcome"]) == "injected" ? Text(reply?["_meta"]?[GorynychProtocol.MetaSteeringMessageId]) : null
+            : Text(reply?["messageId"]);
+        if (claim is null || string.IsNullOrWhiteSpace(id) ||
             previousIds.Contains(id) || !store.RecordAcpReplyForTests(claim, id))
             throw new InvalidDataException("No fresh ACP user message ID for this attempt.");
         return claim;
