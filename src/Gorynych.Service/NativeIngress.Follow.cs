@@ -118,14 +118,22 @@ internal sealed partial class NativeIngress
         lock (gate) return CoversUnderGate(after);
     }
 
-    bool CoversUnderGate(Cursor after)
+    // A view change is still readable. It fences input and pending approvals
+    // based on an older position, even if a later full update restores access.
+    internal bool CoversInput(Cursor after)
+    {
+        lock (gate) return CoversUnderGate(after, forInput: true);
+    }
+
+    bool CoversUnderGate(Cursor after, bool forInput = false)
     {
         long floor = position - retained.Count;
         if (after.Connection != connection || string.IsNullOrWhiteSpace(after.Root) ||
             after.Position < floor || after.Position > position) return false;
         if (after.Position == position) return true;
         foreach (var row in retained)
-            if (++floor > after.Position && row.Json is null && (row.Owner ?? row.Session) == after.Root)
+            if (++floor > after.Position && (row.Json is null || forInput && row.RestrictsInput) &&
+                (row.Owner ?? row.Session) == after.Root)
                 return false;
         return true;
     }

@@ -23,6 +23,7 @@ public sealed partial class ClientV2FaceTests
         internal Func<CancellationToken, Task>? BeforeNew;
         internal Action<JsonObject, JsonObject>? Creating;
         internal Func<Task>? History;
+        internal JsonObject? ResumeMeta;
         internal Func<int, CancellationToken, Task<JsonNode?>>? Answer;
         internal int New, Resumes;
         internal AgentHost Host => Service.Agent(Name);
@@ -31,7 +32,7 @@ public sealed partial class ClientV2FaceTests
 
         internal NativeSessionLab(string name = "codex-acp", int ring = 128, Func<string, Task>? answering = null,
             string? existing = null, bool work = true, bool keys = false, NativeIngress? keySource = null,
-            bool process = false)
+            bool process = false, bool viewer = false)
         {
             Name = name;
             Ingress = new NativeIngress(ring, 128 * 1024);
@@ -54,7 +55,7 @@ public sealed partial class ClientV2FaceTests
                         if (History is { } history) await history();
                         await Emit(new JsonObject { ["sessionUpdate"] = "replay_complete" });
                         await State("idle");
-                        return new JsonObject();
+                        return ResumeMeta is null ? new JsonObject() : new JsonObject { ["_meta"] = ResumeMeta.DeepClone() };
                     case "session/prompt" or "_session/steering":
                         Calls.Enqueue(req.Params!.DeepClone().AsObject());
                         return await Answer!(Calls.Count, token);
@@ -69,7 +70,7 @@ public sealed partial class ClientV2FaceTests
             {
                 DataDirectory = Dir, ServiceId = "native-new", AcpV2 = true, Hosts = Hosts, HostToken = InProcessHosts.Token,
                 NativeNewAdapterForTests = existing is null ? name : null, FollowNativeHistoryForTests = true, Answering = answering,
-                NativeHistoryRootForTests = existing is null ? null : Session, NativeContinueAdapterForTests = existing,
+                NativeHistoryRootForTests = existing is null ? null : Session, NativeContinueAdapterForTests = viewer ? null : existing,
                 NativeProcessForTests = process, ReplayNativeWorkForTests = (existing is not null || process) && work,
                 NativePromptKeysForTests = keys,
             }, [adapter]);

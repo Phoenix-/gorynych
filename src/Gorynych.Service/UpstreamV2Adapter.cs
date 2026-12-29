@@ -638,9 +638,12 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             if (NativePermissions && request.Method == AcpMethods.Client.SessionRequestPermission)
             {
                 if (sessionId is null || root is not null || !openSessions.ContainsKey(sessionId) ||
-                    args is not JsonObject permission || !NativePermission(permission))
+                    args is not JsonObject permission || !NativePermission(permission) || Ingress is not { } ingress)
                     return new JsonObject { ["outcome"] = new JsonObject { ["outcome"] = "cancelled" } };
-                return await local.SendRequestAsync(request.Method, permission, ct);
+                var (connection, position) = ingress.Boundary();
+                var decision = await local.SendRequestAsync(request.Method, permission, ct);
+                return ingress.CoversInput(new(connection, sessionId, position)) ? decision
+                    : new JsonObject { ["outcome"] = new JsonObject { ["outcome"] = "cancelled" } };
             }
             // The v1 client may have only the owning session attached. The native
             // request still receives its answer on the original JSON-RPC ID.

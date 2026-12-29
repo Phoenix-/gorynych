@@ -6,6 +6,166 @@ namespace Gorynych.Tests;
 public sealed partial class ClientV2FaceTests
 {
     [TestMethod]
+    [DataRow("codex-acp", false)]
+    [DataRow("claude-acp", false)]
+    [DataRow("codex-acp", true)]
+    [DataRow("claude-acp", true)]
+    public async Task NativePermissionLossBetweenTheServiceAndAdapterBlocksTheWrite(string name, bool keyed)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(name, existing: keyed ? null : name, process: true, keys: keyed);
+        await using var client = await lab.Connect(ct);
+        if (keyed) await lab.Create(client, ct);
+        else await FollowLab.Open(client, ct);
+        await lab.Active(1, ct);
+        lab.Answer = async (_, _) =>
+        {
+            await lab.State("idle");
+            return new JsonObject { ["messageId"] = "unexpected" };
+        };
+        var wire = lab.Hosts.WireOf(lab.Hosts[name]);
+        int submitted = 0;
+        wire.HoldBackFromService(line => line.Contains("\"changed\""));
+        wire.HoldBackFromLink(line =>
+        {
+            if (line.Contains("\"session/prompt\"") && Interlocked.Increment(ref submitted) == 1)
+                lab.Ingress.Append(new(Session, null, FollowRow(
+                    """{"sessionUpdate":"session_info_update","_meta":{"gorynych/interactivity":"read-only"}}""")));
+            return false;
+        });
+        try
+        {
+            Task sent = keyed ? NativeKeySend(client, "withdrawn", ct)
+                : client.Rpc.SendRequestAsync("session/prompt", Prompt("withdrawn"), ct);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => sent.WaitAsync(ct));
+            Assert.AreEqual(1, submitted);
+            Assert.IsEmpty(lab.Calls);
+        }
+        finally { await lab.Hosts.LetGoAsync(); }
+        lab.NoJournal();
+    }
+
+    [TestMethod]
+    [DataRow("codex-acp", true)]
+    [DataRow("claude-acp", true)]
+    [DataRow("codex-acp", false)]
+    [DataRow("claude-acp", false)]
+    public async Task NativePermissionRechecksAccessAfterTheUserAnswers(string name, bool restored)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(name, existing: name, process: true);
+        await using var client = await lab.Connect(ct);
+        var shown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answer = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Rpc.RequestHandler = (req, token) =>
+        {
+            shown.TrySetResult();
+            return answer.Task.WaitAsync(token);
+        };
+        await FollowLab.Open(client, ct);
+        await lab.Active(1, ct);
+        var request = FollowRow("""
+            {"title":"Inspect example?","subject":{"type":"tool_call","toolCall":{"toolCallId":"review","title":"Review","kind":"read"}},
+             "options":[{"optionId":"yes","name":"Allow once","kind":"allow_once"},{"optionId":"no","name":"Reject once","kind":"reject_once"}]}
+            """);
+        request["sessionId"] = Session;
+        var pending = lab.Source!.SendRequestAsync("session/request_permission", request, ct);
+        await shown.Task.WaitAsync(ct);
+        await lab.Emit(FollowRow("""{"sessionUpdate":"session_info_update","_meta":{"gorynych/interactivity":"read-only"}}"""));
+        await LinkHarness.Until(() => client.Rows.Any(r => (string?)r["_meta"]?["gorynych/interactivity"] == "read-only"),
+            "access revoked").WaitAsync(ct);
+        async Task RestoreAsync()
+        {
+            await lab.Emit(FollowRow("""{"sessionUpdate":"session_info_update","_meta":{"gorynych/interactivity":"full"}}"""));
+            await LinkHarness.Until(() => client.Rows.Any(r => (string?)r["_meta"]?["gorynych/interactivity"] == "full"),
+                "explicit restoration").WaitAsync(ct);
+        }
+        if (restored) await RestoreAsync();
+        answer.TrySetResult(FollowRow("""{"outcome":{"outcome":"selected","optionId":"yes"}}"""));
+        Assert.AreEqual("cancelled", (string?)(await pending.WaitAsync(ct))?["outcome"]?["outcome"]);
+        Assert.IsEmpty(lab.Calls);
+        if (!restored) await RestoreAsync();
+        lab.Answer = async (_, _) =>
+        {
+            await lab.State("idle");
+            return new JsonObject { ["messageId"] = "fresh" };
+        };
+        var result = await client.Rpc.SendRequestAsync("session/prompt", Prompt("after restoration"), ct);
+        Assert.AreEqual("fresh", (string?)result?["messageId"]);
+        Assert.HasCount(1, lab.Calls);
+        lab.NoJournal();
+    }
+
+    [TestMethod]
+    [DataRow("codex-acp", "viewer")]
+    [DataRow("claude-acp", "viewer")]
+    [DataRow("codex-acp", "resume")]
+    [DataRow("claude-acp", "resume")]
+    [DataRow("codex-acp", "update")]
+    [DataRow("claude-acp", "update")]
+    [DataRow("codex-acp", "created")]
+    [DataRow("claude-acp", "created")]
+    [DataRow("codex-acp", "created-update")]
+    [DataRow("claude-acp", "created-update")]
+    public async Task NativePermissionDoesNotGrantInputToAViewer(string name, string reason)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        bool created = reason is "created" or "created-update";
+        await using var lab = new NativeSessionLab(name, existing: created ? null : name, process: true,
+            viewer: reason == "viewer", keys: created);
+        var locked = FollowRow("""
+            {"gorynych/interactivity":"read-only","gorynych/interactivityReason":"Another writer holds the session."}
+            """);
+        if (reason == "resume") lab.ResumeMeta = locked;
+        if (reason == "created") lab.Creating = (_, result) => result["_meta"] = locked;
+        lab.Answer = async (_, _) =>
+        {
+            await lab.State("idle");
+            return new JsonObject { ["messageId"] = "unexpected" };
+        };
+        await using var first = await lab.Connect(ct);
+        int asked = 0;
+        first.Rpc.RequestHandler = (req, token) =>
+        {
+            Interlocked.Increment(ref asked);
+            return Task.FromResult<JsonNode?>(FollowRow("""{"outcome":{"outcome":"selected","optionId":"yes"}}"""));
+        };
+        if (created) await lab.Create(first, ct);
+        else await FollowLab.Open(first, ct);
+        await lab.Active(1, ct);
+        if (reason is "update" or "created-update")
+        {
+            await lab.Emit(new JsonObject { ["sessionUpdate"] = "session_info_update", ["_meta"] = locked });
+            await LinkHarness.Until(() => first.Rows.Any(r => (string?)r["_meta"]?["gorynych/interactivity"] == "read-only"),
+                "access changed on the wire").WaitAsync(ct);
+        }
+
+        // Even a client willing to approve everything cannot act on this connection.
+        var request = FollowRow("""
+            {"title":"Inspect example?","subject":{"type":"tool_call","toolCall":{"toolCallId":"review","title":"Review","kind":"read"}},
+             "options":[{"optionId":"yes","name":"Allow once","kind":"allow_once"},{"optionId":"no","name":"Reject once","kind":"reject_once"}]}
+            """);
+        request["sessionId"] = Session;
+        var answer = await lab.Source!.SendRequestAsync("session/request_permission", request, ct);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
+            first.Rpc.SendRequestAsync("session/prompt", Prompt("viewer test"), ct));
+        if (created) await Assert.ThrowsExactlyAsync<JsonRpcException>(() => NativeKeySend(first, "viewer-key", ct));
+        Assert.AreEqual("cancelled", (string?)answer?["outcome"]?["outcome"],
+            $"questions shown={asked}, prompts dispatched={lab.Calls.Count}");
+        Assert.AreEqual(0, asked);
+        Assert.IsEmpty(lab.Calls);
+        await using var second = await lab.Connect(ct);
+        var result = await second.Rpc.SendRequestAsync("session/resume", NativeHistoryCase.Request(Session), ct);
+        Assert.AreEqual("read-only", (string?)result?["_meta"]?["gorynych/interactivity"]);
+        if (reason != "viewer")
+            Assert.AreEqual("Another writer holds the session.", (string?)result?["_meta"]?["gorynych/interactivityReason"]);
+        lab.NoJournal();
+    }
+
+    [TestMethod]
     [DataRow("codex-acp", true)]
     [DataRow("claude-acp", true)]
     [DataRow("codex-acp", false)]

@@ -103,7 +103,7 @@ internal sealed partial class UpstreamV2Connection
             {
                 var response = await upstream.StartForwardRequestAsync(AcpMethods.Agent.SessionPrompt, parameters,
                     () => openSessions.ContainsKey(sessionId) &&
-                        (after is null || Ingress?.Covers(after.Value) == true), ct, Accepted);
+                        (after is null || Ingress?.CoversInput(after.Value) == true), ct, Accepted);
                 PromptWritten(sessionId, request.Sequence);
                 var result = await response;
                 if (result is not JsonObject reply || UpdateMetadata.Text(reply["messageId"]) is not { Length: > 0 } id ||

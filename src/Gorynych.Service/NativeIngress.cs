@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Gorynych.Acp.Hosting;
 
 namespace Gorynych.Service;
 
@@ -29,6 +30,7 @@ internal sealed partial class NativeIngress
     sealed record Entry(string Session, string? Owner, bool History, Guid? Interval, string? Json, int Bytes)
     {
         internal bool AcceptedReplay;
+        internal bool RestrictsInput { get; init; }
         internal NativeSessionUpdate Decode() => new(Session, Owner, JsonNode.Parse(Json!)!.AsObject())
             { History = this.History, ForegroundInterval = Interval };
     }
@@ -65,7 +67,11 @@ internal sealed partial class NativeIngress
             lock (gate) Discontinue();
             return;
         }
-        Retain(update, json);
+        var restrictsInput = !update.History && update.OwnerSessionId is null &&
+            UpdateMetadata.Text(update.Update["sessionUpdate"]) == "session_info_update" &&
+            update.Update["_meta"] is JsonObject meta &&
+            UpdateMetadata.Text(meta[GorynychProtocol.MetaInteractivity]) == GorynychProtocol.InteractivityReadOnly;
+        Retain(update, json, restrictsInput);
     }
 
     // A close and reopen can reuse every entity ID on the same connection.
@@ -127,7 +133,7 @@ internal sealed partial class NativeIngress
         return null;
     }
 
-    Entry? Retain(NativeSessionUpdate update, string? json)
+    Entry? Retain(NativeSessionUpdate update, string? json, bool restrictsInput = false)
     {
         var size = (long)Encoding.UTF8.GetByteCount(json ?? "") + Encoding.UTF8.GetByteCount(update.SessionId)
             + Encoding.UTF8.GetByteCount(update.OwnerSessionId ?? "");
@@ -141,7 +147,7 @@ internal sealed partial class NativeIngress
             while (retained.Count >= maxEntries || bytes + size > maxBytes)
                 bytes -= retained.Dequeue().Bytes;
             var entry = new Entry(update.SessionId, update.OwnerSessionId, update.History,
-                update.ForegroundInterval, json, (int)size);
+                update.ForegroundInterval, json, (int)size) { RestrictsInput = restrictsInput };
             retained.Enqueue(entry);
             bytes += size;
             position++;

@@ -70,7 +70,7 @@ internal sealed partial class NativeIngress
         lock (gate)
         {
             if (keys is not { Valid: true, Active: true } scope || scope.Lost != lost || scope.Id != opening ||
-                scope.Root != after.Root || after.Position < scope.Start || !Covers(after)) return null;
+                scope.Root != after.Root || after.Position < scope.Start || !CoversInput(after)) return null;
             var id = Guid.NewGuid();
             scope.Permit = (after, id);
             return id;
@@ -84,7 +84,7 @@ internal sealed partial class NativeIngress
             if (keys is not { Valid: true, Active: true, Permit: { } pending } scope || scope.Lost != lost ||
                 pending.Id != permit || pending.After != after) return false;
             scope.Permit = null;
-            return Covers(after);
+            return CoversInput(after);
         }
     }
 
@@ -105,6 +105,6 @@ internal sealed partial class NativeIngress
     internal bool CanWriteKey(Cursor after)
     {
         lock (gate) return keys is { Valid: true, Active: true } scope && scope.Root == after.Root &&
-            after.Position >= scope.Start && Covers(after);
+            after.Position >= scope.Start && CoversInput(after);
     }
 }

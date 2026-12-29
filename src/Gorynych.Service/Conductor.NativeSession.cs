@@ -56,7 +56,8 @@ public sealed partial class Conductor
             if (store.Update(id, host.Name, r => { r.Cwd = FolderPath.Normalize(request.Cwd); r.Draft = false; },
                     durable: true) is not { Deleted: false } record || record.Agent != host.Name)
                 throw NativeHistoryUnavailable();
-            await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer, options.ReplayNativeWorkForTests);
+            await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer, options.ReplayNativeWorkForTests,
+                ReadOnlyOf(response.Meta));
             if (options.Answering is { } hold) await hold(id);
             return response;
         }
@@ -110,7 +111,7 @@ public sealed partial class Conductor
             ["prompt"] = request.Params!["prompt"]!.DeepClone(),
             ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = attempt },
         };
-        bool Withdrawn() => cancelled() || Draining || feed.ActiveNativeReader(client) != sender;
+        bool Withdrawn() => cancelled() || Draining || feed.NativeViewOnly || feed.ActiveNativeReader(client) != sender;
         var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await feed.TurnGate.WaitAsync(ct);
         try

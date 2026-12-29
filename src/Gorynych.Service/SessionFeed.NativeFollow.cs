@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
 using Gorynych.Service.Hosts;
 
@@ -173,13 +174,13 @@ internal sealed partial class SessionFeed
             first: true, ct);
 
     internal async Task AttachNewNativeAsync(ClientConnection client, HostLink link, NativeHostRead.NewStart start,
-        CancellationToken ct, Action<Func<Task>> afterAnswer, bool work)
+        CancellationToken ct, Action<Func<Task>> afterAnswer, bool work, ReadOnlyState? restriction)
     {
         if (start.Link != link || start.Connection == Guid.Empty || start.Position < 0)
             throw Conductor.NativeHistoryUnavailable();
         var stream = new NativeStream(this, link, RouteEvidenceEpoch,
             new(start.Connection, SessionId, start.Position), new() { ["sessionId"] = SessionId }, created: true, work)
-            { KeyOpening = start.KeyOpening };
+            { KeyOpening = start.KeyOpening, Restriction = restriction };
         var reader = await RegisterNativeAsync(client, stream, first: true, ct);
         // No replay marker on session/new. Drain from index zero, including
         // notifications the host observed before we even knew the new ID.
@@ -240,6 +241,7 @@ internal sealed partial class SessionFeed
         internal NativeIngress.Cursor LastReadUnderGate => next;
         internal bool AwaitingCreator = created, InputRetired;
         internal bool GuardsInput;
+        internal ReadOnlyState? Restriction = Conductor.ReadOnlyOf(result["_meta"]);
         internal readonly HostLink Link = link;
         internal readonly bool Created = created;
         internal long? PriorReply { get; init; }
@@ -324,6 +326,8 @@ internal sealed partial class SessionFeed
                 var rows = new List<NativeTranscript.Frame>();
                 bool guarded = true;
                 var cursor = next;
+                var restriction = Restriction;
+                var openingRestriction = initial ? restriction : null;
                 // Validate at the original adapter reply before using any
                 // later work. Retake presents a joining reader's snapshot.
                 if (initial && PriorReply is { } reply) await ReadThrough(reply);
@@ -338,10 +342,24 @@ internal sealed partial class SessionFeed
                         guarded &= supportsGuard;
                         through = end;
                         foreach (var item in batch.Updates)
-                            if (transcript.Project(item) is { } frame) rows.Add(frame);
+                        {
+                            if (transcript.Project(item) is not { } frame) continue;
+                            rows.Add(frame);
+                            if (!item.History && frame.Session == feed.SessionId && frame.Kind == "session_info_update" &&
+                                frame.Value["_meta"] is JsonObject meta && meta.ContainsKey(GorynychProtocol.MetaInteractivity))
+                            {
+                                if (Conductor.ReadOnlyOf(meta) is { } denied) restriction = denied;
+                                else if (UpdateMetadata.Text(meta[GorynychProtocol.MetaInteractivity]) == GorynychProtocol.InteractivityFull)
+                                    restriction = null;
+                            }
+                        }
                         cursor = batch.Next;
                     } while (cursor.Position < through);
                     transcript.ValidateOpening();
+                    // The initial pages end at the reply. A restriction in
+                    // that reply wins over any earlier full advertisement.
+                    if (openingRestriction is not null) restriction = openingRestriction;
+                    openingRestriction = null;
                 }
                 var canSnapshot = transcript.CanSnapshot;
                 bool released = false;
@@ -351,6 +369,7 @@ internal sealed partial class SessionFeed
                     if (!CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
                     next = cursor;
                     GuardsInput = guarded;
+                    Restriction = restriction;
                     if (rows.Count == 0) return;
                     Frames.AddRange(rows);
                     CanSnapshot = canSnapshot;
@@ -429,7 +448,7 @@ internal sealed partial class SessionFeed
         {
             lock (feed.clientsGate)
             {
-                if (!Active || !CurrentUnderGate || !stream.GuardsInput || stream.InputRetired)
+                if (!Active || !CurrentUnderGate || !stream.GuardsInput || stream.InputRetired || stream.Restriction is not null)
                     throw Conductor.NativeHistoryUnavailable();
                 return stream.LastReadUnderGate;
             }

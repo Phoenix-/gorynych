@@ -11,7 +11,8 @@ internal sealed partial class SessionFeed
         lock (clientsGate)
         {
             if (native is not { Created: true } stream || ActiveNativeReader(client) != sender ||
-                !stream.GuardsInput || stream.KeyOpening != opening || stream.AwaitingCreator) return null;
+                !stream.GuardsInput || stream.KeyOpening != opening || stream.AwaitingCreator ||
+                stream.Restriction is not null) return null;
             return (stream.KeyWrites ??= new()).TryStart() ? stream : null;
         }
     }

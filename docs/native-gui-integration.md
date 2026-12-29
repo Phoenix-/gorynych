@@ -83,6 +83,20 @@ the same eleven source events plus two replayed prefixes of four and eight
 events respectively. All 23 deliveries matched in order and content.
 The adapter saw one resume, one prompt and one decision in total.
 
+The `read` profile never offers a permission card to the viewer. The
+adapter receives a cancelled outcome. A writable profile also respects a
+read-only response to creation or resume and subsequent root
+`session_info_update` changes. Joining clients receive the current reason.
+Only an explicit `full` from the source can lift an upstream restriction.
+It cannot turn a viewer into a writer or recover a creation grant.
+
+The [scripted permission checks](../tests/Gorynych.Tests/ClientV2FaceTests.NativePermission.cs)
+also change access while a write is between processes and while a user
+considers an open card. The host checks for an intervening restriction on
+its own stream before dispatch. A subsequent unlock allows a fresh request.
+It does not validate the answer to an older question. Closing a session
+still follows the ACP lifecycle.
+
 The profile omits the service archive capability. Zed can still display its
 own local archive control. The experiment did not exercise archiving.
 

@@ -15,10 +15,12 @@ public sealed partial class Conductor
 
     // An adapter willing to take input cannot grant the viewer that right.
     // Keep an upstream refusal and its reason when already present.
-    internal static void DescribeNativeViewer(JsonObject meta)
+    internal static readonly SessionFeed.ReadOnlyState NativeViewer = new("This connection is for viewing native history only.", null);
+
+    internal static void DescribeNativeViewer(JsonObject meta, SessionFeed.ReadOnlyState? restriction = null)
     {
         if (ReadOnlyOf(meta) is null)
-            PutInteractivity(meta, new("This connection is for viewing native history only.", null));
+            PutInteractivity(meta, restriction ?? NativeViewer);
     }
 
     // The test root can be read once or followed. Readers following the
@@ -91,7 +93,10 @@ public sealed partial class Conductor
         if (reader is not null)
         {
             var result = await reader.ReplayAsync(afterAnswer, ct);
-            if (feed.NativeViewOnly) DescribeNativeViewer((result["_meta"] ??= new JsonObject()).AsObject());
+            if (feed.NativeRestriction is { } restriction)
+                PutInteractivity((result["_meta"] ??= new JsonObject()).AsObject(), restriction);
+            else if (result["_meta"] is JsonObject meta && ReadOnlyOf(meta) is not null)
+                PutInteractivity(meta, null); // a later explicit full update on this stream
             return result;
         }
         var snapshot = once ?? throw NativeHistoryUnavailable();
@@ -168,12 +173,17 @@ internal sealed partial class SessionFeed
 {
     internal bool NativeViewerByDefault { get; init; }
 
-    internal bool NativeViewOnly
+    internal bool NativeViewOnly => NativeRestriction is not null;
+    internal ReadOnlyState? NativeRestriction
     {
         get
         {
-            if (!NativeViewerByDefault) return false;
-            lock (clientsGate) return native is not { Created: true, AwaitingCreator: false, InputRetired: false };
+            lock (clientsGate)
+            {
+                if (native?.Restriction is { } upstream) return upstream;
+                return NativeViewerByDefault && native is not { Created: true, AwaitingCreator: false, InputRetired: false }
+                    ? Conductor.NativeViewer : null;
+            }
         }
     }
 
@@ -191,8 +201,9 @@ internal sealed partial class SessionFeed
     {
         ct.ThrowIfCancellationRequested();
         if ((session is null || session == SessionId) && UpdateMetadata.Text(row["sessionUpdate"]) == "session_info_update" &&
-            row["_meta"] is JsonObject meta && meta.ContainsKey(GorynychProtocol.MetaInteractivity) && NativeViewOnly)
-            Conductor.DescribeNativeViewer(meta);
+            row["_meta"] is JsonObject meta && meta.ContainsKey(GorynychProtocol.MetaInteractivity) &&
+            NativeRestriction is { } restriction)
+            Conductor.DescribeNativeViewer(meta, restriction);
         var write = client.Rpc.SendGuardedNotificationAsync(AcpMethods.Client.SessionUpdate, Notification(row, session),
             () => !ct.IsCancellationRequested && !Retired && current());
         if (await WriteClientAsync(client, write) && await write) return;

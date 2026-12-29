@@ -876,7 +876,7 @@ public sealed partial class Conductor : IAsyncDisposable
         });
 
     /// <summary>The read-only state a <c>_meta</c> says (<c>gorynych/interactivity</c>); null for full, also when it says nothing.</summary>
-    static SessionFeed.ReadOnlyState? ReadOnlyOf(JsonNode? meta)
+    internal static SessionFeed.ReadOnlyState? ReadOnlyOf(JsonNode? meta)
     {
         if (meta is not JsonObject m || TextOf(m[GorynychProtocol.MetaInteractivity]) != GorynychProtocol.InteractivityReadOnly) return null;
         return new(TextOf(m[GorynychProtocol.MetaInteractivityReason]) is { Length: > 0 } reason ? reason : "Its agent takes no prompt in it now.",
@@ -2497,6 +2497,7 @@ public sealed partial class Conductor : IAsyncDisposable
             filteredPermission = UpstreamPermissionPolicy.Filter(host.Name, permission);
             if (!UpstreamPermissionPolicy.HasReject(filteredPermission) ||
                 NativeProcessForTests && (!SelectedNativeRoot(sessionId) || source is null ||
+                    NativeViewerByDefault && options.NativeHistoryRootForTests is not null ||
                     source.IsClosed || host.RouteOf(sessionId)?.Rpc != source && feed.Adopted?.NativeOwner != source))
                 return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
         }
@@ -2556,13 +2557,14 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 if (!client.IsV2 && outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject call)
                     SessionFeed.ProjectTerminalOutput(call, client.TakesTerminalOutput);
-                if (NativeProcessForTests && filteredPermission is not null &&
-                    (source is null || host.RouteOf(sessionId)?.Rpc != source || feed.ActiveNativeReader(client)?.Link.Rpc != source))
+                var nativeQuestion = NativeProcessForTests && filteredPermission is not null;
+                var reader = nativeQuestion ? feed.ActiveNativeReader(client) : null;
+                bool CanAnswer() => !nativeQuestion || reader is not null && !feed.NativeViewOnly &&
+                    reader.Link.Rpc == source && host.RouteOf(sessionId)?.Rpc == source && feed.ActiveNativeReader(client) == reader;
+                if (!CanAnswer())
                     return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
                 var answer = await client.SendClientRequestAsync(outgoing.Method, parameters, token, foregroundCandidate: root is null);
-                if (filteredPermission is not null && (!UpstreamPermissionPolicy.Offered(filteredPermission, answer) ||
-                    NativeProcessForTests && (source is null || host.RouteOf(sessionId)?.Rpc != source ||
-                        feed.ActiveNativeReader(client)?.Link.Rpc != source)))
+                if (filteredPermission is not null && (!UpstreamPermissionPolicy.Offered(filteredPermission, answer) || !CanAnswer()))
                     return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
                 return answer;
             }, ct, root is null ? null : sessionId);
@@ -2697,8 +2699,11 @@ public sealed partial class Conductor : IAsyncDisposable
         if (NativeProcessForTests)
         {
             meta.Remove(GorynychProtocol.MetaSessionState);
-            if (NativeViewerByDefault && (!feeds.TryGetValue(r.SessionId, out var current) || current.NativeViewOnly))
-                DescribeNativeViewer(meta);
+            if (feeds.TryGetValue(r.SessionId, out var current))
+            {
+                if (current.NativeRestriction is { } restriction) PutInteractivity(meta, restriction);
+            }
+            else if (NativeViewerByDefault) DescribeNativeViewer(meta);
         }
         else meta[GorynychProtocol.MetaSessionState] = Feed(r.SessionId).Activity.Snapshot();
         if (r.ParentSessionId is not null) meta[GorynychProtocol.MetaParentSessionId] = r.ParentSessionId;
