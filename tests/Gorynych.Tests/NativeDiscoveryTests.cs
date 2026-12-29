@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Gorynych.Acp.JsonRpc;
 using Gorynych.Service;
 
 namespace Gorynych.Tests;
@@ -19,6 +20,27 @@ public sealed class NativeDiscoveryTests
         accept();
         source.RememberOpening(cursor, root);
         return source.Follow(cursor).Batch.Next;
+    }
+
+    [TestMethod]
+    public async Task WorkspaceHintsBelongToTheirListingConnection()
+    {
+        await using var old = new JsonRpcConnection(Stream.Null, Stream.Null, "old");
+        await using var next = new JsonRpcConnection(Stream.Null, Stream.Null, "next");
+        var selection = new NativeDiscovery("test", ["one", "two"]);
+        var cwd = Path.TrimEndingDirectorySeparator(Path.GetTempPath());
+        var other = Path.Combine(cwd, "other");
+        selection.Remember(old, new(), new() { Sessions = [new() { SessionId = "one", Cwd = cwd }] });
+        selection.Remember(old, new() { Cursor = "" }, new() { Sessions = [new() { SessionId = "two", Cwd = other }] });
+        Assert.IsNull(selection.ListedWorkspace(next, "one"));
+        Assert.IsNull(selection.ListedWorkspace(next, "two"));
+        Assert.AreEqual(cwd, selection.ListedWorkspace(old, "one"));
+        Assert.AreEqual(other, selection.ListedWorkspace(old, "two"));
+        selection.Remember(old, new() { Cwd = cwd + Path.DirectorySeparatorChar }, new());
+        Assert.IsNull(selection.ListedWorkspace(old, "one"));
+        Assert.AreEqual(other, selection.ListedWorkspace(old, "two"));
+        selection.Remember(old, new(), new());
+        Assert.IsNull(selection.ListedWorkspace(old, "two"));
     }
 
     [TestMethod]

@@ -20,6 +20,8 @@ internal sealed partial class SessionFeed
     sealed record NativeUse(JsonRpcConnection Source, bool Foreground, bool Background, bool Returning = false);
     volatile NativeUse? nativeUse; // written under clientsGate
     internal bool HasNativeWork => nativeUse is not null;
+    internal bool HasNativeBackgroundOn(JsonRpcConnection source) =>
+        nativeUse is { Background: true, Foreground: false } held && held.Source == source;
 
     // A compatibility snapshot can require us to wait for live work.
     // Only the original native stream can tell readers what that work is.

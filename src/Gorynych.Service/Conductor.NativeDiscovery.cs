@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
@@ -17,6 +18,35 @@ internal sealed record NativeDiscovery(string Adapter, IReadOnlyList<string> Roo
     readonly Dictionary<string, SemaphoreSlim> gates = Roots.ToDictionary(
         root => root, _ => new SemaphoreSlim(1, 1), StringComparer.Ordinal);
     internal SemaphoreSlim Gate(string root) => gates[root];
+
+    // Route-local locators for the selected rows the adapter just listed.
+    // Keep no title or transcript. A new RPC must resolve the root again.
+    readonly ConditionalWeakTable<JsonRpcConnection, Dictionary<string, string>> locations = new();
+
+    internal void Remember(JsonRpcConnection rpc, ListSessionsRequest request, ListSessionsResponse page)
+    {
+        var listed = locations.GetValue(rpc, static _ => new(StringComparer.Ordinal));
+        lock (listed)
+        {
+            if (request.Cursor is null)
+            {
+                if (request.Cwd is null) listed.Clear();
+                else foreach (var id in Roots)
+                    if (listed.TryGetValue(id, out var previous) && SameWorkspace(previous, request.Cwd)) listed.Remove(id);
+            }
+            foreach (var info in page.Sessions) listed[info.SessionId] = info.Cwd;
+        }
+    }
+
+    internal string? ListedWorkspace(JsonRpcConnection rpc, string root)
+    {
+        if (!locations.TryGetValue(rpc, out var listed)) return null;
+        lock (listed) return listed.GetValueOrDefault(root);
+    }
+
+    internal static bool SameWorkspace(string normalized, string query) =>
+        string.Equals(normalized, FolderPath.Normalize(query),
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 }
 
 public sealed partial class Conductor
@@ -31,7 +61,9 @@ public sealed partial class Conductor
             throw NativeHistoryUnavailable();
         using var operation = RegisterAgentOperation(host.Name);
         var rpc = await host.GetAsync(ct);
-        return await NativePageAsync(host, rpc, selection, request.Cwd, request.Cursor, ct);
+        var page = await NativePageAsync(host, rpc, selection, request.Cwd, request.Cursor, ct);
+        selection.Remember(rpc, request, page);
+        return page;
     }
 
     async Task<ListSessionsResponse> NativePageAsync(AgentHost host, JsonRpcConnection rpc, NativeDiscovery selection,
@@ -58,8 +90,7 @@ public sealed partial class Conductor
             if (!seen.Add(id) || AcpJson.FromNode<SessionInfo>(row) is not { } info ||
                 !Path.IsPathFullyQualified(info.Cwd)) throw NativeHistoryUnavailable();
             info.Cwd = FolderPath.Normalize(info.Cwd);
-            if (cwd is not null && !string.Equals(info.Cwd, FolderPath.Normalize(cwd),
-                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) continue;
+            if (cwd is not null && !NativeDiscovery.SameWorkspace(info.Cwd, cwd)) continue;
             var meta = info.Meta ??= [];
             meta.Remove(GorynychProtocol.MetaSessionState);
             meta.Remove(GorynychProtocol.MetaAttributes);
@@ -70,9 +101,9 @@ public sealed partial class Conductor
         return page;
     }
 
-    // A bridge can resume before the new service has seen any list. Resolve
-    // only this selected root on one connection. Bound a faulty adapter's
-    // cursor sequence and propagate page errors instead of guessing its cwd.
+    // A bridge can resume before the new service has seen any list.
+    // Resolve only the requested root on one connection, with a bound
+    // on the number of pages even for a faulty cursor sequence.
     async Task<SessionRecord> FindNativeRootAsync(NativeDiscovery selection, string root, CancellationToken ct)
     {
         if (!selection.Contains(root) || RootOfSubagent(root) is not null ||
@@ -97,20 +128,34 @@ public sealed partial class Conductor
             var rpc = await host.GetAsync(ct);
             if (TryRestoreNativeWorkspace(host, rpc, root))
                 return Existing() ?? throw NativeHistoryUnavailable();
+
+            SessionRecord Located(string cwd)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (rpc.IsClosed || host.OptionsLink is not { NativeRead: true } link || link.Rpc != rpc ||
+                    RootOfSubagent(root) is not null) throw NativeHistoryUnavailable();
+                return store.Update(root, host.Name, record =>
+                {
+                    if (!Owns(record)) throw NativeHistoryUnavailable();
+                    record.Cwd = cwd;
+                }) ?? throw NotFound(root);
+            }
+
+            if (selection.ListedWorkspace(rpc, root) is { } listed) return Located(listed);
+            // An idle tab next to a returning background task needs a fresh
+            // resume. Its own previous workspace can bypass a blocked list
+            // only while that same host still owns both routes.
+            if (selection.Roots.Any(id => id != root && feeds.TryGetValue(id, out var sibling) &&
+                    sibling.HasNativeBackgroundOn(rpc) && host.RouteOf(id)?.Rpc == rpc) &&
+                host.OnCurrentRoute(root, rpc, link => ReportedWorkspace(link, root), null) is { } prior)
+                return Located(FolderPath.Normalize(prior));
+
             string? cursor = null;
             var seen = new HashSet<string>(StringComparer.Ordinal);
             for (var index = 0; index < 256; index++)
             {
                 var page = await NativePageAsync(host, rpc, selection, null, cursor, ct);
-                if (page.Sessions.Find(s => s.SessionId == root) is { } info)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    return store.Update(root, host.Name, record =>
-                    {
-                        if (!Owns(record)) throw NativeHistoryUnavailable();
-                        record.Cwd = info.Cwd;
-                    }) ?? throw NotFound(root);
-                }
+                if (page.Sessions.Find(s => s.SessionId == root) is { } info) return Located(info.Cwd);
                 cursor = page.NextCursor;
                 if (cursor is null) throw NotFound(root);
                 if (!seen.Add(cursor)) throw NativeHistoryUnavailable();

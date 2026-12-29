@@ -79,7 +79,7 @@ public sealed partial class ClientV2FaceTests
             ]);
         }
 
-        internal void History(bool background = false)
+        internal void History(bool both = false, string? active = null)
         {
             using var file = File.CreateText(Path.Combine(Home, "histories.jsonl"));
             foreach (var id in new[] { First, Second })
@@ -94,6 +94,7 @@ public sealed partial class ClientV2FaceTests
                     ["sessionUpdate"] = "agent_message", ["messageId"] = "answer",
                     ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = Answer(id) }),
                 });
+                bool background = both || id == active;
                 if (background)
                     Add(FollowRow("""{"sessionUpdate":"terminal_update","terminalId":"shell","output":{"data":"c3RhcnQK"}}"""));
                 Add(FollowRow("""{"sessionUpdate":"replay_complete"}"""));
@@ -158,6 +159,7 @@ public sealed partial class ClientV2FaceTests
             File.Delete(Path.Combine(sample.Home, "fail-page"));
             sample.Pages(withoutFirst: true);
             CheckDiscoveryPage(await DiscoveryList(reader, null, ct), null, "");
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => reader.Resume(sample.First, ct));
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => reader.Resume(sample.Outside, ct));
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => reader.Rpc.SendRequestAsync("session/new",
                 new JsonObject { ["cwd"] = lab.Workspace, ["mcpServers"] = new JsonArray() }, ct));
@@ -364,6 +366,61 @@ public sealed partial class ClientV2FaceTests
     [TestMethod, DoNotParallelize]
     [DataRow("codex-acp", true)]
     [DataRow("claude-acp", false)]
+    public async Task NativeProcessDiscoveryIdleTabBesideBusyTab(string name, bool listed)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(75));
+        var ct = limit.Token;
+        var sample = new DiscoveryCase();
+        await using var lab = sample.Prepare(name);
+        sample.History(active: sample.First);
+        await lab.StartAsync(ReadMany, ct);
+        await using (var reader = await lab.ClientAsync(ReadMany, true, ct))
+        {
+            int States(string id) => reader.Routed.Count(r => r.Address == id &&
+                (string?)r.Update["state"] == "idle" && r.Update["background"] is JsonArray);
+            var barrier = Path.Combine(sample.Home, "no-list");
+            if (listed)
+            {
+                CheckDiscoveryPage(await DiscoveryList(reader, null, ct), sample.First, "");
+                CheckDiscoveryPage(await DiscoveryList(reader, "", ct), null, PageTwo);
+                CheckDiscoveryPage(await DiscoveryList(reader, PageTwo, ct), sample.Second, null);
+                File.WriteAllText(barrier, "");
+            }
+            else await reader.Resume(sample.Second, ct);
+            await reader.Resume(sample.First, ct);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => DiscoveryClose(reader, sample.First, ct));
+            if (listed) await reader.Resume(sample.Second, ct);
+            else File.WriteAllText(barrier, "");
+            await lab.CheckHostAsync(reader, 1, ct);
+            var count = listed ? 3 : 4;
+            Assert.HasCount(count, lab.Calls("session/list"));
+            await lab.StopAsync(restart: true);
+            await LinkHarness.Until(() => States(sample.First) == 2 && States(sample.Second) == 2,
+                "busy and idle tabs on one returning host", 18000).WaitAsync(ct);
+            await lab.CheckHostAsync(reader, 1, ct);
+            Assert.HasCount(count, lab.Calls("session/list"));
+            foreach (var root in new[] { sample.First, sample.Second })
+                CheckDiscoveryReader(reader, sample, root, times: 2, markers: 1);
+            await DiscoveryClose(reader, sample.Second, ct);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => DiscoveryClose(reader, sample.First, ct));
+            File.WriteAllText(Path.Combine(sample.Home, "release-first"), "");
+            await LinkHarness.Until(() => States(sample.First) == 3, "former busy session idle", 10000).WaitAsync(ct);
+            await DiscoveryClose(reader, sample.First, ct);
+            File.Delete(barrier);
+            CheckDiscoveryPage(await DiscoveryList(reader, null, ct), sample.First, "");
+        }
+        await lab.StopReattachedAsync();
+        lab.CheckDisk("shared question", sample.Answer(sample.First), sample.Answer(sample.Second));
+        var opens = lab.Calls("session/resume");
+        Assert.AreEqual(1, opens.Count(c => (string?)c["params"]?["sessionId"] == sample.First));
+        Assert.AreEqual(2, opens.Count(c => (string?)c["params"]?["sessionId"] == sample.Second));
+        Assert.IsEmpty(lab.Calls("session/prompt"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+    }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", true)]
+    [DataRow("claude-acp", false)]
     public async Task NativeProcessDiscoveryRestoresEachBackgroundWithoutOpeningAgain(string name, bool crash)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(75));
@@ -372,7 +429,7 @@ public sealed partial class ClientV2FaceTests
         await using var lab = sample.Prepare(name);
         string[] roots = [sample.First, sample.Second];
         Console.WriteLine($"{name} crash={crash} evidence={sample.Home}");
-        sample.History(background: true);
+        sample.History(both: true);
         await lab.StartAsync(ReadMany, ct);
         await using (var reader = await lab.ClientAsync(ReadMany, true, ct))
         {

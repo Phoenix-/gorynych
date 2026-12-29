@@ -23,6 +23,10 @@ public sealed partial class Conductor
             PutInteractivity(meta, restriction ?? NativeViewer);
     }
 
+    static string? ReportedWorkspace(HostLink link, string root) =>
+        link.NativeRead && link.ReturningWorkspaces?[root] is JsonValue entry &&
+        entry.TryGetValue<string>(out var value) && Path.IsPathFullyQualified(value) ? value : null;
+
     // A surviving host may be blocked inside a permission request or a job.
     // Do not put session/list ahead of the only client able to answer. Use
     // the workspace of its previous follow on this connection only. A
@@ -35,9 +39,8 @@ public sealed partial class Conductor
             host.OnCurrentRoute(root, rpc, link => link.NativeRead, false)) return true;
 
         var cwd = host.OnCurrentRoute<string?>(root, rpc, link =>
-            link.NativeRead && (feed.Adopted?.NativeOwner == rpc || feed.ReturningNativeBackground == rpc) &&
-            link.ReturningWorkspaces?[root] is JsonValue entry && entry.TryGetValue<string>(out var value) &&
-            Path.IsPathFullyQualified(value) ? value : null, null);
+            feed.Adopted?.NativeOwner == rpc || feed.ReturningNativeBackground == rpc
+                ? ReportedWorkspace(link, root) : null, null);
         if (cwd is null) throw NativeHistoryUnavailable();
         if (store.Get(root) is null)
             store.Update(root, host.Name, r => r.Cwd = FolderPath.Normalize(cwd));
