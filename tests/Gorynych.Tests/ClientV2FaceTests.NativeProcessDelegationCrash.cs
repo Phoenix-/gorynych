@@ -5,6 +5,10 @@ namespace Gorynych.Tests;
 public sealed partial class ClientV2FaceTests
 {
     [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", "hold")]
+    [DataRow("claude-acp", "hold")]
+    [DataRow("codex-acp", "reserve")]
+    [DataRow("claude-acp", "reserve")]
     [DataRow("codex-acp", "publish")]
     [DataRow("claude-acp", "publish")]
     [DataRow("codex-acp", "transfer")]
@@ -33,7 +37,8 @@ public sealed partial class ClientV2FaceTests
         var db = TestDirs.StoragePath(Path.Combine(dir, "mailbox.json"));
         var resultDir = Path.Combine(dir, "results");
         var body = "worker task " + Guid.NewGuid().ToString("N");
-        var unstarted = cut is "publish" or "transfer";
+        var unpublished = cut is "hold" or "reserve";
+        var unstarted = unpublished || cut is "publish" or "transfer";
         var sent = !unstarted && cut != "start";
         var unknown = cut is "start" or "reply";
         var recorded = sent && !unknown;
@@ -66,12 +71,36 @@ public sealed partial class ClientV2FaceTests
         var attempt = MailboxStore.AcpClaimOf(task)!;
         Assert.IsTrue((bool)task["delivered"]!);
         Assert.AreEqual("input-2", (string?)task["acpSubmission"]!["messageId"]);
+        const string result = "explicit fixture result";
+        if (unpublished)
+        {
+            Assert.IsTrue((bool?)task["acpSubmission"]!["reservingReport"] == true);
+            Assert.IsNull(task["acpSubmission"]!["pendingReport"]);
+            Assert.IsEmpty(queue.Read(pair.Sender.Participant, 0, 5));
+            var other = new MailboxStore(db, capacity: 1);
+            Assert.ThrowsExactly<InvalidOperationException>(() => other.Accept("other", "sender", "recipient", "different"));
+            var reserved = reports.Inventory().Items.SingleOrDefault();
+            if (cut == "hold") Assert.IsNull(reserved);
+            else
+            {
+                Assert.IsNotNull(reserved);
+                Assert.AreEqual("reserved", reserved.Status);
+                Assert.AreEqual(attempt.Key, reserved.Identity.TurnKey);
+                Assert.ThrowsExactly<InvalidOperationException>(() => resumed.ReconcileNotice(attempt, reserved.ReportId));
+            }
+
+            // No stored result exists. Only the producer can supply it.
+            var published = resumed.Publish(pair.Target, attempt, "input-2", result);
+            if (reserved is not null) Assert.AreEqual(reserved.ReportId, published);
+            task = queue.Find("work")!;
+        }
+
+        Assert.IsNull(task["acpSubmission"]!["reservingReport"]);
         var report = reports.List(pair.Sender.Participant).Items.Single();
         Assert.AreEqual(cut == "release" ? "retained" : "pending", report.Status);
         Assert.AreEqual(!unstarted, report.DispositionReason == ReportStore.AcpNoticeForTests);
         Assert.AreEqual(report.ReportId, (string?)task["acpSubmission"]!["pendingReport"]);
         Assert.AreEqual(settled ? report.ReportId : null, (string?)task["acpSubmission"]!["reportId"]);
-        const string result = "explicit fixture result";
         Assert.AreEqual(result, reports.Read(report.ReportId, pair.Sender.Participant).Text);
         Assert.AreEqual(cut != "publish", reports.GetReport(report.ReportId).ProducerAck);
         if (cut == "publish")
@@ -82,8 +111,8 @@ public sealed partial class ClientV2FaceTests
             Assert.ThrowsExactly<InvalidOperationException>(() =>
                 resumed.Publish(pair.Target, attempt, "input-2", "different result"));
             Assert.AreEqual(report.ReportId, resumed.Publish(pair.Target, attempt, "input-2", result));
-            resumed.ReconcileNotice(attempt, report.ReportId);
         }
+        if (unpublished || cut == "publish") resumed.ReconcileNotice(attempt, report.ReportId);
 
         var notice = queue.Read(pair.Sender.Participant, 0, 5).Single();
         var id = (string)notice["id"]!;

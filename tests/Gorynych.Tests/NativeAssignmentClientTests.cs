@@ -182,6 +182,52 @@ public sealed class NativeAssignmentClientTests
             cold.Client.Publish(pair.Target, task, "native-work", "original"));
     }
 
+    void RejectCompetingLetter()
+    {
+        var other = new MailboxStore(db, capacity: 1);
+        Assert.ThrowsExactly<InvalidOperationException>(() => other.Accept("other", "sender", "recipient", "different"));
+        Assert.IsNotNull(other.Find("work"));
+        Assert.IsNull(other.Find("other"));
+    }
+
+    [TestMethod]
+    public void NotificationReservesTheSourceBeforePublishingTheReservation()
+    {
+        var task = Start("work", confirm: true);
+        var (_, reports, worker) = Open();
+        bool observed = false;
+        reports.BeforePublishForTests = rows =>
+        {
+            if (observed) return;
+            Assert.AreEqual("reserved", (string?)rows.Single()!["status"]);
+            RejectCompetingLetter();
+            observed = true;
+        };
+        var id = worker.Publish(pair.Target, task, "native-work", "original");
+        Assert.IsTrue(observed);
+        Assert.AreEqual(id, reports.List(pair.Sender.Participant).Items.Single().ReportId);
+        worker.ReconcileNotice(task, id);
+    }
+
+    [TestMethod]
+    public void ReportCapacityRefusalDoesNotPinAnUnadmittedPublication()
+    {
+        reportLimit = 1;
+        var task = Start("work", confirm: true);
+        var (_, reports, worker) = Open();
+        var other = new ReportIdentity("another", "different", "parent", ReportCause.Native);
+        var id = reports.Reserve(other).ReportId;
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            worker.Publish(pair.Target, task, "native-work", "original"));
+        reports.AbandonReservation(id, other);
+        var next = new MailboxStore(db, capacity: 1);
+        next.Accept("other", "sender", "recipient", "different");
+        Assert.IsNull(next.Find("work"));
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            worker.Publish(pair.Target, task, "native-work", "original"));
+        Assert.IsEmpty(reports.Inventory().Items);
+    }
+
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
@@ -189,7 +235,12 @@ public sealed class NativeAssignmentClientTests
     {
         var task = Start("work", confirm: true);
         var (box, _, worker) = Open();
-        static void Fail() => throw new IOException("lost result association");
+        // First hold the source. Interrupt the following binding of its report ID.
+        int writes = 0;
+        void Fail()
+        {
+            if (++writes == 2) throw new IOException("lost result association");
+        }
         if (committed)
         {
             box.SqliteForTests.AfterCommitForTests = Fail;
@@ -199,10 +250,13 @@ public sealed class NativeAssignmentClientTests
         Assert.ThrowsExactly<IOException>(() => worker.Publish(pair.Target, task, "native-work", "original"));
 
         var cold = Open();
+        RejectCompetingLetter();
         var prior = (string?)cold.Box.Find("work")!["acpSubmission"]!["pendingReport"];
         Assert.AreEqual(committed, prior is not null);
+        Assert.AreEqual(!committed, (bool?)cold.Box.Find("work")!["acpSubmission"]!["reservingReport"] == true);
         var id = cold.Client.Publish(pair.Target, task, "native-work", "original");
         if (committed) Assert.AreEqual(prior, id);
+        Assert.IsNull(cold.Box.Find("work")!["acpSubmission"]!["reservingReport"]);
         cold.Client.ReconcileNotice(task, id);
         Assert.AreEqual(id, (string?)cold.Box.Find("work")!["acpSubmission"]!["pendingReport"]);
         Assert.HasCount(1, cold.Box.Read(pair.Sender.Participant, 0, 5, true));
@@ -349,6 +403,7 @@ public sealed class NativeAssignmentClientTests
         const string body = "Résultat — 結果 🧭";
         Assert.ThrowsExactly<IOException>(() => worker.Publish(pair.Target, attempt, "native-work", body));
         var cold = Open();
+        RejectCompetingLetter();
         if (at > 1)
         {
             Assert.ThrowsExactly<InvalidOperationException>(() =>

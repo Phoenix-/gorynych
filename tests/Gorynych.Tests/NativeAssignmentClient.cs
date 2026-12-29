@@ -49,7 +49,7 @@ internal sealed class NativeAssignmentClient(MailboxStore store, ReportStore rep
         var identity = ResultOf(attempt);
         if ((string?)store.Find(attempt.Id)!["acpSubmission"]?["messageId"] != nativeId)
             throw new InvalidOperationException("Wrong input for this result.");
-        var reservation = reports.ReserveAcpReportForTests(identity, () => store.CanPublishAcpReportForTests(attempt));
+        var reservation = reports.ReserveAcpReportForTests(identity, () => store.BeginAcpReportForTests(attempt));
         var id = reservation.ReportId;
         store.PinAcpReportForTests(attempt, id);
         if (reservation.Status == "reserved")

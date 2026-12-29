@@ -100,11 +100,21 @@ internal sealed partial class MailboxStore
     // The report manifest lock is held by the caller. A terminal notice
     // releases the body to ordinary retention only after the source attempt
     // remembers the exact report. Evicting that body cannot renew publication.
-    internal bool CanPublishAcpReportForTests(AcpClaim attempt)
+    internal bool BeginAcpReportForTests(AcpClaim attempt)
     {
         lock (gate)
-            return sqlite.IsCurrent() && AcpReportSource(attempt) is { } source &&
-                source["acpSubmission"]!["reportId"] is null && source["acpSubmission"]!["pendingReport"] is null;
+        {
+            if (!sqlite.IsCurrent() || AcpReportSource(attempt) is not { } source) return false;
+            var submission = source["acpSubmission"]!;
+            if (submission["reportId"] is not null || submission["pendingReport"] is not null) return false;
+            if ((bool?)submission["reservingReport"] == true) return true;
+            // Keep the exact task across the gap between the two stores.
+            // A retry can bind the original reservation by the attempt key.
+            var changes = PrepareEntryChanges();
+            changes.Edit(source)["acpSubmission"]!["reservingReport"] = true;
+            SaveSqliteChanges(changes, next, trimmedThrough);
+            return sqlite.IsCurrent();
+        }
     }
 
     JsonObject? AcpReportSource(AcpClaim attempt) =>
@@ -127,8 +137,12 @@ internal sealed partial class MailboxStore
                 if (bound != report) throw new InvalidOperationException("Conflicting report reservation.");
                 return;
             }
+            if ((bool?)submission["reservingReport"] != true)
+                throw new InvalidOperationException("Missing source for this reservation.");
             var changes = PrepareEntryChanges();
-            changes.Edit(source)["acpSubmission"]!["pendingReport"] = report;
+            var pin = changes.Edit(source)["acpSubmission"]!.AsObject();
+            pin.Remove("reservingReport");
+            pin["pendingReport"] = report;
             SaveSqliteChanges(changes, next, trimmedThrough);
         }
     }

@@ -9,8 +9,8 @@ internal sealed partial class ReportStore
     // notice stays pinned until its own exact queue sequence is settled.
     internal const string AcpNoticeForTests = "The separate mailbox owns the report notice.";
 
-    internal ReportReceipt ReserveAcpReportForTests(ReportIdentity identity, Func<bool> allowNew) =>
-        ReserveCore(identity, null, allowNew);
+    internal ReportReceipt ReserveAcpReportForTests(ReportIdentity identity, Func<bool> tryHoldSource) =>
+        ReserveCore(identity, null, tryHoldSource);
 
     internal bool TransferAcpNoticeForTests(string id, ReportIdentity expected, Func<long> admit, Func<long, bool> settled)
     {

@@ -62,10 +62,16 @@ second report ID.
 
 The mailbox must also keep the source. With room for only one entry,
 accepting a notice could previously evict the task that authorized it.
-Reserving a report now pins the original letter with its exact report ID.
-The outgoing notice carries that same pin from claim to settlement. When
-neither can be evicted, admission fails explicitly. A later reconciliation
-can continue after capacity is available.
+After checking report capacity, the coordinator holds the original letter
+before committing the reservation. It then binds the resulting report ID
+to that letter. A competing writer cannot evict the task in between. If
+that binding fails, the original attempt key locates the reservation on
+recovery. A result that was never published still requires an explicit
+producer. Refusal at the initial capacity check leaves no hold.
+
+The outgoing notice also carries the report ID from claim to settlement.
+When neither letter can be evicted, admission fails explicitly. A later
+reconciliation can continue after capacity is available.
 
 After delivery or an uncertain interruption, the coordinator reconciles
 the exact sequence again.
@@ -86,10 +92,11 @@ snapshot. Existing producers keep the original reservation path.
 
 [Store cases](../tests/Gorynych.Tests/NativeAssignmentClientTests.cs) force
 eviction in both stores with fresh and stale writers and interrupt
-reservation, notification and cleanup independently. A missing result, source identity or body provides
-no authority to send. If evidence disappears before reconciliation, the
-probe can leave a pinned report for investigation. It has no automated
-orphan cleanup policy.
+reservation, notification and cleanup independently. A missing result,
+source identity or body provides no authority to send. If the producer
+never returns or evidence disappears before reconciliation, the probe can
+leave a pinned entry for investigation. It has no automated orphan cleanup
+policy.
 
 ## Checks
 
@@ -113,7 +120,7 @@ and automatic delivery to production agents are outside these tests.
 
 ## Exiting inside the coordinator
 
-[Sixteen cases](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessDelegationCrash.cs)
+[Twenty cases](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessDelegationCrash.cs)
 start a [separate coordinator](../tests/Gorynych.ReportHostProbe/NativeAssignmentInterrupt.cs)
 beside the test service, adapter host and human observer. Each uses one
 scripted adapter and two local sessions. The coordinator exits inside
@@ -123,6 +130,8 @@ and opens both stores anew. Every case has one original task input.
 
 | Coordinator exit | Parent inputs before / after restart | Recovery |
 | --- | --- | --- |
+| Source held, reservation absent | 0 / 1 | Producer supplies the result, then authorize the first send |
+| Report reserved, ID binding uncommitted | 0 / 1 | Reuse the reservation when the producer supplies the result |
 | Report published, producer acknowledgement uncommitted | 0 / 1 | Producer confirms the same result, then authorize the first send |
 | Notice queued, transfer pending | 0 / 1 | Finish transfer and authorize the first send |
 | Notice claim committed, no bytes sent | 0 / 0 | Uncertain, one sender notice |
@@ -134,4 +143,4 @@ and opens both stores anew. Every case has one original task input.
 
 The same cuts run on both adapters. The service receives no cross-session
 tools or queue data. The report remains readable and the assignment remains
-open at all eight interruption points. The process probe never runs a model.
+open at all ten interruption points. The process probe never runs a model.

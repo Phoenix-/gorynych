@@ -12,7 +12,8 @@ internal static class NativeAssignmentInterrupt
             !pipe.StartsWith("gyn207-", StringComparison.Ordinal) || !Guid.TryParseExact(pipe[7..], "N", out _) ||
             !Guid.TryParseExact(folder, "N", out _) || !Guid.TryParseExact(parent, "D", out _) ||
             !Guid.TryParseExact(child, "D", out _) || parent == child || name is not ("claude-acp" or "codex-acp") ||
-            cut is not ("publish" or "transfer" or "start" or "reply" or "observe" or "done" or "receipt" or "release"))
+            cut is not ("hold" or "reserve" or "publish" or "transfer" or "start" or "reply"
+                or "observe" or "done" or "receipt" or "release"))
             throw new ArgumentException("Expected an isolated delegation test.");
 
         var root = Path.Combine(Path.GetTempPath(), "gorynych-tests", folder);
@@ -38,6 +39,17 @@ internal static class NativeAssignmentInterrupt
 
         // The script chooses to publish a result for the observed task.
         var id = (string)queue.Find("work")!["acpSubmission"]!["messageId"]!;
+        if (cut == "hold") queue.SqliteForTests.AfterCommitForTests = () => Environment.Exit(73);
+        if (cut == "reserve")
+        {
+            // The assignment is held, the report ID exists, and the next
+            // mailbox commit would bind the two.
+            int commits = 0;
+            queue.SqliteForTests.BeforeCommitForTests = () =>
+            {
+                if (++commits == 2) Environment.Exit(73);
+            };
+        }
         if (cut == "publish")
         {
             // Reserve, publish, then exit in the producer acknowledgement.

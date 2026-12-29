@@ -12,7 +12,8 @@ internal sealed record PeerSettlementPin(PeerTurnIdentity Turn, string ReportId)
 internal sealed partial class MailboxStore
 {
     internal static bool PeerTurnEvictable(JsonObject item) => (bool?)item["delivered"] == true && item["readCheck"] is null &&
-        item["acpSubmission"]?["pendingReport"] is null &&
+        (item["acpSubmission"] is not JsonObject attempt ||
+            attempt["reservingReport"] is null && attempt["pendingReport"] is null) &&
         (string?)item["peerTurn"]?["state"] != "started" && item["peerTurn"]?["settlementPin"] is null;
 
     static bool PeerTurnMatches(JsonObject item, PeerTurnIdentity turn) =>
