@@ -71,6 +71,12 @@ that binding fails, the original attempt key locates the reservation on
 recovery. A result that was never published still requires an explicit
 producer. Refusal at the initial capacity check leaves no hold.
 
+Assignments have their own capacity limit. A completed or cancelled task
+can still have an unfinished report transfer. The same source hold also
+protects its assignment by ID and sequence so recovery can verify the
+generation. Admission can evict a different eligible assignment. Once
+the hold is released, ordinary assignment retention resumes.
+
 The outgoing notice also carries the report ID from claim to settlement.
 When neither letter can be evicted, admission fails explicitly. A later
 reconciliation can continue after capacity is available.
