@@ -152,10 +152,12 @@ select a previous creation for viewing without gaining permission to
 extend the host's old group of grants. Start a fresh host to change that
 group. Returning the same IDs in a different order leaves it unchanged.
 
-The host bounds each opening response at 512 KiB, including its private
-metadata. An oversized result or a failed response write cannot create
-a visible entry. The adapter may already have created a dialog. The
-service neither deletes it nor repeats the request.
+The host bounds the `session/new` response at 512 KiB, including its
+private metadata. An oversized result or a failed response write cannot
+create a visible entry. The adapter may already have created a dialog.
+The service neither deletes it nor repeats the request. History travels
+in separate notifications. For `session/resume` this response budget
+only determines whether the host can reuse the reply after a restart.
 
 ## Reconnecting during an approval
 
