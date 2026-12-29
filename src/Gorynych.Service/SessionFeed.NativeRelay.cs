@@ -59,14 +59,22 @@ internal sealed partial class SessionFeed
         internal Guid? Interval;
         internal ReadOnlyState? Restriction;
 
-        internal async Task ReceiveAsync(ClientConnection client, HostLink link, Guid id, Func<bool> current,
-            CancellationToken ct)
+        internal async Task ReceiveAsync(ClientConnection client, HostLink link, Guid id, Task load,
+            Func<bool> current, CancellationToken ct)
         {
             for (long number = 0; ; number++)
             {
                 ct.ThrowIfCancellationRequested();
                 var page = await NativeHostRead.RelayPageAsync(link, feed.SessionId, id, number, ct);
-                if (!current()) throw Conductor.NativeHistoryUnavailable();
+                // The host seals the last page on the adapter's ordered reply.
+                // Its load handler can still own the upstream replay. A bad
+                // tail must not release this root to an immediate retry until
+                // that handler has finished. Earlier pages can fill the queue
+                // while the load is pending and must keep draining.
+                // If the load itself failed, let that RPC report the native
+                // error even when its private page response arrived first.
+                if (page is null || page.End is not null) await load.WaitAsync(ct);
+                if (page is null || !current()) throw Conductor.NativeHistoryUnavailable();
                 foreach (var item in page.Rows)
                 {
                     if (feed.ProjectNative(Transcript, item, ref Restriction) is not { } row) continue;

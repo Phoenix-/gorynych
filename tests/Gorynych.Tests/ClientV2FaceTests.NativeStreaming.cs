@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Gorynych.Acp.JsonRpc;
 using Gorynych.Service;
+using Gorynych.Service.Hosts;
 
 namespace Gorynych.Tests;
 
@@ -188,6 +189,134 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    [DataRow("codex-acp", false, false)]
+    [DataRow("claude-acp", false, false)]
+    [DataRow("codex-acp", true, false)]
+    [DataRow("claude-acp", true, false)]
+    [DataRow("codex-acp", false, true)]
+    [DataRow("claude-acp", false, true)]
+    public async Task NativeStreamingAnInvalidTailWaitsForTheLoadReplyOrCancellation(
+        string name, bool invalidBlock, bool cancel)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(name, existing: name, pilot: true, process: true, ring: 8);
+        await using var client = await lab.Connect(ct);
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tail = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Wire? wire = null;
+        lab.History = async () =>
+        {
+            wire = lab.Hosts.WireOf(lab.Hosts[name]);
+            wire.HoldBackFromService(line =>
+            {
+                if (JsonNode.Parse(line)?["result"]?["_meta"]?[NativeHostRead.Key] is not JsonObject read ||
+                    read["position"] is null) return false;
+                if (read["page"] is null) return answer.TrySetResult();
+                tail.TrySetResult();
+                return false;
+            });
+            wire.HoldBackFromLink(line =>
+            {
+                if (line.Contains("\"release\":true")) release.TrySetResult();
+                return false;
+            });
+            await lab.Message("user_message", "first", "invalid snapshot");
+            if (invalidBlock)
+                await lab.Emit(new()
+                {
+                    ["sessionUpdate"] = "agent_message", ["messageId"] = "bad",
+                    ["content"] = new JsonArray(new JsonObject { ["type"] = "resource_link" }),
+                });
+            else
+                await lab.Emit(new() { ["sessionUpdate"] = "subagent_update", ["sessionId"] = "missing-end" });
+        };
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var opening = FollowLab.Open(client, request.Token);
+        try
+        {
+            // Terminal page and session/load travel as independent replies.
+            // Hold the latter even after the host has delivered the former.
+            await Task.WhenAll(answer.Task, tail.Task).WaitAsync(ct);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
+                client.Rpc.SendRequestAsync("session/prompt", Prompt("early"), ct));
+            await Task.WhenAny(release.Task, Task.Delay(200, ct));
+            Assert.IsFalse(release.Task.IsCompleted, "The failed tail released a still outstanding load.");
+            Assert.IsFalse(opening.IsCompleted);
+            if (cancel)
+            {
+                await request.CancelAsync();
+                await Assert.ThrowsAsync<OperationCanceledException>(() => opening);
+                await release.Task.WaitAsync(ct);
+                await LinkHarness.Until(() => !lab.Feed.Relaying, "cancel pending load").WaitAsync(ct);
+            }
+        }
+        finally { if (wire is not null) await wire.LetGoToServiceAsync(); }
+
+        if (!cancel) await Assert.ThrowsExactlyAsync<JsonRpcException>(() => opening);
+        await release.Task.WaitAsync(ct);
+        Assert.IsEmpty(client.Rows);
+        lab.History = () => lab.Message("user_message", "fresh", "new start");
+        await FollowLab.Open(client, ct);
+        await lab.Active(1, ct);
+        Assert.AreEqual(2, lab.Resumes);
+        Assert.AreEqual(1, client.Rows.Count(r => (string?)r["messageId"] == "fresh"));
+        Assert.IsEmpty(lab.Calls);
+        lab.NoJournal();
+    }
+
+    [TestMethod]
+    [DataRow("codex-acp", false)]
+    [DataRow("claude-acp", false)]
+    [DataRow("codex-acp", true)]
+    [DataRow("claude-acp", true)]
+    public async Task NativeStreamingPreservesASourceRefusalAheadOfThePageError(string name, bool prefix)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(name, existing: name, pilot: true, process: true, ring: 8);
+        await using var client = await lab.Connect(ct);
+        var rejected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        const string reason = "The source snapshot changed";
+        Wire? wire = null;
+        lab.History = async () =>
+        {
+            wire = lab.Hosts.WireOf(lab.Hosts[name]);
+            wire.HoldBackFromService(line => line.Contains(reason) && rejected.TrySetResult());
+            if (prefix)
+            {
+                for (int i = 0; i < 300; ++i) await lab.Message("user_message", $"old-{i}", "prefix");
+                await LinkHarness.Until(() => client.Rows.Count >= 256, "prefix before refusal").WaitAsync(ct);
+            }
+            throw new JsonRpcException(-32046, reason, new JsonObject { ["attempt"] = 1 });
+        };
+
+        var opening = FollowLab.Open(client, ct);
+        try
+        {
+            await rejected.Task.WaitAsync(ct);
+            await Task.WhenAny(opening, Task.Delay(200, ct));
+        }
+        finally { if (wire is not null) await wire.LetGoToServiceAsync(); }
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => opening);
+        Assert.AreEqual(-32046, error.Code, error.Message);
+        Assert.AreEqual(reason, error.Message);
+        Assert.AreEqual(1, (int?)error.ErrorData?["attempt"]);
+        Assert.IsFalse(client.Rows.Any(row => (string?)row["sessionUpdate"] == "replay_complete"));
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
+            client.Rpc.SendRequestAsync("session/prompt", Prompt("early"), ct));
+        Assert.IsEmpty(lab.Calls);
+        Assert.AreEqual(1, lab.Resumes);
+        lab.History = () => lab.Message("user_message", "fresh", "new start");
+        await FollowLab.Open(client, ct);
+        await lab.Active(1, ct);
+        Assert.AreEqual(2, lab.Resumes);
+        Assert.AreEqual(1, client.Rows.Count(row => (string?)row["messageId"] == "fresh"));
+        lab.NoJournal();
+    }
+
+    [TestMethod]
     [DataRow("codex-acp")]
     [DataRow("claude-acp")]
     public async Task NativeStreamingAnInvalidSuffixCannotAuthorizeThePrefix(string name)
@@ -315,6 +444,44 @@ public sealed partial class ClientV2FaceTests
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => second.Rpc.SendRequestAsync("session/prompt", Prompt("second"), ct));
         Assert.IsEmpty(lab.Calls);
         lab.NoJournal();
+    }
+
+    [TestMethod]
+    public async Task NativeStreamingOnlyAnEndedLoadCanSupplyTheErrorForItsOwnPage()
+    {
+        using var owner = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var other = new CancellationTokenSource();
+        var token = owner.Token;
+        var ingress = new NativeIngress(4, 1024);
+        var id = Guid.NewGuid();
+        Assert.AreEqual(id, ingress.ReserveRelay(Session, id, token, false));
+        var relay = ingress.StartRelay(Session, id, false);
+
+        Task<JsonObject> Request(string root, Guid request, CancellationToken source, long page)
+        {
+            var args = NativeHostRead.RelayOption(request);
+            args["root"] = root;
+            args["page"] = page;
+            return NativeHostRead.RelayControlAsync(ingress, source, root, args, live: false);
+        }
+
+        // A reset while the producer is still running must unblock the
+        // request immediately. There may be no load response to wait for.
+        var pending = Request(Session, id, token, 0);
+        Assert.IsFalse(pending.IsCompleted);
+        ingress.Forget(Session);
+        Assert.IsEmpty(await pending.WaitAsync(token));
+        ingress.EndRelay(relay, false);
+
+        Assert.IsEmpty(await Request("other", id, token, 0));
+        Assert.IsEmpty(await Request(Session, Guid.NewGuid(), token, 0));
+        Assert.IsEmpty(await Request(Session, id, other.Token, 0));
+        Assert.IsEmpty(await Request(Session, id, token, 1));
+        var error = (await Request(Session, id, token, 0))["_meta"]![NativeHostRead.Key]!;
+        Assert.IsTrue((bool)error["loadFailed"]!);
+        Assert.IsNull(error["rows"]);
+        ingress.ReleaseRelay(Session, token, id);
+        Assert.IsEmpty(await Request(Session, id, token, 0));
     }
 
     [TestMethod]

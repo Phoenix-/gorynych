@@ -52,7 +52,8 @@ internal static partial class NativeHostRead
     internal static JsonObject Reply(NativeIngress ingress, string root, JsonObject request) =>
         Reply(ingress, root, request, out _);
 
-    internal static JsonObject Reply(NativeIngress ingress, string root, JsonObject request, out Task<bool>? changed)
+    internal static JsonObject Reply(NativeIngress ingress, string root, JsonObject request, out Task<bool>? changed,
+        CancellationToken lost = default)
     {
         changed = null;
         NativeIngress.Cursor? after = null;
@@ -80,7 +81,8 @@ internal static partial class NativeHostRead
                 if (request["through"] is not JsonValue end || !end.TryGetValue<long>(out var n)) return new();
                 through = n;
             }
-            page = ingress.Follow(after.Value, through);
+            bool pace = request["paceLive"] is JsonValue desired && desired.TryGetValue<bool>(out var requested) && requested;
+            page = ingress.Follow(after.Value, through, pace ? lost : null);
             changed = page.Changed;
         }
         var batch = page?.Batch ?? ingress.Read(root, after);
@@ -92,6 +94,7 @@ internal static partial class NativeHostRead
         if (page is not null)
         {
             payload["through"] = page.Through;
+            if (page.Paced) payload["paceLive"] = true;
             payload["guardPrompt"] = true;
             payload["guardViewerClose"] = true;
         }

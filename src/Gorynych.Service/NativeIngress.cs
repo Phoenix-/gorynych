@@ -27,7 +27,7 @@ internal sealed partial class NativeIngress
     // Only the transcript returned by a successful resume from start. This is
     // not an installable snapshot of live sessions or service-owned evidence.
     internal sealed record ReplaySlice(Cursor End, IReadOnlyList<NativeSessionUpdate> History);
-    sealed record Entry(string Session, string? Owner, bool History, Guid? Interval, string? Json, int Bytes)
+    sealed record Entry(string Session, string? Owner, bool History, Guid? Interval, byte[]? Json, int Bytes)
     {
         internal bool AcceptedReplay;
         internal bool RestrictsInput { get; init; }
@@ -60,8 +60,10 @@ internal sealed partial class NativeIngress
     internal void Append(NativeSessionUpdate update)
     {
         // Freeze before the projection can mutate the patch. No external callbacks or I/O.
-        string json;
-        try { json = update.Update.ToJsonString(); }
+        // The window accounts for UTF-8 bytes. Retain the same bytes
+        // through decoding, including explicit nulls in partial updates.
+        byte[] json;
+        try { json = JsonSerializer.SerializeToUtf8Bytes(update.Update, Acp.V2.AcpV2JsonContext.Default.JsonObject); }
         catch (Exception e) when (e is JsonException or InvalidOperationException or ArgumentException)
         {
             lock (gate) Discontinue();
@@ -133,9 +135,9 @@ internal sealed partial class NativeIngress
         return null;
     }
 
-    Entry? Retain(NativeSessionUpdate update, string? json, bool restrictsInput = false)
+    Entry? Retain(NativeSessionUpdate update, byte[]? json, bool restrictsInput = false)
     {
-        var size = (long)Encoding.UTF8.GetByteCount(json ?? "") + Encoding.UTF8.GetByteCount(update.SessionId)
+        var size = (json?.LongLength ?? 0) + Encoding.UTF8.GetByteCount(update.SessionId)
             + Encoding.UTF8.GetByteCount(update.OwnerSessionId ?? "");
         lock (gate)
         {

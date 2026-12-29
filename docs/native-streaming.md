@@ -30,10 +30,17 @@ apply to native subagents. Each announced address needs its own
    process working set also includes those copies and the runtime.
 3. [The service](../src/Gorynych.Service/SessionFeed.NativeRelay.cs) checks
    each address and validates the opening as it goes. It sends full pages
-   immediately. It waits for the ordered upstream response before sending
-   the final page. The response position must agree with the end of the
-   stream. A live update after the response cannot complete a broken
-   opening. Historical tool content and terminal output go directly to the
+   immediately. The host seals the last page at the adapter's reply.
+   The service waits for the host's load response before it validates
+   that page. This keeps an invalid tail from releasing the same root
+   to a new open while the previous load still owns it. The response
+   position must agree with the end of the stream. A live update after
+   the response cannot complete a broken opening. When the source refuses
+   the load, the private page reply indicates this with `loadFailed`.
+   The client receives the error from the load RPC even if the page reply
+   arrived first. A missing page during an unfinished load still aborts
+   the transfer immediately.
+   Historical tool content and terminal output go directly to the
    client without a second compatibility transcript or a permanent index
    of completed messages. The pilot forwards
    [ACP v2 content](https://agentclientprotocol.com/protocol/v2/content)
@@ -73,12 +80,29 @@ that restriction as a current `session_info_update` to existing readers.
 A subsequent explicit `full` update allows input again for an otherwise
 authorized reader. Another root and a replacement opening are independent.
 
-There are still limits on lag. The host has a bounded live ring. A reader
-that cannot catch up with the live feed can lose its subscription at
-65,536 outstanding rows or 64 MiB of outstanding payload. The service
-discards delivered rows as the readers advance. A gap requires an explicit
-new opening. The pilot also keeps current ownership, subagent addresses
-and unfinished work for routing and lifecycle decisions.
+A pilot service can ask the host to pace new live updates. Both sides
+must opt in with `paceLive` on their [private metadata](https://agentclientprotocol.com/protocol/v2/extensibility)
+for the current follow request and response. Once a page of new updates
+is outstanding, the host waits for a pull that frees space on that root.
+A repeated read of an old page cannot free the same space twice. Losing
+the service link, ending the opening or missing a pull for 750 ms releases
+the producer. The next negotiated pull can enable pacing again.
+
+At two outstanding pages the background pump gives the active reader
+furthest behind up to 250 ms to catch up. A reader that made no progress
+gets no further pauses at that position. Input and close can still refresh
+the current state. The pump does not deliberately pause for older hosts.
+
+The host retains the live ring as UTF-8 JSON. Its byte budget counts the
+encoded update and the UTF-8 lengths of both session addresses. Every read
+decodes a new copy, including explicit nulls in partial updates. The
+budget excludes runtime object overhead and data in transit.
+
+The service discards delivered rows as readers advance. A lagging reader
+can lose its subscription at 65,536 outstanding rows or 64 MiB of
+outstanding payload. A gap requires an explicit new opening. The pilot
+also keeps current ownership, subagent addresses and unfinished work for
+routing and lifecycle decisions.
 
 The pilot releases terminal and tool IDs on their final updates. Some
 abandoned work never gets a final update. Under the
@@ -146,6 +170,12 @@ its reply. The paused reader must either catch up in the short case
 or lose the connection in the overflow case. The test checks for
 one upstream prompt and no cancel.
 
+`NativeProcessStreamsAtDifferentReaderSpeeds` puts the slower reader
+on the stdio bridge and pauses it for 35 ms after each 64 messages.
+Set `GORYNYCH_TEST_STREAM_LIVE_LAG=1` for 65,536 messages instead of
+the default 2,048. Both the bridge and direct client must get all live
+messages, the submitted ID and the final reply on their original opening.
+
 Set `GORYNYCH_TEST_STREAM_RECONNECT_SLOW=1` for
 `NativeProcessStreamsBothTabsAcrossOneBridgeRestart` to hold each of the
 first 600 messages on the returning bridge for 120 ms. The two tabs share
@@ -208,6 +238,14 @@ stayed within 1 MiB for each pair. The measurements include startup and
 reflect these runs only. Larger individual notifications, extra concurrent
 tabs and a growing live backlog can all increase memory use.
 
+Generating 655,360 messages (1,120 MiB) exposed a separate live issue.
+Both histories reached both clients. When the scripted source generated
+the same number of live messages at full speed, the stdio bridge fell
+behind and lost its subscription on each profile. The smaller test with a
+deliberately slower bridge reproduced the loss on both managed and AOT.
+After pacing, the managed bridge received all 65,536 messages on both
+profiles without reconnecting. The two readers saw a single upstream input.
+
 In the live pause check both the editor and the paused reader got all
 512 messages after the reader resumed. With 40,960 messages, the editor
 got all 70 MiB and the reply in 4.57 seconds on the Codex profile and
@@ -221,7 +259,7 @@ exactly one adapter resume on the larger tab. Both readers then see one
 more explicit prompt and its reply on that tab. The two profiles passed
 with overlapping message IDs, no cancellations and no stored transcript.
 
-All fourteen `NativeProcessStreams` cases also ran against a managed test
+All sixteen `NativeProcessStreams` cases also ran against a managed test
 copy without `e_sqlite3.dll`. The control copy passed the SQLite WAL
 check before the isolated run.
 

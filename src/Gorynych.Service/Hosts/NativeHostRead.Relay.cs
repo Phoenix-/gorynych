@@ -30,7 +30,9 @@ internal static partial class NativeHostRead
         catch (Exception) { } // Connection loss also releases the lease.
     }
 
-    internal static async Task<NativeIngress.RelayPage> RelayPageAsync(HostLink link, string root, Guid id,
+    // A null page means the upstream load was rejected. Its own response
+    // carries the cause. All other invalid replies fail immediately.
+    internal static async Task<NativeIngress.RelayPage?> RelayPageAsync(HostLink link, string root, Guid id,
         long index, CancellationToken ct)
     {
         var request = RelayOption(id);
@@ -39,8 +41,11 @@ internal static partial class NativeHostRead
         var result = await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostState, Envelope(request), ct);
         if (result?["_meta"]?[Key] is not JsonObject payload ||
             UpdateMetadata.Text(payload["root"]) != root || Id(payload["relay"]) != id ||
-            payload["page"] is not JsonValue at || !at.TryGetValue<long>(out var page) || page != index ||
-            payload["rows"] is not JsonArray rows || DecodeRows(rows, root) is not { } batch)
+            payload["page"] is not JsonValue at || !at.TryGetValue<long>(out var page) || page != index)
+            throw Conductor.NativeHistoryUnavailable();
+        if (payload.Count == 4 && payload["loadFailed"] is JsonValue failure &&
+            failure.TryGetValue<bool>(out var rejected) && rejected) return null;
+        if (payload["rows"] is not JsonArray rows || DecodeRows(rows, root) is not { } batch)
             throw Conductor.NativeHistoryUnavailable();
         if (payload.Count == 4 && batch.Count != 0) return new(batch);
         if (payload.Count != 6 || Id(payload["connection"]) is not { } connection ||
@@ -61,11 +66,16 @@ internal static partial class NativeHostRead
             ingress.ReleaseRelay(root, lost, id);
             return new();
         }
-        if (request["page"] is not JsonValue at || !at.TryGetValue<long>(out var index) || index < 0 ||
-            await ingress.NextRelayPageAsync(root, lost, id, index) is not { } page) return new();
+        if (request["page"] is not JsonValue at || !at.TryGetValue<long>(out var index) || index < 0) return new();
         var reply = RelayOption(id);
         reply["root"] = root;
         reply["page"] = index;
+        if (await ingress.NextRelayPageAsync(root, lost, id, index) is not { } page)
+        {
+            if (!ingress.RelayLoadFailed(root, lost, id, index)) return new();
+            reply["loadFailed"] = true;
+            return Envelope(reply);
+        }
         reply["rows"] = EncodeRows(page.Rows);
         if (page.End is { } end)
         {

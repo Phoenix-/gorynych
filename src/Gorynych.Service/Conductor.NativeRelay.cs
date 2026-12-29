@@ -45,7 +45,7 @@ public sealed partial class Conductor
                 };
                 response = SendOpenRequestAsync(host, rpc, AcpMethods.Agent.SessionLoad,
                     AcpJson.ToNode(load), ct, null, timing);
-                pages = transfer.ReceiveAsync(client, link, id, Current, stop.Token);
+                pages = transfer.ReceiveAsync(client, link, id, response, Current, stop.Token);
                 // Either half can fail first. A failed load cannot produce
                 // a final page. A failed pull must unblock the producer.
                 var first = await Task.WhenAny(response, pages).WaitAsync(ct);

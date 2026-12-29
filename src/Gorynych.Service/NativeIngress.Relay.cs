@@ -151,7 +151,7 @@ internal sealed partial class NativeIngress
             if (relays.GetValueOrDefault(root) is not { Start: not null, End: null } current)
             {
                 Append(update);
-                return ValueTask.FromResult(false);
+                return AfterLiveAppendUnderGate(root);
             }
             relay = current;
             history = update.History || UpdateMetadata.Text(update.Update["sessionUpdate"]) == "replay_complete";
@@ -208,6 +208,16 @@ internal sealed partial class NativeIngress
                 relay.Page != index || relay.Rows.Count == 0 || !relay.Rows[^1].History) return;
             if (relay.Pages.Writer.TryWrite(new(relay.Rows))) relay.BeginPage();
         }
+    }
+
+    // Only a failed load that has actually ended has an ordered response
+    // on its way. A malformed request or a failure mid-stream must still
+    // abort the transfer immediately, so that a full producer can unwind.
+    internal bool RelayLoadFailed(string root, CancellationToken owner, Guid id, long index)
+    {
+        lock (gate)
+            return relays.GetValueOrDefault(root) is { Failed: true, End: not null, Released: false } relay &&
+                relay.Owner == owner && relay.Id == id && relay.Page == index && !owner.IsCancellationRequested;
     }
 
     internal async Task<RelayPage?> NextRelayPageAsync(string root, CancellationToken owner, Guid id, long index)
