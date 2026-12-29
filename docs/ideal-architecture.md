@@ -335,6 +335,9 @@ survive independently of the cache.
 The [isolated process tests](native-process-integration.md) exercise the
 ACP v2 part of the first check. The [multi-session test](native-multi-session.md)
 adds concurrent reads, discovery and service replacement on a shared adapter.
+The [separate mailbox client](native-mailbox-client.md) repeats the queue
+check against a test double and this runtime. It then replaces the service
+directory while keeping the sender's SQLite store.
 These experiments leave the installed service and AHP path unchanged.
 
 ## What to prove before changing storage

@@ -130,7 +130,7 @@ internal sealed partial class MailboxStore
     }
 
     bool TryMarkStartedSqlite(string id, string recipient, long? expectedSequence, PeerTurnIdentity? peerTurn, bool onlyUnstarted,
-        string? promptId, string? hostId, long hostCursor, string? reportId)
+        string? promptId, string? hostId, long hostCursor, string? reportId, JsonObject? acpSubmission = null)
     {
         if (assignments[id] is JsonObject assignment && (string?)assignment["status"] == "cancelled" &&
             (string?)assignment["delivery"] == "suppressed") return false;
@@ -143,6 +143,7 @@ internal sealed partial class MailboxStore
         if (peerTurn is not null && !InitializePeerTurn(item, peerTurn)) return false;
         if (promptId is not null && hostId is not null)
             item["handoffIdentity"] = new JsonObject { ["promptId"] = promptId, ["hostId"] = hostId, ["after"] = hostCursor, ["reportId"] = reportId };
+        if (acpSubmission is not null) item["acpSubmission"] = acpSubmission;
         item["started"] = true;
         SaveSqliteChanges(changes, next, trimmedThrough, WithAssignmentDelivery(id, "started"));
         return true;
