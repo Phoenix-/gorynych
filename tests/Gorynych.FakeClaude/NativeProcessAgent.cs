@@ -56,12 +56,18 @@ internal static partial class NativeProcessAgent
                 if (!File.Exists(stream)) return;
                 var count = int.Parse(File.ReadAllText(stream));
                 var text = new string('x', 1792);
+                var progress = Path.Combine(directory, "stream-written");
+                bool trace = prefix == "stream-line-" && File.Exists(progress);
                 for (int i = 0; i < count; ++i)
+                {
                     Emit(new JsonObject
                     {
                         ["sessionUpdate"] = "agent_message", ["messageId"] = prefix + i,
                         ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }),
                     });
+                    // Count only completed writes on the adapter's own stdout.
+                    if (trace && (i + 1) % 128 == 0) File.AppendAllText(progress, ".");
+                }
             }
             void State(string state, string? stop = null)
             {

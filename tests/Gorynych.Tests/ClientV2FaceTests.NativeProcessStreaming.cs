@@ -22,6 +22,13 @@ public sealed partial class ClientV2FaceTests
         File.WriteAllText(Path.Combine(home, "root.txt"), root);
         File.WriteAllText(Path.Combine(home, "source.jsonl"), "");
         File.WriteAllText(Path.Combine(home, "stream-rows"), count.ToString());
+        var progress = Path.Combine(home, "stream-written");
+        bool pause = Environment.GetEnvironmentVariable("GORYNYCH_TEST_STREAM_PAUSE") == "1";
+        if (pause)
+        {
+            Assert.IsTrue(count >= 8192, "Use a long input to observe pipe backpressure.");
+            File.WriteAllText(progress, "");
+        }
         await using var lab = new ProcessLab(name, home, root) { PilotWriters = [root] };
         int service = await lab.StartAsync(PilotMode, ct);
         await using (var first = await lab.ClientAsync(PilotMode, bridge, ct))
@@ -51,10 +58,46 @@ public sealed partial class ClientV2FaceTests
                 Assert.AreEqual("reply-" + id, reader.Reply);
             }
 
+            async Task StallFirstRead()
+            {
+                var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                first.Rpc.NotificationHandler = async (method, args) =>
+                {
+                    await a.Receive(method, args);
+                    if (a.Rows == 1 && paused.TrySetResult()) await release.Task.WaitAsync(ct);
+                };
+                var opening = first.Resume(root, ct);
+                try
+                {
+                    await Task.WhenAny(paused.Task, opening).WaitAsync(ct);
+                    Assert.IsTrue(paused.Task.IsCompletedSuccessfully);
+                    // The client has consumed one row. Observe the producer
+                    // directly, including any buffering by the OS or bridge.
+                    long Produced() => new FileInfo(progress).Length * 128;
+                    long sent = Produced();
+                    for (int steady = 0; steady < 4;)
+                    {
+                        await Task.Delay(250, ct);
+                        var current = Produced();
+                        steady = current == sent ? steady + 1 : 0;
+                        sent = current;
+                    }
+                    Console.WriteLine($"PAUSED {name} rows={count} produced={sent}..{sent + 127} received={a.Rows}");
+                    Assert.AreEqual(1, a.Rows);
+                    Assert.IsTrue(sent > 0 && sent + 127 < count, "Producer drained the entire history.");
+                    Assert.IsFalse(opening.IsCompleted);
+                }
+                finally { release.TrySetResult(); }
+                await opening;
+                Assert.AreEqual(count / 128L, new FileInfo(progress).Length);
+            }
+
             async Task Open(ProcessReader reader, StreamCheck check, bool viaBridge)
             {
                 check.Timer.Start();
-                await reader.Resume(root, ct);
+                if (pause && reader == first) await StallFirstRead();
+                else await reader.Resume(root, ct);
                 check.Timer.Stop();
                 Assert.IsNull(check.Error);
                 Assert.AreEqual(count, check.Rows);
