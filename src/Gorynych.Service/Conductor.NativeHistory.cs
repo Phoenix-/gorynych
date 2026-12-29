@@ -173,6 +173,11 @@ internal sealed partial class SessionFeed
 {
     internal bool NativeViewerByDefault { get; init; }
 
+    // A viewer observes someone else's work. An adapter's temporary
+    // restriction on new input does not by itself change turn ownership.
+    bool NativeViewerUnderGate => NativeViewerByDefault &&
+        native is not { Created: true, AwaitingCreator: false, InputRetired: false };
+
     internal bool NativeViewOnly => NativeRestriction is not null;
     internal ReadOnlyState? NativeRestriction
     {
@@ -181,8 +186,7 @@ internal sealed partial class SessionFeed
             lock (clientsGate)
             {
                 if (native?.Restriction is { } upstream) return upstream;
-                return NativeViewerByDefault && native is not { Created: true, AwaitingCreator: false, InputRetired: false }
-                    ? Conductor.NativeViewer : null;
+                return NativeViewerUnderGate ? Conductor.NativeViewer : null;
             }
         }
     }

@@ -14,6 +14,27 @@ public sealed class NativeRetakeTests
         new(id, null, new JsonObject { ["sessionUpdate"] = "usage_update" });
 
     [TestMethod]
+    public void IdleViewerCloseIncludesChildActivityButIgnoresOtherRoots()
+    {
+        var source = new NativeIngress(4, 1024);
+        source.BeginReplay("root", out var from, follow: true)();
+        var cursor = from!.Value;
+        Assert.IsTrue(source.Unchanged(cursor));
+        Assert.IsFalse(source.Unchanged(cursor with { Connection = Guid.NewGuid() }));
+        Assert.IsFalse(source.Unchanged(cursor with { Position = cursor.Position + 1 }));
+        source.Append(Row("other"));
+        Assert.IsTrue(source.Unchanged(cursor));
+        source.Append(new("child", "root", new JsonObject { ["sessionUpdate"] = "usage_update" }));
+        Assert.IsFalse(source.Unchanged(cursor));
+        var latest = source.Read("root", cursor).Next;
+        Assert.IsTrue(source.Unchanged(latest));
+        source.Forget("root");
+        Assert.IsFalse(source.Unchanged(latest));
+        for (int i = 0; i < 4; i++) source.Append(Row("other"));
+        Assert.IsFalse(source.Unchanged(latest), "The ring no longer covers the interval.");
+    }
+
+    [TestMethod]
     public async Task OnlyTheExactHostTerminalEndsTheAdoptedTurn()
     {
         await using var rpc = new JsonRpcConnection(Stream.Null, Stream.Null, "owner");

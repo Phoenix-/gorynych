@@ -50,7 +50,10 @@ internal sealed partial class SessionFeed
         NativeReader reader;
         lock (clientsGate)
         {
-            if (native?.Readers.GetValueOrDefault(client) is not { Active: true } active) return Task.CompletedTask;
+            // Both session/cancel and the implicit cancellation on close
+            // come through here. Neither may affect work a viewer observes.
+            if (NativeViewerUnderGate || native?.Readers.GetValueOrDefault(client) is not { Active: true } active)
+                return Task.CompletedTask;
             reader = active;
         }
         return reader.CancelAsync(origin);
@@ -99,6 +102,30 @@ internal sealed partial class SessionFeed
             if (native is { UnusedUnderGate: true } stream) stream.StopUnderGate(failed: false);
     }
 
+    void CheckViewerIdleUnderGate()
+    {
+        if (NativeViewerUnderGate && (nativeUse is not null || native?.ForegroundActive == true ||
+            PendingAdapterPrompt?.NativeTurn is { IsCompleted: false }))
+            throw new JsonRpcException(JsonRpcException.InternalError,
+                "A viewer cannot stop active work. Close the session after the work finishes.");
+    }
+
+    internal NativeIngress.Cursor? ViewerClosePosition(ClientConnection client, HostLink? link)
+    {
+        if (!NativeViewerByDefault) return null;
+        lock (clientsGate)
+        {
+            if (!NativeViewerUnderGate) return null;
+            CheckViewerIdleUnderGate();
+            if (link is null) return null; // Only the local subscription will be released.
+            if (native is not { GuardsClose: true } stream || stream.Link != link ||
+                stream.Readers.GetValueOrDefault(client) is not { Paused: true, CurrentUnderGate: true } reader ||
+                reader.Next != stream.Frames.Count)
+                throw Conductor.NativeHistoryUnavailable();
+            return stream.LastReadUnderGate;
+        }
+    }
+
     // session/close must follow the actual foreground terminal on this
     // reader's wire. Only this reader pauses. A failed close resumes it.
     internal async Task<IDisposable> QuiesceNativeAsync(ClientConnection client, CancellationToken ct)
@@ -117,6 +144,7 @@ internal sealed partial class SessionFeed
         await stream.RefreshAsync(ct);
         if (turn is not null)
         {
+            lock (clientsGate) CheckViewerIdleUnderGate();
             await turn.WaitAsync(ct);
             await stream.RefreshAsync(ct);
         }
@@ -126,6 +154,7 @@ internal sealed partial class SessionFeed
             lock (clientsGate)
             {
                 if (!reader.CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
+                CheckViewerIdleUnderGate();
                 if (stream.ForegroundActive != true && reader.Next == stream.Frames.Count &&
                     (stream.KeyWrites is null || stream.KeyWrites.CanClose(SessionId, stream.Frames)))
                 {
@@ -240,7 +269,7 @@ internal sealed partial class SessionFeed
         NativeIngress.Cursor next = start;
         internal NativeIngress.Cursor LastReadUnderGate => next;
         internal bool AwaitingCreator = created, InputRetired;
-        internal bool GuardsInput;
+        internal bool GuardsInput, GuardsClose;
         internal ReadOnlyState? Restriction = Conductor.ReadOnlyOf(result["_meta"]);
         internal readonly HostLink Link = link;
         internal readonly bool Created = created;
@@ -324,7 +353,7 @@ internal sealed partial class SessionFeed
                 using var stop = initial ? CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, ct)
                     : CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 var rows = new List<NativeTranscript.Frame>();
-                bool guarded = true;
+                bool guarded = true, guardedClose = true;
                 var cursor = next;
                 var restriction = Restriction;
                 var openingRestriction = initial ? restriction : null;
@@ -338,8 +367,9 @@ internal sealed partial class SessionFeed
                     do
                     {
                         stop.CancelAfter(SendTimeout);
-                        var (batch, end, supportsGuard) = await NativeHostRead.PageAsync(Link, cursor, through, stop.Token);
+                        var (batch, end, supportsGuard, supportsClose) = await NativeHostRead.PageAsync(Link, cursor, through, stop.Token);
                         guarded &= supportsGuard;
+                        guardedClose &= supportsClose;
                         through = end;
                         foreach (var item in batch.Updates)
                         {
@@ -369,6 +399,7 @@ internal sealed partial class SessionFeed
                     if (!CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
                     next = cursor;
                     GuardsInput = guarded;
+                    GuardsClose = guardedClose;
                     Restriction = restriction;
                     if (rows.Count == 0) return;
                     Frames.AddRange(rows);

@@ -325,7 +325,24 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             }
         }
 
-        var result = await upstream.SendRequestAsync(request.Method, request.Params, ct);
+        JsonNode? result;
+        if (Ingress is { } ingress && request.Method == AcpMethods.Agent.SessionClose &&
+            parameters?["_meta"] is JsonObject close && close.Remove(Hosts.NativeHostRead.Key, out var raw))
+        {
+            if (sessionId is null || Hosts.NativeHostRead.InputCursor(raw, sessionId) is not { } cursor)
+                return Hosts.NativeHostRead.ViewerCloseRefused();
+            if (close.Count == 0) parameters.Remove("_meta");
+            // New work may already be visible in the host while the service
+            // still sees idle. Check under the actual upstream writer.
+            bool admitted = false;
+            try
+            {
+                await upstream.ForwardRequestAsync(request.Method, parameters, () => admitted = ingress.Unchanged(cursor), ct);
+            }
+            catch (JsonRpcException) when (!admitted) { return Hosts.NativeHostRead.ViewerCloseRefused(); }
+            result = new JsonObject(); // Never copy an agent's private-looking outcome into the host reply.
+        }
+        else result = await upstream.SendRequestAsync(request.Method, request.Params, ct);
         if (sessionId is not null && request.Method is AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete)
         {
             if (v2Steering && sessions.TryGetValue(sessionId, out var closing)) await FinishSteerBufferAsync(closing);

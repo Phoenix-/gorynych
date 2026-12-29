@@ -100,6 +100,40 @@ still follows the ACP lifecycle.
 The profile omits the service archive capability. Zed can still display its
 own local archive control. The experiment did not exercise archiving.
 
+## Closing a viewer
+
+A viewer has no turn to cancel. This includes a `read` client and a reader
+returning to a created session after the last original reader left.
+An adapter's temporary restriction on new prompts alone does not remove
+the existing writer's ability to cancel its turn.
+
+Before the fix, two viewers each sent `session/cancel` and closed their
+tabs. Each scripted adapter received four cancellations, including the
+implicit ones at close. The same test now records zero cancellations
+and a single `session/close` to release the idle session. The writable
+control retains its cancellation behavior.
+
+A successful [ACP v2 close](https://agentclientprotocol.com/protocol/v2/session-setup)
+would stop outstanding work. While a viewer observes foreground work,
+an unanswered turn or listed background work, the service refuses the
+close and keeps the reader attached. After the work ends, closing the
+last viewer uses the position of its verified idle snapshot.
+
+On the private service-to-host link the follow pages must explicitly
+advertise `guardViewerClose`. The close carries the existing cursor under
+`_meta.gorynych/nativeRead`. The projection removes the private field and
+checks the cursor at the upstream write gate. A gap or a later row for
+the root or its children blocks the close. A confirmed refusal before
+dispatch keeps the route and reader active. A failed or lost upstream
+response still follows the normal ambiguous-close path. The check covers
+updates received by this host up to write admission. It cannot cover work
+that the adapter has not reported yet.
+
+The [tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativePermission.cs)
+hold the change notification while the host observes new work during close.
+They also cover a missing or malformed capability, returning to a created
+session and retrying close after the source reports idle.
+
 ## First action on a new subscription
 
 In the GUI profile a prompt can arrive as soon as the peer reads the

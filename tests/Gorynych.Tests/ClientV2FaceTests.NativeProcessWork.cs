@@ -78,9 +78,16 @@ public sealed partial class ClientV2FaceTests
                         reader.Rpc.SendRequestAsync("session/prompt", Prompt("viewer test", root), ct));
             }
             await lab.CheckHostAsync(direct, 1, ct);
+            foreach (var reader in new[] { ordinary, direct })
+            {
+                await reader.Rpc.SendNotificationAsync("session/cancel", new JsonObject { ["sessionId"] = root });
+                await reader.Rpc.SendRequestAsync("session/close", new JsonObject { ["sessionId"] = root }, ct);
+            }
         }
         await lab.StopAsync(restart: false);
         Assert.IsEmpty(lab.Calls("session/prompt"));
+        Assert.HasCount(mode == "read" ? 0 : 4, lab.Calls("session/cancel"));
+        Assert.HasCount(1, lab.Calls("session/close"));
 
         void Check(JsonNode? meta)
         {

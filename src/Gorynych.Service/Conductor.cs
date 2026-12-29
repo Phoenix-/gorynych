@@ -5281,10 +5281,11 @@ public sealed partial class Conductor : IAsyncDisposable
             var route = host?.RouteOf(sessionId);
             var canClose = feed.UsersOutsideBackground == 0 && !feed.Clients().Any(watcher => watcher != client) &&
                 route is { CanClose: true };
+            var viewer = feed.ViewerClosePosition(client, canClose ? route : null);
             // Only negotiated ACP v2 promises that native close stops independent background work.
             var stopsBackground = canClose && host!.IsUpstreamV2(route!.Rpc);
             if (feed.HasBackgroundWork && !stopsBackground) throw BackgroundCloseUnavailable();
-            if (canClose && !await CloseInAgentAsync(host!, route!.Rpc, sessionId, ct, deadline.Token))
+            if (canClose && !await CloseInAgentAsync(host!, route!.Rpc, sessionId, ct, deadline.Token, viewer: viewer))
                 throw new JsonRpcException(JsonRpcException.InternalError, "The agent could not close the native session.");
             if (stopsBackground) feed.ReleaseBackground();
             else if (feed.HasBackgroundWork) throw BackgroundCloseUnavailable();
@@ -5669,12 +5670,14 @@ public sealed partial class Conductor : IAsyncDisposable
     /// has no such session. A close that fails otherwise (an error, or no answer before
     /// <paramref name="deadline"/>) may have left it open there, or Codex's writer lock held: the
     /// session is left to that host, where it opens again, and elsewhere only once that host has gone
-    /// (<see cref="AgentHost.Pin"/>).
+    /// (<see cref="AgentHost.Pin"/>). A viewer close refused before dispatch
+    /// leaves the original route active and the reader attached.
     /// </summary>
     async Task<bool> CloseInAgentAsync(AgentHost host, JsonRpcConnection rpc, string sessionId, CancellationToken ct,
-        CancellationToken deadline = default, SessionFeed? idle = null)
+        CancellationToken deadline = default, SessionFeed? idle = null, NativeIngress.Cursor? viewer = null)
     {
-        if (host.RouteOf(sessionId) is not { } on) return true;
+        if (host.RouteOf(sessionId) is not { } on) return viewer is null;
+        if (viewer is not null && (on.Rpc != rpc || !on.CanClose || !on.NativeRead)) return false;
         rpc = on.Rpc;
         try
         {
@@ -5690,7 +5693,10 @@ public sealed partial class Conductor : IAsyncDisposable
                     owner == hostId && through > 0 && idle.Journal.UnloadDigest() is { } digest)
                     request["_meta"] = new JsonObject { [GorynychProtocol.MetaHost] = new JsonObject
                         { ["through"] = through, ["sha256"] = digest } };
-                await rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, request, both.Token);
+                if (viewer is { } cursor)
+                    request["_meta"] = new JsonObject { [NativeHostRead.Key] = NativeHostRead.PromptCursor(cursor) };
+                var response = await rpc.SendRequestAsync(AcpMethods.Agent.SessionClose, request, both.Token);
+                if (viewer is not null && NativeHostRead.CloseRefused(response)) return false;
             }
             else await rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = sessionId });
         }
@@ -5707,7 +5713,7 @@ public sealed partial class Conductor : IAsyncDisposable
             host.Pin(sessionId, on);
             return false;
         }
-        host.MarkClosed(sessionId);
+        host.MarkClosed(sessionId, viewer is null ? null : rpc);
         return true;
     }
 

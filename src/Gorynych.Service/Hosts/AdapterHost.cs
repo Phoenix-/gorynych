@@ -490,6 +490,7 @@ public sealed class AdapterHost
     void Track(Forwarded request, JsonObject response)
     {
         var result = response["result"] as JsonObject;
+        if (request.ViewerClose && NativeHostRead.CloseRefused(result)) return;
         if (airTasks is not null && request.SessionId is { } importing && IsHistoryOperation(request.Method))
             airTasks.EndImport(importing);
         switch (request.Method)
@@ -1485,6 +1486,8 @@ public sealed class AdapterHost
         long key = 0;
         var @params = message["params"] as JsonObject;
         var sessionId = observationSession ?? Text(@params?["sessionId"]);
+        var viewerClose = options.Ingress is not null && method == AcpMethods.Agent.SessionClose &&
+            @params?["_meta"] is JsonObject closing && closing.ContainsKey(NativeHostRead.Key);
         (long, string)? unload = null;
         if (method == AcpMethods.Agent.SessionClose && @params?["_meta"] is JsonObject close &&
             close.Remove(GorynychProtocol.MetaHost, out var stamp))
@@ -1575,6 +1578,7 @@ public sealed class AdapterHost
                 Connection = connection, ConductorId = id.DeepClone(), Method = method, SessionId = sessionId, IdleAdmission = idleAdmission,
                 Unload = unload,
                 ReceiptOnly = receiptOnly,
+                ViewerClose = viewerClose,
                 NativeInput = options.Ingress is not null && !receiptOnly && sessionId is not null &&
                     method == AcpMethods.Agent.SessionPrompt && @params?["_meta"] is JsonObject inputOptions
                     ? NativeHostRead.InputCursor(inputOptions[NativeHostRead.Key], sessionId) : null,
@@ -1626,7 +1630,7 @@ public sealed class AdapterHost
         if (method == AcpMethods.Agent.SessionClose && sessionId is not null)
         {
             // Order a successful close write before any resulting native end notification.
-            var native = CapturedNativeTurn(sessionId);
+            var native = viewerClose ? null : CapturedNativeTurn(sessionId);
             await WriteToAgentAsync(message, () => MarkNativeCancel(native, "service"), ordered: true);
         }
         else await WriteToAgentAsync(message);
@@ -2125,6 +2129,7 @@ public sealed class AdapterHost
         // A delegated v2 prompt reply reports insertion or a retained ID.
         // Its lifetime says nothing about the foreground turn.
         public bool ReceiptOnly { get; init; }
+        public bool ViewerClose { get; init; }
         public NativeIngress.Cursor? NativeInput { get; init; }
         public bool ExpectsTerminal => Method == AcpMethods.Agent.SessionPrompt && !ReceiptOnly;
         public string? SessionId { get; init; }

@@ -125,14 +125,21 @@ internal sealed partial class NativeIngress
         lock (gate) return CoversUnderGate(after, forInput: true);
     }
 
-    bool CoversUnderGate(Cursor after, bool forInput = false)
+    // A viewer may release an idle session. Any intervening row for this
+    // root or its children invalidates the sampled idle position.
+    internal bool Unchanged(Cursor after)
+    {
+        lock (gate) return CoversUnderGate(after, unchanged: true);
+    }
+
+    bool CoversUnderGate(Cursor after, bool forInput = false, bool unchanged = false)
     {
         long floor = position - retained.Count;
         if (after.Connection != connection || string.IsNullOrWhiteSpace(after.Root) ||
             after.Position < floor || after.Position > position) return false;
         if (after.Position == position) return true;
         foreach (var row in retained)
-            if (++floor > after.Position && (row.Json is null || forInput && row.RestrictsInput) &&
+            if (++floor > after.Position && (unchanged || row.Json is null || forInput && row.RestrictsInput) &&
                 (row.Owner ?? row.Session) == after.Root)
                 return false;
         return true;

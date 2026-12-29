@@ -100,6 +100,7 @@ internal static partial class NativeHostRead
         {
             payload["through"] = page.Through;
             payload["guardPrompt"] = true;
+            payload["guardViewerClose"] = true;
         }
         return Envelope(payload);
     }

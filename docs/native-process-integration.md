@@ -38,7 +38,9 @@ on this route. A request carrying a key cannot fall through to a service
 reservation. The ordinary service outside this profile keeps its own rules.
 The profile omits the archive capability. A viewer gets a read-only reason
 in the session list and on open. An upstream interactivity update cannot
-turn that reader into a sender. The native stream owns foreground and
+turn that reader into a sender. A [viewer](native-gui-integration.md#closing-a-viewer)
+cannot cancel someone else's work. An idle close checks that the host
+still has the same position for the session. The native stream owns foreground and
 background state. The profile suppresses the parallel compatibility
 activity snapshot and its change notifications.
 

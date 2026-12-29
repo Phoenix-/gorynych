@@ -107,7 +107,15 @@ internal static partial class NativeHostRead
             ? Envelope(new() { ["opened"] = JsonNode.Parse(saved.Answer), ["through"] = saved.Through })
             : new();
 
-    internal static async Task<(NativeIngress.Batch Batch, long Through, bool GuardsInput)> PageAsync(HostLink link,
+    // Only the in-host projection can report a refusal before the close
+    // went upstream. A real error or lost answer remains ambiguous.
+    internal static JsonObject ViewerCloseRefused() => Envelope(new() { ["closeRefused"] = true });
+
+    internal static bool CloseRefused(JsonNode? response) =>
+        response is JsonObject obj && obj["_meta"] is JsonObject meta && meta[Key] is JsonObject outcome &&
+        outcome["closeRefused"] is JsonValue flag && flag.TryGetValue<bool>(out var refused) && refused;
+
+    internal static async Task<(NativeIngress.Batch Batch, long Through, bool GuardsInput, bool GuardsClose)> PageAsync(HostLink link,
         NativeIngress.Cursor after, long? through, CancellationToken ct)
     {
         var request = new JsonObject
@@ -124,6 +132,7 @@ internal static partial class NativeHostRead
             throw Unavailable();
         // Older read-only hosts may still answer pages on this link.
         var guard = result["_meta"]![Key]!["guardPrompt"] is JsonValue flag && flag.TryGetValue<bool>(out var on) && on;
-        return (batch, end, guard);
+        var close = result["_meta"]![Key]!["guardViewerClose"] is JsonValue cv && cv.TryGetValue<bool>(out var enabled) && enabled;
+        return (batch, end, guard, close);
     }
 }

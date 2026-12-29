@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Gorynych.Acp.JsonRpc;
+using Gorynych.Service.Hosts;
 
 namespace Gorynych.Tests;
 
@@ -170,6 +171,162 @@ public sealed partial class ClientV2FaceTests
     [DataRow("claude-acp", true)]
     [DataRow("codex-acp", false)]
     [DataRow("claude-acp", false)]
+    public async Task NativePermissionViewerCloseRequiresTheObservedIdlePosition(string name, bool background)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(name, existing: name, process: true, viewer: true);
+        await using var viewer = await lab.Connect(ct);
+        await FollowLab.Open(viewer, ct);
+        await lab.Active(1, ct);
+        int requested = 0, closed = 0;
+        JsonNode? privateMeta = null;
+        var source = lab.Source!;
+        var handler = source.RequestHandler!;
+        source.RequestHandler = (req, token) =>
+        {
+            if (req.Method == "session/close")
+            {
+                Interlocked.Increment(ref closed);
+                privateMeta = req.Params?["_meta"];
+            }
+            return handler(req, token);
+        };
+        var route = lab.Route;
+        var wire = lab.Hosts.WireOf(lab.Hosts[name]);
+        wire.HoldBackFromService(line => line.Contains("\"changed\""));
+        wire.HoldBackFromLink(line =>
+        {
+            if (line.Contains("\"session/close\"") && Interlocked.Increment(ref requested) == 1)
+            {
+                if (background)
+                    lab.Ingress.Append(new(Session, null, FollowRow("""{"sessionUpdate":"terminal_update","terminalId":"shell"}""")));
+                lab.Ingress.Append(new(Session, null, FollowRow(background
+                    ? """{"sessionUpdate":"state_update","state":"idle","background":[{"type":"terminal","terminalId":"shell"}]}"""
+                    : """{"sessionUpdate":"state_update","state":"running","background":[]}""")));
+            }
+            return false;
+        });
+        try
+        {
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => FollowLab.Close(viewer, ct));
+            Assert.AreEqual(1, requested);
+            Assert.AreEqual(0, closed);
+            Assert.AreSame(route, lab.Route);
+            await lab.Active(1, ct);
+        }
+        finally { await lab.Hosts.LetGoAsync(); }
+        await LinkHarness.Until(() => viewer.Rows.Any(row => background
+            ? row["background"] is JsonArray { Count: > 0 } : (string?)row["state"] == "running"),
+            "new state delivered after refusal").WaitAsync(ct);
+        await lab.State("idle");
+        await LinkHarness.Until(() => !lab.Feed.HasNativeWork, "source finished").WaitAsync(ct);
+        await FollowLab.Close(viewer, ct);
+        Assert.AreEqual(1, closed);
+        Assert.IsNull(privateMeta);
+        lab.NoJournal();
+    }
+
+    [TestMethod]
+    [DataRow("missing")]
+    [DataRow("false")]
+    [DataRow("string")]
+    public async Task NativePermissionOlderHostKeepsTheViewerAttached(string flag)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(existing: "codex-acp", process: true, viewer: true);
+        await using var viewer = await lab.Connect(ct);
+        await FollowLab.Open(viewer, ct);
+        await lab.Active(1, ct);
+        var wire = lab.Hosts.WireOf(lab.Hosts[lab.Name]);
+        int controls = 0;
+        wire.AfterWriteToLink(line =>
+        {
+            if (line.Contains("session/cancel") || line.Contains("session/close")) Interlocked.Increment(ref controls);
+            return Task.CompletedTask;
+        });
+        var sampled = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        wire.HoldBackFromService(line => line.Contains("\"through\"") && sampled.TrySetResult(line));
+        try
+        {
+            var pending = FollowLab.Close(viewer, ct);
+            var message = JsonNode.Parse(await sampled.Task.WaitAsync(ct))!;
+            var page = message["result"]!["_meta"]![NativeHostRead.Key]!.AsObject();
+            Assert.IsTrue(page.Remove("guardViewerClose"));
+            if (flag == "false") page["guardViewerClose"] = false;
+            if (flag == "string") page["guardViewerClose"] = "true";
+            await wire.LinkEnd.Output.WriteAsync(System.Text.Encoding.UTF8.GetBytes(message.ToJsonString() + "\n"), ct);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => pending);
+        }
+        finally { await lab.Hosts.LetGoAsync(); }
+        await lab.Message("agent_message", "later", "still readable");
+        await LinkHarness.Until(() => viewer.Rows.Any(row => (string?)row["messageId"] == "later"),
+            "still attached").WaitAsync(ct);
+        Assert.AreEqual(0, Volatile.Read(ref controls));
+        await lab.Active(1, ct);
+    }
+
+    [TestMethod]
+    [DataRow("codex-acp", "running")]
+    [DataRow("claude-acp", "running")]
+    [DataRow("codex-acp", "requires_action")]
+    [DataRow("claude-acp", "requires_action")]
+    [DataRow("codex-acp", "background")]
+    [DataRow("claude-acp", "background")]
+    public async Task NativePermissionViewerCannotStopAnObservedTask(string name, string work)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(name, existing: name, process: true, viewer: true);
+        await using var viewer = await lab.Connect(ct);
+        await FollowLab.Open(viewer, ct);
+        await lab.Active(1, ct);
+        if (work == "background")
+        {
+            await lab.Emit(FollowRow("""{"sessionUpdate":"terminal_update","terminalId":"shell"}"""));
+            await lab.Emit(FollowRow("""{"sessionUpdate":"state_update","state":"idle","background":[{"type":"terminal","terminalId":"shell"}]}"""));
+        }
+        else await lab.State(work);
+        await LinkHarness.Until(() => lab.Feed.HasNativeWork && viewer.Rows.Any(row => work == "background"
+            ? row["background"] is JsonArray { Count: > 0 } : (string?)row["state"] == work), "observed work").WaitAsync(ct);
+        await CheckViewerCloseAsync(lab, viewer, ct);
+        await lab.State("idle");
+        await LinkHarness.Until(() => !lab.Feed.HasNativeWork &&
+            viewer.Rows.Count(row => (string?)row["state"] == "idle" && row["background"] is JsonArray { Count: 0 }) == 2,
+            "source completed its own work").WaitAsync(ct);
+        await FollowLab.Close(viewer, ct);
+        Assert.IsFalse(viewer.Rpc.IsClosed);
+        lab.NoJournal();
+    }
+
+    static async Task CheckViewerCloseAsync(NativeSessionLab lab, V2Wire viewer, CancellationToken ct)
+    {
+        int stopped = 0;
+        var wire = lab.Hosts.WireOf(lab.Hosts[lab.Name]);
+        wire.AfterWriteToLink(line =>
+        {
+            if (line.Contains("session/cancel") || line.Contains("session/close")) Interlocked.Increment(ref stopped);
+            return Task.CompletedTask;
+        });
+        // A mistaken upstream cancellation would end the task immediately.
+        lab.Source!.NotificationHandler = (method, _) =>
+            method == "session/cancel" ? lab.State("idle") : Task.CompletedTask;
+        var epoch = lab.Feed.PromptCancelEpoch;
+        await viewer.Rpc.SendNotificationAsync("session/cancel", new JsonObject { ["sessionId"] = Session });
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => FollowLab.Close(viewer, ct));
+        Assert.AreEqual(JsonRpcException.InternalError, error.Code);
+        Assert.AreEqual(0, Volatile.Read(ref stopped));
+        Assert.AreEqual(epoch, lab.Feed.PromptCancelEpoch);
+        Assert.IsTrue(lab.Feed.HasNativeWork);
+        await lab.Active(1, ct);
+    }
+
+    [TestMethod]
+    [DataRow("codex-acp", true)]
+    [DataRow("claude-acp", true)]
+    [DataRow("codex-acp", false)]
+    [DataRow("claude-acp", false)]
     public async Task NativePermissionRejoinCannotRenewCreationInput(string name, bool foreground)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -202,6 +359,7 @@ public sealed partial class ClientV2FaceTests
             Assert.AreEqual(1, second.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete"));
             Assert.IsTrue(second.Rows.Any(r => (string?)r["state"] == "requires_action" ||
                 r["background"] is JsonArray { Count: > 0 }));
+            await CheckViewerCloseAsync(lab, second, ct);
             await lab.State("idle");
             await LinkHarness.Until(() => !lab.Feed.HasNativeWork, "source cleared the hold").WaitAsync(ct);
             Assert.IsFalse(second.Rows.Any(r => r["exitStatus"] is not null));
