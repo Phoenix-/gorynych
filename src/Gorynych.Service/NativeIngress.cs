@@ -85,7 +85,11 @@ internal sealed partial class NativeIngress
         {
             marker = Retain(new(root, null, new()), null);
             after = marker is null ? null : new(connection, root, position);
-            if (follow && after is { } start) opening = new(start);
+            if (follow && after is { } start && marker is not null)
+            {
+                completed = null;
+                opening = new(start, marker);
+            }
         }
         return () =>
         {

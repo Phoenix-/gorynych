@@ -441,7 +441,11 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             var key = feed.BeginPrompt(promptId);
             feed.Handed(key);
-            if (!feed.Adopt(new SessionFeed.AdoptedTurn(key, promptId, host.Name, hostTurn, link.HostId, kind, reportId)))
+            var adopted = new SessionFeed.AdoptedTurn(key, promptId, host.Name, hostTurn, link.HostId, kind, reportId)
+            {
+                NativeOwner = NativeProcessForTests && link.NativeRead ? link.Rpc : null,
+            };
+            if (!feed.Adopt(adopted))
             {
                 feed.EndPrompt(key);
                 feed.TurnGate.Release();
@@ -1016,7 +1020,16 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if ((string?)report["sessionId"] is not { } sessionId || removed.ContainsKey(sessionId)) return;
         var feed = Feed(sessionId);
-        if (feed.NativeHistoryOnly) return;
+        if (feed.NativeHistoryOnly)
+        {
+            // Terminal replay may precede route publication. Only the exact
+            // hosted turn taken back on this RPC can release its turn gate.
+            if (NativeProcessForTests && feed.Adopted is { } held &&
+                held.MatchesNativeEnd(host.Name, sourceHostId, source, report) &&
+                feed.EndAdoptedIf(held) is { } finished)
+                EndAdopted(feed, finished);
+            return;
+        }
         var hostSeq = (string?)report["_meta"]?[GorynychProtocol.MetaHostSeq];
         if (!hostSeqTaken && feed.HasSteeringInFlight &&
             !(hostSeq is not null && SessionJournal.TryParseHostSeq(hostSeq, out var existingHost, out var existingSequence) &&
@@ -1928,6 +1941,12 @@ public sealed partial class Conductor : IAsyncDisposable
                     if (!removed.ContainsKey(id) && store.Get(id) is { } record && record.Agent == host.Name && activity is JsonObject snapshot)
                     {
                         var restoredFeed = Feed(id);
+                        if (NativeProcessForTests && restoredFeed.NativeHistoryOnly)
+                        {
+                            if (source is not null && NativeHostRead.HasBackground(snapshot))
+                                restoredFeed.ExpectNativeBackground(source);
+                            continue;
+                        }
                         if (host.Name == "claude-acp")
                         {
                             if ((string?)snapshot["lastUpdate"] is { } lastUpdate && DateTimeOffset.TryParse(lastUpdate, out var observed))
@@ -2361,6 +2380,12 @@ public sealed partial class Conductor : IAsyncDisposable
                 feed.ExitUse();
             }
             if (its) ClearAgentTurnNotice(feed.SessionId);
+            if (NativeProcessForTests && feed.NativeHistoryOnly)
+            {
+                if (feed.Adopted is { } held && held.NativeOwner == link.Rpc && feed.EndAdoptedIf(held) is { } gone)
+                    EndAdopted(feed, gone);
+                continue;
+            }
             if (feed.Adopted is { } still && link.HostId is not null && still.HostId == link.HostId &&
                 still.PromptId is { } heldPrompt && (HasRetainedProducer(feed.SessionId, heldPrompt, link.HostId) ||
                     store.Get(feed.SessionId) is { ParentSessionId: not null, ReportToParent: true }))
@@ -2472,7 +2497,7 @@ public sealed partial class Conductor : IAsyncDisposable
             filteredPermission = UpstreamPermissionPolicy.Filter(host.Name, permission);
             if (!UpstreamPermissionPolicy.HasReject(filteredPermission) ||
                 NativeProcessForTests && (!SelectedNativeRoot(sessionId) || source is null ||
-                    source.IsClosed || host.RouteOf(sessionId)?.Rpc != source))
+                    source.IsClosed || host.RouteOf(sessionId)?.Rpc != source && feed.Adopted?.NativeOwner != source))
                 return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
         }
         if (!NativeProcessForTests && request.Method == AcpMethods.Client.SessionRequestPermission &&
@@ -2531,6 +2556,9 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 if (!client.IsV2 && outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject call)
                     SessionFeed.ProjectTerminalOutput(call, client.TakesTerminalOutput);
+                if (NativeProcessForTests && filteredPermission is not null &&
+                    (source is null || host.RouteOf(sessionId)?.Rpc != source || feed.ActiveNativeReader(client)?.Link.Rpc != source))
+                    return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
                 var answer = await client.SendClientRequestAsync(outgoing.Method, parameters, token, foregroundCandidate: root is null);
                 if (filteredPermission is not null && (!UpstreamPermissionPolicy.Offered(filteredPermission, answer) ||
                     NativeProcessForTests && (source is null || host.RouteOf(sessionId)?.Rpc != source ||

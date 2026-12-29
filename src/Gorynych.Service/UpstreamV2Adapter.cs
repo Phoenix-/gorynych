@@ -408,6 +408,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 {
                     ["connection"] = start.Connection.ToString("D"), ["position"] = start.Position,
                 };
+                if (follow && NativePermissions) Ingress!.RememberOpening(start, response.ToJsonString());
             }
             accepted = true;
             return opened;

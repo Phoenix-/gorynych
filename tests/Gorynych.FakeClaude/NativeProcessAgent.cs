@@ -92,7 +92,9 @@ internal static partial class NativeProcessAgent
                     if (File.Exists(Path.Combine(directory, "advertise-input")))
                         Emit(JsonNode.Parse("""{"sessionUpdate":"session_info_update","_meta":{"gorynych/interactivity":"full","fixture/other":"upstream"}}""")!);
                     State("idle");
-                    Reply([]);
+                    Reply(File.Exists(Path.Combine(directory, "large-response"))
+                        ? new JsonObject { ["_meta"] = new JsonObject { ["fixture/padding"] = new string('a', 512 << 10) } }
+                        : []);
                     break;
                 case "session/prompt" when ((string?)parameters?["sessionId"] == root):
                     var key = (string?)parameters!["idempotencyKey"];

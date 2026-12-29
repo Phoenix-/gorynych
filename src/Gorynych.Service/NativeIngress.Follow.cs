@@ -9,13 +9,15 @@ internal sealed partial class NativeIngress
     const int PageRows = 256, PageBytes = 512 << 10;
     internal sealed record Page(Batch Batch, long Through, Task<bool>? Changed);
 
-    sealed class Opening(Cursor start)
+    sealed class Opening(Cursor start, Entry marker)
     {
+        internal bool Accepted => marker.AcceptedReplay;
         internal readonly Cursor Start = start;
         internal Cursor Next = start;
         internal readonly Queue<(long Position, Entry Row)> Rows = [];
         internal long Bytes;
         internal long? Reply;
+        internal string? Answer;
     }
 
     // A failed reader may release only its own unread pages. The original
@@ -43,6 +45,39 @@ internal sealed partial class NativeIngress
     Opening? opening;
     readonly Dictionary<string, TaskCompletionSource<bool>> watches = new(StringComparer.Ordinal);
 
+    // The host can keep the small open response for one selected follow.
+    // Its rows must still be in the ordinary live ring. Never keep a second
+    // copy of the transcript, or accept a later state in place of the reply.
+    internal sealed record Retake(Cursor Start, long Through, string Answer);
+    Retake? completed;
+
+    internal void RememberOpening(Cursor start, string answer)
+    {
+        if (System.Text.Encoding.UTF8.GetByteCount(answer) > PageBytes) return;
+        lock (gate)
+            if (opening is { Accepted: true, Reply: not null, Answer: null } pending &&
+                pending.Start == start && pending.Next == start)
+                pending.Answer = answer;
+    }
+
+    // The host can advertise this boundary on a returning connection
+    // when it still has background work after the prompt ended.
+    internal Cursor? CompletedBoundary()
+    {
+        lock (gate) return completed is { } saved ? saved.Start with { Position = saved.Through } : null;
+    }
+
+    internal Retake? RetainedOpening(Cursor input)
+    {
+        lock (gate)
+        {
+            if (completed is not { } saved || saved.Start.Root != input.Root || input.Connection != connection ||
+                input.Position < saved.Through || input.Position > position ||
+                saved.Start.Position <= position - retained.Count || !CoversUnderGate(saved.Start))
+                return null;
+            return saved;
+        }
+    }
     internal (Guid Connection, long Position) Boundary()
     {
         lock (gate) return (connection, position);
@@ -50,6 +85,9 @@ internal sealed partial class NativeIngress
 
     void Changed(Entry? entry)
     {
+        if (completed is { } saved && (entry is null || entry.Json is null && entry.Session == saved.Start.Root ||
+            saved.Start.Position <= position - retained.Count))
+            completed = null;
         if (keys is { } scope && (entry is null || entry.Json is null && entry.Session == scope.Root))
             scope.Revoked = true;
         if (entry is null)
@@ -77,17 +115,19 @@ internal sealed partial class NativeIngress
     // old subscription even if its change notification is still in flight.
     internal bool Covers(Cursor after)
     {
-        lock (gate)
-        {
-            long floor = position - retained.Count;
-            if (after.Connection != connection || string.IsNullOrWhiteSpace(after.Root) ||
-                after.Position < floor || after.Position > position) return false;
-            if (after.Position == position) return true;
-            foreach (var row in retained)
-                if (++floor > after.Position && row.Json is null && (row.Owner ?? row.Session) == after.Root)
-                    return false;
-            return true;
-        }
+        lock (gate) return CoversUnderGate(after);
+    }
+
+    bool CoversUnderGate(Cursor after)
+    {
+        long floor = position - retained.Count;
+        if (after.Connection != connection || string.IsNullOrWhiteSpace(after.Root) ||
+            after.Position < floor || after.Position > position) return false;
+        if (after.Position == position) return true;
+        foreach (var row in retained)
+            if (++floor > after.Position && row.Json is null && (row.Owner ?? row.Session) == after.Root)
+                return false;
+        return true;
     }
 
     // The watermark is sampled once for a whole paged read. Advances for
@@ -131,7 +171,13 @@ internal sealed partial class NativeIngress
                     pending.Bytes -= item.Row.Bytes;
                 }
                 pending.Next = next;
-                if (next.Position == end) opening = null;
+                if (next.Position == end)
+                {
+                    if (pending.Answer is { } answer && pending.Reply == end &&
+                        pending.Start.Position > position - retained.Count)
+                        completed = new(pending.Start, end, answer);
+                    opening = null;
+                }
             }
             else
             {

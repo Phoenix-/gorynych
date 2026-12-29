@@ -926,6 +926,9 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         if (Hosts is not { } hosts || IsLive(record.SessionId)) return;
         HashSet<string> slots = [""];
         if (record.HostSlot is { } slot) slots.Add(slot);
+        // An abrupt stop may leave no catalog slot. Wait for the isolated
+        // host before taking TurnGate, which it needs to adopt a running turn.
+        if (conductor.NativeProcessForTests && !PerSession) slots.Add(GeneralSlot);
         foreach (var s in slots)
         {
             Task<HostLink> arrival;

@@ -16,9 +16,21 @@ internal sealed partial class SessionFeed
     // route independently of the compatibility feed's activity snapshots.
     // An unreadable page must not turn a busy foreground or a nonempty
     // background list into an idle signal. Count a route only once.
-    sealed record NativeUse(JsonRpcConnection Source, bool Foreground, bool Background);
+    sealed record NativeUse(JsonRpcConnection Source, bool Foreground, bool Background, bool Returning = false);
     volatile NativeUse? nativeUse; // written under clientsGate
     internal bool HasNativeWork => nativeUse is not null;
+
+    // A compatibility snapshot can require us to wait for live work.
+    // Only the original native stream can tell readers what that work is.
+    internal void ExpectNativeBackground(JsonRpcConnection source)
+    {
+        lock (clientsGate)
+            if (!retired && native is null && nativeUse is null)
+                nativeUse = new(source, Foreground: false, Background: true, Returning: true);
+    }
+
+    internal JsonRpcConnection? ReturningNativeBackground =>
+        nativeUse is { Returning: true } held ? held.Source : null;
 
     internal bool HasNativeSubscription(ClientConnection client, HostLink link) =>
         ActiveNativeReader(client)?.Link == link;
@@ -156,8 +168,9 @@ internal sealed partial class SessionFeed
     }
 
     internal Task<NativeReader> StartNativeAsync(ClientConnection client, HostLink link,
-        long epoch, NativeIngress.Cursor start, JsonObject result, bool work, CancellationToken ct) =>
-        RegisterNativeAsync(client, new(this, link, epoch, start, result, created: false, work), first: true, ct);
+        long epoch, NativeIngress.Cursor start, JsonObject result, bool work, CancellationToken ct, long? priorReply = null) =>
+        RegisterNativeAsync(client, new(this, link, epoch, start, result, created: false, work) { PriorReply = priorReply },
+            first: true, ct);
 
     internal async Task AttachNewNativeAsync(ClientConnection client, HostLink link, NativeHostRead.NewStart start,
         CancellationToken ct, Action<Func<Task>> afterAnswer, bool work)
@@ -191,12 +204,13 @@ internal sealed partial class SessionFeed
             await stream.RefreshAsync(ct, initial: first);
             lock (clientsGate)
             {
-                if (!reader.CurrentUnderGate || !first && (stream.ForegroundActive is null || !stream.CanSnapshot))
+                var literal = first && stream.PriorReply is null;
+                if (!reader.CurrentUnderGate || !literal && (stream.ForegroundActive is null || !stream.CanSnapshot))
                     throw Conductor.NativeHistoryUnavailable();
                 if (!first || !stream.Created)
                 {
                     reader.Prefix = stream.Frames.ToArray();
-                    reader.LiteralReplay = first;
+                    reader.LiteralReplay = literal;
                     reader.Next = reader.Prefix.Length;
                 }
             }
@@ -228,6 +242,7 @@ internal sealed partial class SessionFeed
         internal bool GuardsInput;
         internal readonly HostLink Link = link;
         internal readonly bool Created = created;
+        internal long? PriorReply { get; init; }
         internal Guid? KeyOpening;
         internal Task<bool>? KeyActivation;
         internal CancellationToken Lifetime => lifetime.Token;
@@ -307,20 +322,27 @@ internal sealed partial class SessionFeed
                 using var stop = initial ? CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, ct)
                     : CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 var rows = new List<NativeTranscript.Frame>();
-                long? through = null;
                 bool guarded = true;
                 var cursor = next;
-                do
+                // Validate at the original adapter reply before using any
+                // later work. Retake presents a joining reader's snapshot.
+                if (initial && PriorReply is { } reply) await ReadThrough(reply);
+                await ReadThrough(null);
+
+                async Task ReadThrough(long? through)
                 {
-                    stop.CancelAfter(SendTimeout);
-                    var (batch, end, supportsGuard) = await NativeHostRead.PageAsync(Link, cursor, through, stop.Token);
-                    guarded &= supportsGuard;
-                    through = end;
-                    foreach (var item in batch.Updates)
-                        if (transcript.Project(item) is { } frame) rows.Add(frame);
-                    cursor = batch.Next;
-                } while (cursor.Position < through);
-                transcript.ValidateOpening();
+                    do
+                    {
+                        stop.CancelAfter(SendTimeout);
+                        var (batch, end, supportsGuard) = await NativeHostRead.PageAsync(Link, cursor, through, stop.Token);
+                        guarded &= supportsGuard;
+                        through = end;
+                        foreach (var item in batch.Updates)
+                            if (transcript.Project(item) is { } frame) rows.Add(frame);
+                        cursor = batch.Next;
+                    } while (cursor.Position < through);
+                    transcript.ValidateOpening();
+                }
                 var canSnapshot = transcript.CanSnapshot;
                 bool released = false;
                 if (!OnRoute()) throw Conductor.NativeHistoryUnavailable();
@@ -336,7 +358,7 @@ internal sealed partial class SessionFeed
                         ForegroundActive = UpdateMetadata.Text(state.Value["state"]) is "running" or "requires_action";
                     var busy = work && ForegroundActive == true;
                     if (!busy && !transcript.HasBackground) feed.nativeUse = null;
-                    else if (feed.nativeUse is not { } held || held.Source != Link.Rpc ||
+                    else if (feed.nativeUse is not { Returning: false } held || held.Source != Link.Rpc ||
                         held.Foreground != busy || held.Background != transcript.HasBackground)
                         feed.nativeUse = new(Link.Rpc, busy, transcript.HasBackground);
                     if (UnusedUnderGate)

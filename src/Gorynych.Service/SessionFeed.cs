@@ -1860,7 +1860,19 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// <param name="HostTurn">The host's number for it, which its <c>_gorynych/turn_ended</c> carries.</param>
     /// <param name="HostId">The host it runs in.</param>
     public sealed record AdoptedTurn(long Key, string? PromptId, string Agent, long? HostTurn, string? HostId = null,
-        string TurnKind = "unknown", string? ReportId = null);
+        string TurnKind = "unknown", string? ReportId = null)
+    {
+        internal JsonRpcConnection? NativeOwner { get; init; }
+
+        internal bool MatchesNativeEnd(string agent, string? hostId, JsonRpcConnection? source, JsonObject report) =>
+            NativeOwner is not null && NativeOwner == source && Agent == agent && HostId == hostId &&
+            PromptId is { Length: > 0 } && PromptId == UpdateMetadata.Text(report["promptId"]) &&
+            report["turn"] is JsonValue turn && turn.TryGetValue<long>(out var n) && n > 0 && HostTurn == n &&
+            (report["result"] is JsonObject ^ report["error"] is JsonObject) &&
+            report["_meta"] is JsonObject meta &&
+            SessionJournal.TryParseHostSeq(UpdateMetadata.Text(meta[GorynychProtocol.MetaHostSeq]),
+                out var producer, out var end) && producer == hostId && end > 0;
+    }
 
     AdoptedTurn? adopted; // under clientsGate
 

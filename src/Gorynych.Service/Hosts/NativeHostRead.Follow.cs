@@ -70,13 +70,42 @@ internal static partial class NativeHostRead
     internal static NativeIngress.Cursor? TakePromptCursor(JsonObject meta, string root)
     {
         if (!meta.Remove(Key, out var raw)) return null;
+        return InputCursor(raw, root) ?? throw Unavailable();
+    }
+
+    internal static NativeIngress.Cursor? InputCursor(JsonNode? raw, string root)
+    {
         if (raw is not JsonObject { Count: 3 } obj || UpdateMetadata.Text(obj["root"]) != root ||
             !Guid.TryParseExact(UpdateMetadata.Text(obj["connection"]), "D", out var connection) ||
             connection == Guid.Empty || obj["position"] is not JsonValue at ||
             !at.TryGetValue<long>(out var position) || position < 0)
-            throw Unavailable();
+            return null;
         return new(connection, root, position);
     }
+
+    internal static bool HasBackground(JsonNode? snapshot) =>
+        snapshot is JsonObject activity && (Held(activity["backgroundHeld"]) || Held(activity["backgroundKnownHeld"]));
+
+    static bool Held(JsonNode? value) => value is JsonValue flag && flag.TryGetValue<bool>(out var on) && on;
+
+    internal static async Task<(JsonObject Opened, long Through)> RetakeAsync(HostLink link,
+        string root, (long Turn, string Prompt)? attempt, CancellationToken ct)
+    {
+        var request = attempt is { } held
+            ? new JsonObject { ["root"] = root, ["turn"] = held.Turn, ["retake"] = held.Prompt }
+            : new JsonObject { ["root"] = root, ["retakeBackground"] = true };
+        var result = await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostState, Envelope(request), ct);
+        if (link.Rpc.IsClosed || result?["_meta"]?[Key] is not JsonObject value ||
+            value["opened"] is not JsonObject opened || UpdateMetadata.Text(opened["sessionId"]) != root ||
+            value["through"] is not JsonValue end || !end.TryGetValue<long>(out var through))
+            throw Unavailable();
+        return (opened, through);
+    }
+
+    internal static JsonObject RetakeReply(NativeIngress ingress, NativeIngress.Cursor input) =>
+        ingress.RetainedOpening(input) is { } saved
+            ? Envelope(new() { ["opened"] = JsonNode.Parse(saved.Answer), ["through"] = saved.Through })
+            : new();
 
     internal static async Task<(NativeIngress.Batch Batch, long Through, bool GuardsInput)> PageAsync(HostLink link,
         NativeIngress.Cursor after, long? through, CancellationToken ct)

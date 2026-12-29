@@ -33,8 +33,9 @@ public sealed partial class Conductor
         // its reader. Do not start a competing upstream resume in that gap.
         if (openingNative is not null && root == nativeNewRoot) throw NativeHistoryUnavailable();
         var host = HostOf(record);
-        bool Ready() => !feed.Retired && !feed.AgentTurnRunning && !feed.HasBackgroundWork && !feed.HasNativeWork &&
-            feed.Asking == 0 && feed.PendingRequests == 0 && feed.Clients().Length == 0 &&
+        bool Ready() => !feed.AgentTurnRunning && !feed.HasBackgroundWork && !feed.HasNativeWork &&
+            feed.Asking == 0 && feed.PendingRequests == 0 && CanStart();
+        bool CanStart() => !feed.Retired && feed.Clients().Length == 0 &&
             store.Get(root) is { Listed: true, ParentSessionId: null, SwitchedOpenPending: false,
                 HostPrompts: null or { Count: 0 } } current && current.Agent == record.Agent;
 
@@ -47,6 +48,31 @@ public sealed partial class Conductor
         try
         {
             if (follow && feed.JoinNativeAsync(client, ct) is { } join) reader = await join;
+            else if (follow && NativeProcessForTests && (feed.Adopted is not null || feed.ReturningNativeBackground is not null))
+            {
+                // A host waiting for the user's answer or running a job
+                // cannot be asked to start another resume. Retake only the
+                // opening it held on this link. This grants no key rights.
+                var held = feed.Adopted;
+                var epoch = feed.RouteEvidenceEpoch;
+                if (root != options.NativeHistoryRootForTests || !options.ReplayNativeWorkForTests || !CanStart() ||
+                    host.RouteOf(root) is not { NativeRead: true } link)
+                    throw NativeHistoryUnavailable();
+                (long, string)? attempt = null;
+                if (held is not null)
+                {
+                    if (options.NativeContinueAdapterForTests != host.Name || held.HostTurn is not > 0 ||
+                        held.PromptId is not { Length: > 0 } prompt || held.Agent != record.Agent ||
+                        held.NativeOwner != link.Rpc || held.HostId != link.HostId)
+                        throw NativeHistoryUnavailable();
+                    attempt = (held.HostTurn.Value, prompt);
+                }
+                else if (feed.ReturningNativeBackground != link.Rpc) throw NativeHistoryUnavailable();
+                var (answer, through) = await NativeHostRead.RetakeAsync(link, root, attempt, ct);
+                var start = TakeNativeHistoryStart(root, answer);
+                if (through <= start.Position || !ReferenceEquals(feed.Adopted, held)) throw NativeHistoryUnavailable();
+                reader = await feed.StartNativeAsync(client, link, epoch, start, answer, work: true, ct, through);
+            }
             else
             {
                 if (!Ready() || !feed.TurnGate.Wait(0)) throw NativeHistoryUnavailable();

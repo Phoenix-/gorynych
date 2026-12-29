@@ -918,13 +918,16 @@ public sealed class ResumableLink
             answer["agentCapabilities"]?["_meta"]?[GorynychProtocol.CapLink] is JsonValue v && v.TryGetValue<int>(out var version) && version >= 1))
             throw new NotResumableException("the service that came back cannot resume the negotiated ACP version");
         await Task.WhenAll(sessions.Select(s => v2 ? ResumeV2Async(connection, s.Id, s.Open) : ResumeAsync(connection, s.Id, s.Open)));
+        // A refused resume removes its session but leaves the link usable.
+        int restored;
+        lock (state) restored = sessions.Count(s => live.ContainsKey(s.Id));
         if (v2)
         {
             await SettleV2SteersAsync();
             await SettleV2PromptsAsync(connection, V2Capability(answer, GorynychProtocol.CapPromptReceipt));
             if (V2Capability(answer, GorynychProtocol.MetaSessionsChanged))
                 await ToClientAsync(Notification(GorynychProtocol.MethodSessionsChanged, new JsonObject { ["change"] = "refresh" }));
-            return sessions.Count;
+            return restored;
         }
         // A prompt in flight for a session the client did not have open runs nowhere now.
         List<Upstream> orphans;
@@ -934,7 +937,7 @@ public sealed class ResumableLink
             foreach (var r in orphans) Forget(r);
         }
         foreach (var r in orphans) await AnswerAsync(r, Result(StopReason.Cancelled));
-        return sessions.Count;
+        return restored;
     }
 
     static bool V2Capability(JsonNode result, string name) =>

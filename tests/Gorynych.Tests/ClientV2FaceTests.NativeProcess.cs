@@ -230,6 +230,7 @@ public sealed partial class ClientV2FaceTests
     {
         readonly Process? process;
         readonly Task<string>? errors;
+        internal Task<string>? BridgeErrors => errors;
         internal readonly JsonRpcConnection Rpc;
         internal readonly ConcurrentQueue<(string Address, JsonObject Update)> Routed = new();
         internal IEnumerable<JsonObject> Rows => Routed.Select(r => r.Update);

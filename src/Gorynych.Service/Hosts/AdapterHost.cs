@@ -1443,6 +1443,25 @@ public sealed class AdapterHost
                                     reply = NativeHostRead.NewBoundary(ingress, connection.Lost.Token);
                         }
                         else if (beforeNew) reply = NativeHostRead.NewBoundary(ingress);
+                        else if (read.ContainsKey("retakeBackground"))
+                        {
+                            if (read.Count == 2 && read["retakeBackground"] is JsonValue bg &&
+                                bg.TryGetValue<bool>(out var requestedWork) && requestedWork &&
+                                connection.ReturnedBackground is { } previous && previous.Root == root)
+                                reply = NativeHostRead.RetakeReply(ingress, previous);
+                        }
+                        else if (read.ContainsKey("retake"))
+                        {
+                            NativeIngress.Cursor? input = null;
+                            lock (state)
+                                if (current == connection && !connection.IsLost && read.Count == 3 &&
+                                    read["turn"] is JsonValue t && t.TryGetValue<long>(out var turn) &&
+                                    forwarded.TryGetValue(turn, out var f) && f.ExpectsTerminal &&
+                                    f.SessionId == root && f.PromptId is { Length: > 0 } idOfPrompt &&
+                                    Text(read["retake"]) == idOfPrompt && f.Connection.IsLost)
+                                    input = f.NativeInput;
+                            if (input is { } previous) reply = NativeHostRead.RetakeReply(ingress, previous);
+                        }
                         else if (read.ContainsKey("authorizeKey") || read.ContainsKey("activateKeys"))
                             reply = NativeHostRead.KeyControl(ingress, connection.Lost.Token, root!, read);
                         else reply = NativeHostRead.Reply(ingress, root!, read, out changed);
@@ -1556,6 +1575,9 @@ public sealed class AdapterHost
                 Connection = connection, ConductorId = id.DeepClone(), Method = method, SessionId = sessionId, IdleAdmission = idleAdmission,
                 Unload = unload,
                 ReceiptOnly = receiptOnly,
+                NativeInput = options.Ingress is not null && !receiptOnly && sessionId is not null &&
+                    method == AcpMethods.Agent.SessionPrompt && @params?["_meta"] is JsonObject inputOptions
+                    ? NativeHostRead.InputCursor(inputOptions[NativeHostRead.Key], sessionId) : null,
                 ClaudeObservationAdmission = observationAdmission,
                 ClaudeObservationEpoch = observationCapabilityEpoch ?? connection.ClaudeObservationEpoch, PeerRoute = peerRoute, PromptId = observationPrompt ?? Text(@params?["_meta"]?[GorynychProtocol.MetaPromptId]), ReportId = reportId, Capture = capture, RequireBoundCapture = requireBoundCapture,
                 NoteStatusReport = noteStatusReport, NoteAttempt = noteAttempt, NoteDigest = noteDigest,
@@ -1888,6 +1910,11 @@ public sealed class AdapterHost
             JsonObject snapshot;
             lock (state) snapshot = new JsonObject { ["sessionStates"] = SessionConfigurations(), ["sessionActivities"] = SessionActivities(),
                 ["_meta"] = new JsonObject { [GorynychProtocol.CapHostReportNote] = new JsonObject { ["failure"] = noteReceiptFailure } } };
+            // Bind a possible background retake to this connection's
+            // actual replay, before any client of the new service can open.
+            if (options.Ingress?.CompletedBoundary() is { } prior &&
+                NativeHostRead.HasBackground(snapshot["sessionActivities"]?[prior.Root]))
+                connection.ReturnedBackground = prior;
             if (!await TryWriteAsync(connection, Notification(GorynychProtocol.MethodHostState, snapshot)))
                 throw new IOException("the connection went");
             current = connection;
@@ -2098,6 +2125,7 @@ public sealed class AdapterHost
         // A delegated v2 prompt reply reports insertion or a retained ID.
         // Its lifetime says nothing about the foreground turn.
         public bool ReceiptOnly { get; init; }
+        public NativeIngress.Cursor? NativeInput { get; init; }
         public bool ExpectsTerminal => Method == AcpMethods.Agent.SessionPrompt && !ReceiptOnly;
         public string? SessionId { get; init; }
         public string? PromptId { get; init; }
@@ -2156,6 +2184,7 @@ public sealed class AdapterHost
         public long NextAsk;
         public bool AcceptsIdle;
         public bool WantsShadow;
+        public NativeIngress.Cursor? ReturnedBackground;
         public bool AcceptsClaudeObservation;
         public long ClaudeObservationEpoch;
         public bool IsLost => Lost.IsCancellationRequested;
