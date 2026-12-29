@@ -84,17 +84,10 @@ internal static partial class NativeHostRead
             changed = page.Changed;
         }
         var batch = page?.Batch ?? ingress.Read(root, after);
-        var rows = new JsonArray();
-        foreach (var row in batch.Updates)
-            rows.Add((JsonNode)new JsonObject
-            {
-                ["sessionId"] = row.SessionId, ["history"] = row.History,
-                ["interval"] = row.ForegroundInterval?.ToString("D"), ["update"] = row.Update,
-            });
         var payload = new JsonObject
         {
             ["root"] = root, ["connection"] = batch.Next.Connection.ToString("D"),
-            ["position"] = batch.Next.Position, ["gap"] = batch.Gap, ["rows"] = rows,
+            ["position"] = batch.Next.Position, ["gap"] = batch.Gap, ["rows"] = EncodeRows(batch.Updates),
         };
         if (page is not null)
         {
@@ -118,6 +111,24 @@ internal static partial class NativeHostRead
         if (gap) return rows.Count == 0 ? new(next, true, []) : null;
         if (after is { } previous && (previous.Connection != connection || previous.Root != root) ||
             position - (after?.Position ?? 0) < rows.Count) return null;
+        return DecodeRows(rows, root) is { } entries ? new(next, false, entries) : null;
+    }
+
+    static JsonArray EncodeRows(IEnumerable<NativeSessionUpdate> updates)
+    {
+        var rows = new JsonArray();
+        foreach (var row in updates)
+            rows.Add((JsonNode)new JsonObject
+            {
+                ["sessionId"] = row.SessionId, ["history"] = row.History,
+                ["position"] = row.Position,
+                ["interval"] = row.ForegroundInterval?.ToString("D"), ["update"] = row.Update,
+            });
+        return rows;
+    }
+
+    static List<NativeSessionUpdate>? DecodeRows(JsonArray rows, string root)
+    {
         var updates = new List<NativeSessionUpdate>(rows.Count);
         foreach (var item in rows)
         {
@@ -131,9 +142,12 @@ internal static partial class NativeHostRead
                 if (!Guid.TryParseExact(UpdateMetadata.Text(row["interval"]), "D", out var parsed)) return null;
                 interval = parsed;
             }
+            long at = 0;
+            if (row.ContainsKey("position") && (row["position"] is not JsonValue n ||
+                !n.TryGetValue<long>(out at) || at < 0)) return null;
             updates.Add(new(id, id == root ? null : root, patch.DeepClone().AsObject())
-                { History = history, ForegroundInterval = interval });
+                { History = history, ForegroundInterval = interval, Position = at });
         }
-        return new(next, false, updates);
+        return updates;
     }
 }

@@ -4,6 +4,16 @@ This profile combines [multi-session discovery](native-multi-session.md)
 and [plain text submission](native-process-integration.md) on one hosted
 ACP v2 connection. It is an experiment with a dedicated pipe, directory
 and adapter. The ordinary service and the peer tools are outside this run.
+See the [daily pilot TODO](native-pilot-todo.md) for the switch to two
+existing sessions and the deferred migration work.
+
+## History
+
+The pilot [streams adapter replay](native-streaming.md) through a bounded
+transfer buffer. A late reader can need another full resume from the
+adapter. While the adapter is busy, a reader needs the complete opening
+to be available on the current connection. If it has left the buffer,
+the new reader must wait for a safe resume.
 
 ## Access
 
@@ -216,8 +226,9 @@ and reply. The scripted agent appends to its own disposable file.
 The recordings are read-only inputs.
 
 In the Claude pair either recording can take the new input. The long
-Codex recording lacks markers for four announced children. It must
-yield an error with no partial output. The other tab stays writable.
+Codex recording lacks markers for four announced children. The client
+receives a prefix followed by an error. It cannot submit input on that
+opening. The other tab stays writable.
 A separate control supplies four explicitly empty child histories in
 the scripted agent and checks that both tabs open. This control cannot
 establish what the missing children actually said.

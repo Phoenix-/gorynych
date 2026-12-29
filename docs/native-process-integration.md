@@ -48,15 +48,16 @@ activity snapshot and its change notifications.
 
 The selected host generation includes `--native-test-ingress`. Only its
 adapter host allocates a bounded `NativeIngress` shared with the upstream
-connection before projection. Both limits use the follow reader's existing
-65,536 row and 64 MiB budgets. The service receives private host pages and
-holds the active opening in memory. An idle session normally gets a new
-adapter replay after a restart. When a busy neighbor blocks that request,
+connection before projection. The original follow profiles keep their
+65,536-row and 64 MiB snapshot limits. The [pilot](native-streaming.md)
+uses private host pages during replay and releases delivered content.
+Its full replay can exceed both limits. An idle session normally gets
+a new adapter replay after a restart. When a busy neighbor blocks that request,
 the [pilot](native-pilot.md#reconnecting-during-an-approval) checks both
 original openings on the same host. For a pending turn or active background
 job, the surviving host can return the [original opening and its live updates](native-gui-integration.md#what-survives-a-restart)
-if every row and the accepted reply boundary are still available. Concurrent
-readers share one source. A successful response to an unkeyed prompt carries
+if every row and the accepted reply boundary are still available. A late
+pilot reader can need a new full replay. A successful response to an unkeyed prompt carries
 the ID returned by the adapter. The bridge never resends an ambiguous unkeyed
 call.
 

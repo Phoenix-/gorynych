@@ -91,6 +91,7 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
 internal readonly record struct NativeSessionUpdate(string SessionId, string? OwnerSessionId, JsonObject Update)
 {
     public bool History { get; init; }
+    internal long Position { get; init; }
     // A connection-local interval, never a durable execution ID. A gap breaks attribution.
     public Guid? ForegroundInterval { get; init; }
 }
@@ -379,8 +380,9 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     }
 
     bool RequestsNativeHistory(JsonObject parameters) => Ingress is not null && parameters["_meta"] is JsonObject options &&
-        options[Hosts.NativeHostRead.Key] is JsonValue flag &&
-        (flag.TryGetValue<bool>(out var enabled) && enabled || UpdateMetadata.Text(flag) == "follow");
+        (options[Hosts.NativeHostRead.Key] is JsonValue flag &&
+            (flag.TryGetValue<bool>(out var enabled) && enabled || UpdateMetadata.Text(flag) == "follow") ||
+            Hosts.NativeHostRead.RelayId(options[Hosts.NativeHostRead.Key]) is not null);
 
     async Task<JsonNode?> LoadAsync(UpstreamV2Session session, JsonObject parameters, JsonRpcRequest request, CancellationToken ct)
     {
@@ -388,7 +390,10 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         if (v2Steering) await FinishSteerBufferAsync(session);
         // Private load option on the test host link only. Do not send it to the agent.
         var requestStart = RequestsNativeHistory(parameters);
-        var follow = requestStart && UpdateMetadata.Text(parameters["_meta"]?[Hosts.NativeHostRead.Key]) == "follow";
+        var option = requestStart ? parameters["_meta"]?[Hosts.NativeHostRead.Key] : null;
+        var transfer = Hosts.NativeHostRead.RelayId(option);
+        var follow = transfer is not null || UpdateMetadata.Text(option) == "follow";
+        NativeIngress.Relay? relay = null;
         bool accepted = false;
         if (requestStart) parameters["_meta"]!.AsObject().Remove(Hosts.NativeHostRead.Key);
         NativeIngress.Cursor? after = null;
@@ -401,7 +406,16 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         {
             if (follow && subagents.RootOf(sessionId) is not null) throw Conductor.NativeHistoryUnavailable();
             replay = session.BeginReplay(follow);
-            acceptReplay = Ingress?.BeginReplay(sessionId, out after, follow);
+            try
+            {
+                if (transfer is { } id)
+                {
+                    relay = Ingress!.StartRelay(sessionId, id, openSessions.ContainsKey(sessionId));
+                    acceptReplay = null;
+                }
+                else acceptReplay = Ingress?.BeginReplay(sessionId, out after, follow);
+            }
+            catch { session.EndReplay(false); throw; }
             opening = openSessions.TryAdd(sessionId, 0);
         }
         if (name == "codex-acp" || Ingress is not null || ObserveNative is not null || ObserveBinding is not null || Shadow?.Current is not null)
@@ -420,8 +434,14 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 var pending = await upstream.StartRequestWithResultObserverAsync(V2.AcpMethods.Agent.SessionResume,
                     parameters, _ =>
                     {
-                        marked = replay.IsCompletedSuccessfully &&
-                            (!follow || after is { } cursor && Ingress!.SealFollowReply(cursor));
+                        marked = replay.IsCompletedSuccessfully;
+                        if (relay is not null)
+                        {
+                            Ingress!.EndRelay(relay, marked);
+                            marked &= !relay.Failed;
+                            after = relay.End;
+                        }
+                        else if (follow) marked &= after is { } cursor && Ingress!.SealFollowReply(cursor);
                         if (follow && marked) session.NativeReplayAnswered();
                     }, ct);
                 result = await pending;
@@ -445,14 +465,24 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 {
                     ["connection"] = start.Connection.ToString("D"), ["position"] = start.Position,
                 };
-                if (follow && NativePermissions) Ingress!.RememberOpening(start, response.ToJsonString());
+                if (follow && NativePermissions)
+                {
+                    if (relay is null) Ingress!.RememberOpening(start, response.ToJsonString());
+                    else if (!relay.Paged && !relay.Repeat && relay.Start is { } origin)
+                    {
+                        var saved = response.DeepClone();
+                        saved["_meta"]![Hosts.NativeHostRead.Key]!["position"] = origin.Position;
+                        Ingress!.RememberRelay(relay, saved.ToJsonString());
+                    }
+                }
             }
             accepted = true;
             return opened;
         }
         catch
         {
-            if (follow && after is { } start) Ingress!.DiscardOpening(start);
+            if (relay is not null) Ingress!.EndRelay(relay, false);
+            else if (follow && after is { } start) Ingress!.DiscardOpening(start);
             if (opening) ForgetSession(sessionId);
             throw;
         }
@@ -779,6 +809,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             }
             announcement = null;
         }
+        bool relayedHistory = false;
         var subscription = Shadow?.Current;
         if (Ingress is not null || ObserveNative is not null || ObserveBinding is not null || subscription is not null)
         {
@@ -787,8 +818,9 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 batch?.IsHistory(id, update));
             // _session/read is a separate, possibly filtered or incremental view.
             // Never mix its staged rows into the live connection checkpoint.
-            if (batch is null)
-                Ingress?.Append(new(id, observedOwner, update) { History = history, ForegroundInterval = interval });
+            if (batch is null && Ingress is { } source)
+                relayedHistory = await source.AppendAsync(new(id, observedOwner, update)
+                    { History = history, ForegroundInterval = interval });
             subscription?.Publish(new(id, observedOwner, update.DeepClone().AsObject())
             {
                 History = history, ForegroundInterval = interval,
@@ -808,7 +840,9 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         // The native subscription owns this child through its root. A
         // down-converted copy with only the child's address would look like
         // a separate session to the conductor and create a second journal.
-        if (owner is not null && batch is null &&
+        // A streamed native opening already has its own ordered reader.
+        // Projecting its history to v1 would build a second tool transcript.
+        if (relayedHistory || owner is not null && batch is null &&
             sessions.TryGetValue(owner, out var direct) && direct.NativeFollow)
         {
             session.ObserveBoundary(update);

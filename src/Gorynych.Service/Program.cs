@@ -85,13 +85,19 @@ switch (line.Command)
     case "acp":
         var bridgeOptions = ServiceSettings.FromCommandLine(line);
         var launch = bridgeOptions.Arguments("--pipe");
-        try { NativeProcessExperiment.Read(line, bridgeOptions)?.ForwardToService(launch); }
+        NativeProcessExperiment? bridgeExperiment;
+        try
+        {
+            bridgeExperiment = NativeProcessExperiment.Read(line, bridgeOptions);
+            bridgeExperiment?.ForwardToService(launch);
+        }
         catch (UsageException e)
         {
             Console.Error.WriteLine($"gorynych acp: {e.Message}");
             return CommandLine.UsageExitCode;
         }
-        return await AcpBridge.RunAsync(line.Value("--agent")!, bridgeOptions.Pipe ?? GorynychProtocol.DefaultPipeName, launch);
+        return await AcpBridge.RunAsync(line.Value("--agent")!, bridgeOptions.Pipe ?? GorynychProtocol.DefaultPipeName,
+            launch, streamReplay: bridgeExperiment?.Discovery?.Pilot == true);
     // The Windows logon task that starts the service in this user's session (docs/external-clients.md).
     case "task":
         return TaskCommand(line);

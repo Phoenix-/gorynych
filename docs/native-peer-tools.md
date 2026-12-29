@@ -5,7 +5,8 @@ Two new sessions each have a separate service, host and adapter. The
 coordinator runs in the test client with a SQLite mailbox and report store
 in its own directory. The two services run in the isolated `new` profile
 with built-in peers and channels disabled. The interactive pilot keeps its
-existing admission rules.
+existing admission rules. The [daily pilot TODO](native-pilot-todo.md)
+tracks extending this test to two existing interactive sessions.
 
 ## Boundaries
 

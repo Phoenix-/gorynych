@@ -111,7 +111,14 @@ public sealed partial class ClientV2FaceTests
             await Task.WhenAll(first, direct.Resume(tree.Root, ct));
             await LinkHarness.Until(() => tree.Current(direct), "child state", 15000).WaitAsync(ct);
             Assert.IsTrue(direct.Routed.All(r => tree.Addresses.Contains(r.Address)));
-            if (history.Incomplete) Assert.IsEmpty(ordinary.Routed);
+            int prefix = 0;
+            if (history.Incomplete && treeWriter is not null)
+            {
+                prefix = history.CheckFailedPrefix(ordinary);
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(ordinary, history.Root, ct));
+                Assert.IsEmpty(lab.Calls("session/prompt"));
+            }
+            else if (history.Incomplete) Assert.IsEmpty(ordinary.Routed);
             else Assert.IsTrue(ordinary.Routed.All(r => history.Addresses.Contains(r.Address)));
 
             await ordinary.Resume(tree.Root, ct);
@@ -120,7 +127,7 @@ public sealed partial class ClientV2FaceTests
             {
                 await LinkHarness.Until(() => tree.Current(reader) && (history.Incomplete || history.Current(reader)),
                     "independent replay tails", 15000).WaitAsync(ct);
-                Assert.IsTrue(reader.Routed.All(r => tree.Addresses.Contains(r.Address) ||
+                Assert.IsTrue(reader.Routed.Skip(reader == ordinary ? prefix : 0).All(r => tree.Addresses.Contains(r.Address) ||
                     !history.Incomplete && history.Addresses.Contains(r.Address)));
                 tree.Check(reader, name, reader == ordinary);
                 if (!history.Incomplete) history.Check(reader, name, reader == ordinary);
@@ -156,8 +163,11 @@ public sealed partial class ClientV2FaceTests
         await lab.StopAsync(false);
         lab.CheckDisk([.. history.Sentinels(), .. tree.Sentinels(), PilotText]);
         var opens = lab.Calls("session/resume");
-        CollectionAssert.AreEquivalent(new[] { history.Root, tree.Root },
-            opens.Select(c => (string)c["params"]!["sessionId"]!).ToArray());
+        // Only the small child tree fits the pilot's shared prefix. A
+        // second reader of the large root needs a new adapter replay.
+        string[] wanted = treeWriter is not null && !history.Incomplete
+            ? [history.Root, tree.Root, history.Root] : [history.Root, tree.Root];
+        CollectionAssert.AreEquivalent(wanted, opens.Select(c => (string)c["params"]!["sessionId"]!).ToArray());
         Assert.AreEqual(1, opens.Select(c => (int)c["pid"]!).Distinct().Count());
         if (treeWriter is null) Assert.IsEmpty(lab.Calls("session/prompt"));
         else Assert.AreEqual(primary.Root, (string?)lab.Calls("session/prompt").Single()["params"]?["sessionId"]);
@@ -240,6 +250,21 @@ public sealed partial class ClientV2FaceTests
         internal string[] Sentinels() => expected.Values.SelectMany(rows => rows)
             .SelectMany(row => new[] { (string?)row["messageId"], (string?)row["toolCallId"] })
             .OfType<string>().Where(id => id.Length > 10).Distinct(StringComparer.Ordinal).ToArray();
+
+        internal int CheckFailedPrefix(ProcessReader reader)
+        {
+            // The scripted export has no end for its children. The pilot
+            // can have forwarded a strict prefix, never a successful open.
+            var rows = reader.Routed.ToArray();
+            Assert.IsTrue(rows.Length > 0 && rows.Length < expected[Root].Count);
+            for (int i = 0; i < rows.Length; i++)
+            {
+                Assert.AreEqual(Root, rows[i].Address);
+                Assert.IsFalse(Marker(rows[i].Update));
+                Assert.IsTrue(JsonNode.DeepEquals(expected[Root][i], rows[i].Update), $"Different prefix patch at {i}.");
+            }
+            return rows.Length;
+        }
 
         internal void Check(ProcessReader reader, string name, bool bridge)
         {

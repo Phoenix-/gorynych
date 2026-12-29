@@ -51,6 +51,10 @@ internal sealed partial class NativeTranscript
         UpdateMetadata.Text(row[field]) is { } id && !string.IsNullOrWhiteSpace(id)
             ? id : throw Conductor.NativeHistoryUnavailable();
 
+    // The pilot forwards the adapter's own patches. The endpoints own
+    // entity assembly, including which prior content a chunk extends.
+    // Indexing every message here would recreate a growing transcript.
+    // The older snapshot probes still validate whole entity sequences.
     readonly HashSet<(string, Entity)> initialized = [];
     readonly HashSet<(string, string)> terminals = [];
     readonly Dictionary<(string Session, string Id), (string? Sender, string? Recipient)> participants = [];
@@ -85,7 +89,7 @@ internal sealed partial class NativeTranscript
                 CheckParticipants(session, entity.Id, row);
                 break;
             case "terminal_update" when includeWork:
-                terminals.Add((session, entity.Id));
+                if (!streaming) terminals.Add((session, entity.Id));
                 break;
             default:
                 throw Conductor.NativeHistoryUnavailable();
@@ -93,7 +97,7 @@ internal sealed partial class NativeTranscript
 
         if (kind != entity.Kind)
         {
-            if (history && !initialized.Contains((session, entity)) || !(entity.Kind switch
+            if (history && !streaming && !initialized.Contains((session, entity)) || !(entity.Kind switch
                 {
                     "terminal_update" => UpdateMetadata.Text(row["data"]) is not null,
                     "tool_call_update" => ToolContent(session, row["content"]),
@@ -115,7 +119,7 @@ internal sealed partial class NativeTranscript
                 _ => value is JsonArray blocks && blocks.All(Block),
             }))
             throw Conductor.NativeHistoryUnavailable();
-        if (history) initialized.Add((session, entity));
+        if (history && !streaming) initialized.Add((session, entity));
     }
 
     bool Block(JsonNode? block) => block is JsonObject obj && UpdateMetadata.Text(obj["type"]) switch
@@ -128,7 +132,7 @@ internal sealed partial class NativeTranscript
 
     bool ToolContent(string session, JsonNode? item) => item is JsonObject obj && UpdateMetadata.Text(obj["type"]) switch
     {
-        "terminal" => terminals.Contains((session, RequiredId(obj, "terminalId"))),
+        "terminal" => terminals.Contains((session, RequiredId(obj, "terminalId"))) || streaming,
         "session" => parents.GetValueOrDefault(RequiredId(obj, "sessionId")) == session,
         "content" => Block(obj["content"]),
         "diff" => obj["changes"] is JsonArray,
@@ -145,7 +149,7 @@ internal sealed partial class NativeTranscript
         if (sender is not null && recipient is not null &&
             (sender == recipient || session != sender && session != recipient))
             throw Conductor.NativeHistoryUnavailable();
-        participants[(session, id)] = (sender, recipient);
+        if (!streaming) participants[(session, id)] = (sender, recipient);
 
         string? Participant(string field, string? earlier)
         {

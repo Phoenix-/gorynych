@@ -21,7 +21,8 @@ namespace Gorynych.Service;
 public static class AcpBridge
 {
     /// <param name="serviceArgs">Arguments for the service if the bridge has to start it.</param>
-    public static async Task<int> RunAsync(string agent, string pipe, IReadOnlyList<string> serviceArgs)
+    public static async Task<int> RunAsync(string agent, string pipe, IReadOnlyList<string> serviceArgs,
+        bool streamReplay = false)
     {
         NamedPipeClientStream service;
         try
@@ -60,7 +61,7 @@ public static class AcpBridge
             {
                 throw new ResumableLink.StartupException(e.Message, CommandLine.UsageExitCode);
             }
-        }, LinkOptions(agent));
+        }, LinkOptions(agent, streamReplay));
         return await link.RunAsync((service, service));
     }
 
@@ -68,8 +69,9 @@ public static class AcpBridge
     /// The bridge's link: it scopes the client's <c>initialize</c> to its agent, says on stderr what
     /// happens to the connection, and gives up when no service is back within 60 seconds.
     /// </summary>
-    internal static ResumableLinkOptions LinkOptions(string agent) => new()
+    internal static ResumableLinkOptions LinkOptions(string agent, bool streamReplay = false) => new()
     {
+        CountV2ReplayProgress = streamReplay,
         Log = m => Console.Error.WriteLine($"gorynych acp: {m}"),
         InitializeMeta = new JsonObject { [GorynychProtocol.MetaAgent] = agent },
     };

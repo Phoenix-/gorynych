@@ -1,0 +1,194 @@
+using System.Text;
+using System.Text.Json.Nodes;
+using System.Threading.Channels;
+using Gorynych.Acp.Hosting;
+
+namespace Gorynych.Service;
+
+internal sealed partial class NativeIngress
+{
+    // Private to a single session/load and its requesting host connection.
+    // The adapter reader hands off pages while the request is still in flight.
+    // No disk, transcript-length counter, or lock held while waiting for space.
+    internal sealed record RelayPage(List<NativeSessionUpdate> Rows, Cursor? End = null);
+
+    internal sealed class Relay(string root, Guid id, CancellationToken owner, bool repeat)
+    {
+        internal readonly string Root = root;
+        internal readonly Guid Id = id;
+        internal readonly CancellationToken Owner = owner;
+        internal readonly bool Repeat = repeat;
+        internal Cursor? Start, End;
+        internal bool Failed, Released;
+        internal CancellationTokenRegistration Disconnect;
+        internal bool Reading;
+        internal long Page;
+        internal readonly Channel<RelayPage> Pages = Channel.CreateBounded<RelayPage>(
+            new BoundedChannelOptions(2) { SingleReader = true, AllowSynchronousContinuations = false });
+        internal List<NativeSessionUpdate> Rows = [];
+        internal long Bytes;
+        internal bool Paged;
+
+        internal void Fail()
+        {
+            Failed = true;
+            Rows = [];
+            Pages.Writer.TryComplete();
+        }
+    }
+
+    readonly Dictionary<string, Relay> relays = new(StringComparer.Ordinal);
+
+    internal Guid? ReserveRelay(string root, Guid id, CancellationToken owner, bool repeat)
+    {
+        lock (gate)
+        {
+            if (id == Guid.Empty || owner.IsCancellationRequested || relays.Count >= NativeDiscovery.Limit ||
+                relays.ContainsKey(root) || repeat && !follows.ContainsKey(root)) return null;
+            var relay = new Relay(root, id, owner, repeat);
+            relays.Add(root, relay);
+            relay.Disconnect = owner.Register(() => ReleaseRelay(root, owner, relay.Id));
+            return owner.IsCancellationRequested ? null : relay.Id;
+        }
+    }
+
+    internal void ReleaseRelay(string root, CancellationToken owner, Guid id)
+    {
+        lock (gate)
+        {
+            if (!relays.TryGetValue(root, out var relay) || relay.Owner != owner || relay.Id != id) return;
+            relay.Disconnect.Unregister();
+            relay.Released = true;
+            // Keep swallowing a cancelled repeat's history until its ordered
+            // reply. Never leak a replay into an existing reader's live feed.
+            if (relay.Start is null || relay.End is not null) relays.Remove(root);
+            if (relay.End is null) relay.Fail();
+        }
+    }
+
+    internal Relay StartRelay(string root, Guid id, bool active)
+    {
+        lock (gate)
+        {
+            if (!relays.TryGetValue(root, out var relay) || relay.Id != id || relay.Failed ||
+                relay.Start is not null || relay.Owner.IsCancellationRequested || relay.Repeat && !active)
+                throw Conductor.NativeHistoryUnavailable();
+            if (!relay.Repeat)
+            {
+                if (Retain(new(root, null, new()), null) is null || follows.Count >= NativeDiscovery.Limit)
+                    throw Conductor.NativeHistoryUnavailable();
+                follows[root] = new(new(connection, root, position), null);
+            }
+            relay.Start = new(connection, root, position);
+            return relay;
+        }
+    }
+
+    internal void EndRelay(Relay relay, bool success)
+    {
+        lock (gate)
+        {
+            if (relays.GetValueOrDefault(relay.Root) != relay || relay.End is not null) return;
+            if (!success || relay.Failed || relay.Owner.IsCancellationRequested || relay.Start is null ||
+                !follows.ContainsKey(relay.Root))
+                relay.Fail();
+            relay.End = new(connection, relay.Root, position);
+            relay.Pages.Writer.TryComplete();
+            if (relay.Released) relays.Remove(relay.Root);
+        }
+    }
+
+    // Only a short opening still in the live ring can be taken over
+    // without asking the adapter. This optimization never gates admission.
+    internal void RememberRelay(Relay relay, string answer)
+    {
+        if (relay.Repeat || !FitsOpening(answer)) return;
+        lock (gate)
+            if (!relay.Failed && !relay.Paged && relay.Start is { } start && relay.End is { } end &&
+                start.Position > position - retained.Count && follows.TryGetValue(start.Root, out var state))
+                state.Completed = new(start, end.Position, answer);
+    }
+
+    internal ValueTask<bool> AppendAsync(NativeSessionUpdate update)
+    {
+        Relay relay;
+        RelayPage page;
+        bool history;
+        var root = update.OwnerSessionId ?? update.SessionId;
+        lock (gate)
+        {
+            if (relays.GetValueOrDefault(root) is not { Start: not null, End: null } current)
+            {
+                Append(update);
+                return ValueTask.FromResult(false);
+            }
+            relay = current;
+            history = update.History || UpdateMetadata.Text(update.Update["sessionUpdate"]) == "replay_complete";
+            // Current state after a marker is live for existing readers too.
+            // A second resume must never replay history to the first reader.
+            if (!history) Append(update);
+            if (relay.Failed) return ValueTask.FromResult(history);
+            var row = update.Update.DeepClone().AsObject();
+            var size = Encoding.UTF8.GetByteCount(row.ToJsonString()) + (long)Encoding.UTF8.GetByteCount(update.SessionId)
+                + Encoding.UTF8.GetByteCount(update.OwnerSessionId ?? "");
+            relay.Bytes += size;
+            relay.Rows.Add(update with { Update = row });
+            // The final indivisible notification may take the page over
+            // budget. The optional retake ring cannot limit a replay.
+            bool fits = relay.Rows.Count < PageRows && relay.Bytes < PageBytes && size <= maxBytes;
+            if (history && fits && !relay.Repeat && !relay.Paged) Append(update);
+            if (fits) return ValueTask.FromResult(history);
+            page = new(relay.Rows);
+            relay.Rows = [];
+            relay.Bytes = 0;
+            relay.Paged = true;
+        }
+        if (relay.Pages.Writer.TryWrite(page)) return ValueTask.FromResult(history);
+        return WaitForSpaceAsync(relay, page, history);
+    }
+
+    async ValueTask<bool> WaitForSpaceAsync(Relay relay, RelayPage page, bool history)
+    {
+        try
+        {
+            // One page can take minutes on an active, slow client. Its
+            // writer enforces a timeout per notification. Loss of either
+            // connection or an explicit release wakes this waiter.
+            await relay.Pages.Writer.WriteAsync(page, relay.Owner);
+        }
+        catch (Exception ex) when (ex is ChannelClosedException or OperationCanceledException)
+        {
+            lock (gate) relay.Fail();
+        }
+        return history;
+    }
+
+    internal async Task<RelayPage?> NextRelayPageAsync(string root, CancellationToken owner, Guid id, long index)
+    {
+        Relay relay;
+        lock (gate)
+        {
+            if (relays.GetValueOrDefault(root) is not { } found || found.Owner != owner || found.Id != id ||
+                found.Page != index || found.Reading || found.Failed || owner.IsCancellationRequested) return null;
+            relay = found;
+            relay.Reading = true;
+        }
+        try
+        {
+            var ready = await relay.Pages.Reader.WaitToReadAsync(owner);
+            lock (gate)
+            {
+                if (relay.Failed || relay.Released || relay.Page != index || relay.Start is null) return null;
+                if (ready && relay.Pages.Reader.TryRead(out var page))
+                {
+                    relay.Page++;
+                    return page;
+                }
+                if (relay.End is not { } end) return null;
+                relay.Page = -1;
+                return new(relay.Rows, end);
+            }
+        }
+        finally { lock (gate) relay.Reading = false; }
+    }
+}

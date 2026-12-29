@@ -1438,6 +1438,11 @@ public sealed partial class AdapterHost
                     meta[NativeHostRead.Key] is JsonObject read)
                 {
                     var root = Text(read["root"]);
+                    if (root is { Length: > 0 } && read.ContainsKey("relay") && options.Ingress is { } relayIngress)
+                    {
+                        _ = AnswerRelayAsync(connection, id, relayIngress, root, read);
+                        return;
+                    }
                     var revoke = read.Count == 1 ? NativeHostRead.Id(read["revokeKeys"]) : null;
                     var keys = read.Count == 2 && read["promptKeys"] is JsonValue flag &&
                         flag.TryGetValue<bool>(out var askKeys) && askKeys;
@@ -1617,7 +1622,8 @@ public sealed partial class AdapterHost
                 ViewerClose = viewerClose,
                 FollowWorkspace = options.Ingress is not null &&
                     method is AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume &&
-                    @params?["_meta"] is JsonObject follow && Text(follow[NativeHostRead.Key]) == "follow" &&
+                    @params?["_meta"] is JsonObject follow &&
+                    (Text(follow[NativeHostRead.Key]) == "follow" || NativeHostRead.RelayId(follow[NativeHostRead.Key]) is not null) &&
                     Text(@params["cwd"]) is { } cwd && Path.IsPathFullyQualified(cwd) ? cwd : null,
                 NativeInput = options.Ingress is not null && !receiptOnly && sessionId is not null &&
                     method == AcpMethods.Agent.SessionPrompt && @params?["_meta"] is JsonObject inputOptions

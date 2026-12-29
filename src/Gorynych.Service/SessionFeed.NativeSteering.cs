@@ -9,7 +9,7 @@ internal sealed partial class SessionFeed
     {
         lock (clientsGate)
         {
-            if (native is not { GuardsInput: true, InputRetired: false } stream || NativeViewOnly ||
+            if (native is not { GuardsInput: true, InputRetired: false } stream || Relaying || NativeViewOnly ||
                 ActiveNativeReader(client) != reader) throw Conductor.NativeHistoryUnavailable();
             if (stream.Idle && !stream.UncertainInput) return null;
             return stream.SteerInterval ?? throw AcpSteering.Refused("turnNotSteerable", "No steerable foreground turn.");
@@ -81,7 +81,7 @@ internal sealed partial class SessionFeed
     {
         lock (clientsGate)
         {
-            if (native is not { GuardsInput: true, InputRetired: false } stream || NativeViewOnly ||
+            if (native is not { GuardsInput: true, InputRetired: false } stream || Relaying || NativeViewOnly ||
                 ActiveNativeReader(client) != reader || stream.SteerInterval != interval) return null;
             var attempt = new NativeSteer(stream, text);
             stream.SteeringInputs.Add(attempt);
@@ -103,7 +103,9 @@ internal sealed partial class SessionFeed
             lock (clientsGate)
             {
                 if (native is not { } stream || ActiveNativeReader(client) != reader) return false;
-                if (attempt.Confirmed(id) is { } inserted)
+                // A partial page can contain an apparent last chunk. Wait
+                // for the pull's final page before confirming its contents.
+                if (stream.GuardsInput && attempt.Confirmed(id) is { } inserted)
                 {
                     if (inserted)
                         foreach (var other in stream.SteeringInputs) other.Consumed(id);
