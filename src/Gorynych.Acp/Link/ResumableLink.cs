@@ -27,8 +27,8 @@ public sealed class ResumableLinkOptions
     /// <summary>How long one request of the handshake (<c>initialize</c>, a <c>session/resume</c>) may take.</summary>
     public TimeSpan HandshakeTimeout { get; init; } = TimeSpan.FromSeconds(60);
 
-    /// <summary>During an internal v2 resume, apply the handshake timeout to
-    /// silence on that replay instead of its full duration.</summary>
+    /// <summary>Apply the handshake timeout to silence across the v2
+    /// replays that share a single reconnecting connection.</summary>
     public bool CountV2ReplayProgress { get; init; }
 
     public TimeProvider Time { get; init; } = TimeProvider.System;
@@ -609,8 +609,7 @@ public sealed class ResumableLink
                 v2 = acceptedV2;
                 var replayRoot = resuming.Contains(sessionId) ? sessionId : v2ReplayChildren.GetValueOrDefault(sessionId);
                 internalReplay = v2 && replayRoot is not null;
-                if (internalReplay && connection.Replays.TryGetValue(replayRoot!, out var read) &&
-                    !read.Completed.Contains(sessionId))
+                if (internalReplay && connection.Replay is { } read && !read.Completed.Contains(sessionId))
                 {
                     read.Last = options.Time.GetTimestamp();
                     if (kind == "replay_complete") read.Completed.Add(sessionId);
@@ -1004,11 +1003,14 @@ public sealed class ResumableLink
     {
         open["sessionId"] = sessionId;
         open["replayFrom"] = new JsonObject { ["type"] = "start" };
-        var read = options.CountV2ReplayProgress ? new ReplayProgress(options.Time.GetTimestamp()) : null;
+        ReplayProgress? read = null;
         lock (state)
         {
             resuming.Add(sessionId);
-            if (read is not null) connection.Replays.Add(sessionId, read);
+            // The adapter can serve several open tabs sequentially. A long
+            // replay at the front of the pipe must not time out the others.
+            if (options.CountV2ReplayProgress)
+                read = connection.Replay ??= new(options.Time.GetTimestamp());
         }
         try { await RequestAsync(connection, AcpMethods.Agent.SessionResume, open, read); }
         catch (JsonRpcException e)
@@ -1022,7 +1024,7 @@ public sealed class ResumableLink
             lock (state)
             {
                 resuming.Remove(sessionId);
-                connection.Replays.Remove(sessionId);
+                if (resuming.Count == 0) connection.Replay = null;
                 foreach (var child in v2ReplayChildren.Where(pair => pair.Value == sessionId).Select(pair => pair.Key).ToArray())
                     v2ReplayChildren.Remove(child);
             }
@@ -1314,10 +1316,15 @@ public sealed class ResumableLink
                     replay is null ? TimeProvider.System : options.Time, stopping.Token);
                 break;
             }
-            catch (TimeoutException) when (replay is not null && !waiting.Task.IsCompleted)
+            catch (TimeoutException) when (replay is not null)
             {
-                // Activity on a different tab or an already completed
-                // address cannot keep a stalled replay alive.
+                // A reply may have reached the reader after the timer fired
+                // but before this continuation ran.
+                if (waiting.Task.IsCompleted)
+                {
+                    answer = await waiting.Task;
+                    break;
+                }
                 lock (state) remaining = options.HandshakeTimeout - options.Time.GetElapsedTime(replay.Last);
                 if (remaining <= TimeSpan.Zero) throw;
             }
@@ -1551,8 +1558,9 @@ public sealed class ResumableLink
         public SemaphoreSlim WriteGate { get; } = new(1, 1);
         public CancellationTokenSource Lost { get; } = new();
         public ConcurrentDictionary<string, TaskCompletionSource<JsonObject>> Internal { get; } = new(StringComparer.Ordinal);
-        // One entry per recovering root on this connection, under state.
-        public readonly Dictionary<string, ReplayProgress> Replays = new(StringComparer.Ordinal);
+        // One clock for the ordered handshake, only while recovering.
+        // Unrelated traffic and rows after an address's marker don't count.
+        public ReplayProgress? Replay; // under state
         public int Failed;
 
         /// <summary>The restarts this connection's service called off (<c>_gorynych/restart_aborted</c>). Under <c>state</c>.</summary>

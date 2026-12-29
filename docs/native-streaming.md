@@ -46,10 +46,12 @@ apply to native subagents. Each announced address needs its own
    ownership, a changed route or a gap fail the opening. The client can
    retry from the beginning. A disconnect releases blocked page writers.
 5. The deadline for a downstream write applies per notification.
-   During automatic reattachment the pilot bridge measures inactivity on
-   the replaying root and its unfinished children. Traffic from another
-   tab cannot hide a stall. There is no deadline for a complete history
-   while those notifications keep arriving.
+   During automatic reattachment the pilot bridge measures 60 seconds
+   of inactivity across the tabs recovering on one ordered connection.
+   The adapter can serve several resumes one at a time. Progress on the
+   first history or an unfinished child keeps a queued tab alive. Traffic
+   on unrelated sessions and updates after an address's replay marker
+   cannot mask a stall. There is no total deadline for a progressing replay.
 
 ## Joining and reconnecting
 
@@ -116,6 +118,14 @@ byte in a test counter for each 128 complete writes to stdout. The test
 waits until the counter is stable for a second, checks that the source
 has more rows to send, then resumes reading. It checks every message,
 the marker, the second open and the subsequent live turn.
+
+Set `GORYNYCH_TEST_STREAM_RECONNECT_SLOW=1` for
+`NativeProcessStreamsBothTabsAcrossOneBridgeRestart` to hold each of the
+first 600 messages on the returning bridge for 120 ms. The two tabs share
+one host. Their histories have matching message IDs and different text.
+The second tab must wait more than a minute and then finish on the same
+connection. The test checks both sequences, one visible marker per tab
+and zero input or cancel requests.
 
 ## Measurements on Windows
 

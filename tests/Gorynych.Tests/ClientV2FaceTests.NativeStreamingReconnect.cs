@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
 using Gorynych.Acp.Link;
 using Gorynych.Service;
 
@@ -84,6 +85,125 @@ public sealed partial class ClientV2FaceTests
         {
             start.TrySetResult();
             finish.TrySetResult();
+        }
+    }
+
+    [TestMethod]
+    [DataRow("first", true)]
+    [DataRow("child", true)]
+    [DataRow("after-marker", false)]
+    [DataRow("unrelated", false)]
+    public async Task NativeStreamingReattachesTwoTabsOnOneOrderedConnection(string source, bool restores)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        var clock = new ManualTime();
+        var original = new DuplexLink();
+        var returning = new DuplexLink();
+        var editor = new DuplexLink();
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var marked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var update = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int resumes = 0, connections = 0;
+        JsonRpcConnection Serve(DuplexLink link)
+        {
+            var service = new JsonRpcConnection(link.AgentEnd.Input, link.AgentEnd.Output, "two tab test");
+            service.RequestHandler = async (request, token) =>
+            {
+                if (request.Method == "initialize") return JsonNode.Parse(
+                    """{"protocolVersion":2,"capabilities":{"session":{}}}""");
+                if (request.Method != "session/resume") throw new InvalidOperationException();
+                var root = (string)request.Params!["sessionId"]!;
+                if (link == returning)
+                {
+                    Interlocked.Increment(ref resumes);
+                    await finish.Task.WaitAsync(token);
+                }
+                if (link == original || root != "first" || source != "child")
+                    await End(service, root);
+                await Send(service, root, new JsonObject
+                {
+                    ["sessionUpdate"] = "state_update", ["state"] = "idle", ["background"] = new JsonArray(),
+                });
+                return new JsonObject();
+            };
+            service.Start();
+            return service;
+        }
+
+        Task Send(JsonRpcConnection service, string root, JsonObject row) =>
+            service.SendNotificationAsync("session/update", new JsonObject { ["sessionId"] = root, ["update"] = row });
+        Task End(JsonRpcConnection service, string root) =>
+            Send(service, root, new JsonObject { ["sessionUpdate"] = "replay_complete" });
+
+        await using var old = Serve(original);
+        await using var next = Serve(returning);
+        var link = new ResumableLink(editor.AgentEnd.Input, editor.AgentEnd.Output, _ =>
+        {
+            if (Interlocked.Increment(ref connections) == 1) return Task.FromResult(returning.ClientEnd);
+            connected.TrySetResult(false);
+            throw new IOException("unexpected additional connection");
+        }, new ResumableLinkOptions
+        {
+            Time = clock, HandshakeTimeout = TimeSpan.FromSeconds(60), CountV2ReplayProgress = true,
+            RetryDelays = [TimeSpan.FromMilliseconds(10)],
+            Log = text =>
+            {
+                if (text.StartsWith("connected again; 2 sessions", StringComparison.Ordinal))
+                    connected.TrySetResult(true);
+            },
+        });
+        var running = link.RunAsync(original.ClientEnd);
+        await using var client = new JsonRpcConnection(editor.ClientEnd.Input, editor.ClientEnd.Output, "editor")
+        {
+            NotificationHandler = (_, p) =>
+            {
+                if ((string?)p?["update"]?["title"] == "marked") marked.TrySetResult();
+                if ((string?)p?["update"]?["messageId"] == "progress") update.TrySetResult();
+                return Task.CompletedTask;
+            },
+        };
+        client.Start();
+        try
+        {
+            await client.SendRequestAsync("initialize", new JsonObject { ["protocolVersion"] = 2 }, ct);
+            foreach (var root in new[] { "first", "second" })
+                await client.SendRequestAsync("session/resume", NativeHistoryCase.Request(root), ct);
+            await old.DisposeAsync();
+            await LinkHarness.Until(() => Volatile.Read(ref resumes) == 2 && clock.Waiting == 2,
+                "both tabs are waiting for one ordered source").WaitAsync(ct);
+
+            if (source == "child")
+                await Send(next, "first", new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = "child" });
+            if (source is "child" or "after-marker")
+            {
+                await End(next, "first");
+                await Send(next, "first", new JsonObject { ["sessionUpdate"] = "session_info_update", ["title"] = "marked" });
+                await marked.Task.WaitAsync(ct);
+            }
+            clock.Advance(TimeSpan.FromSeconds(40));
+            await Send(next, source == "after-marker" ? "first" : source, new JsonObject
+            {
+                ["sessionUpdate"] = "agent_message", ["messageId"] = "progress", ["content"] = new JsonArray(),
+            });
+            await update.Task.WaitAsync(ct);
+            clock.Advance(TimeSpan.FromSeconds(40));
+            if (restores)
+            {
+                await LinkHarness.Until(() => clock.WaitingFor(TimeSpan.FromSeconds(20)) != 0,
+                    "progress while the second tab is queued").WaitAsync(ct);
+                if (source == "child") await End(next, "child");
+                finish.TrySetResult();
+            }
+            Assert.AreEqual(restores, await connected.Task.WaitAsync(ct));
+            Assert.AreEqual(2, resumes);
+        }
+        finally
+        {
+            finish.TrySetResult();
+            await client.DisposeAsync();
+            await running.WaitAsync(ct);
         }
     }
 }
