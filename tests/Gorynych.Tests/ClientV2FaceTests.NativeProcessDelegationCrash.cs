@@ -5,6 +5,8 @@ namespace Gorynych.Tests;
 public sealed partial class ClientV2FaceTests
 {
     [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", "publish")]
+    [DataRow("claude-acp", "publish")]
     [DataRow("codex-acp", "transfer")]
     [DataRow("claude-acp", "transfer")]
     [DataRow("codex-acp", "start")]
@@ -15,6 +17,10 @@ public sealed partial class ClientV2FaceTests
     [DataRow("claude-acp", "observe")]
     [DataRow("codex-acp", "done")]
     [DataRow("claude-acp", "done")]
+    [DataRow("codex-acp", "receipt")]
+    [DataRow("claude-acp", "receipt")]
+    [DataRow("codex-acp", "release")]
+    [DataRow("claude-acp", "release")]
     public async Task NativeProcessDelegationRestartsWithoutReissuingAnAttempt(string name, string cut)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
@@ -27,9 +33,11 @@ public sealed partial class ClientV2FaceTests
         var db = TestDirs.StoragePath(Path.Combine(dir, "mailbox.json"));
         var resultDir = Path.Combine(dir, "results");
         var body = "worker task " + Guid.NewGuid().ToString("N");
-        var sent = cut is "reply" or "observe" or "done";
+        var unstarted = cut is "publish" or "transfer";
+        var sent = !unstarted && cut != "start";
         var unknown = cut is "start" or "reply";
-        var recorded = cut is "observe" or "done";
+        var recorded = sent && !unknown;
+        var settled = cut is "receipt" or "release";
         var initial = new NativeAssignmentClient(new MailboxStore(db),
             new ReportStore(resultDir, sqliteDatabase: db), pair);
         initial.Delegate(pair.Sender, "work", body);
@@ -59,25 +67,40 @@ public sealed partial class ClientV2FaceTests
         Assert.IsTrue((bool)task["delivered"]!);
         Assert.AreEqual("input-2", (string?)task["acpSubmission"]!["messageId"]);
         var report = reports.List(pair.Sender.Participant).Items.Single();
-        Assert.AreEqual("pending", report.Status);
-        Assert.AreEqual(cut != "transfer", report.DispositionReason == ReportStore.AcpNoticeForTests);
-        Assert.AreEqual("explicit fixture result", reports.Read(report.ReportId, pair.Sender.Participant).Text);
+        Assert.AreEqual(cut == "release" ? "retained" : "pending", report.Status);
+        Assert.AreEqual(!unstarted, report.DispositionReason == ReportStore.AcpNoticeForTests);
+        Assert.AreEqual(report.ReportId, (string?)task["acpSubmission"]!["pendingReport"]);
+        Assert.AreEqual(settled ? report.ReportId : null, (string?)task["acpSubmission"]!["reportId"]);
+        const string result = "explicit fixture result";
+        Assert.AreEqual(result, reports.Read(report.ReportId, pair.Sender.Participant).Text);
+        Assert.AreEqual(cut != "publish", reports.GetReport(report.ReportId).ProducerAck);
+        if (cut == "publish")
+        {
+            Assert.ThrowsExactly<InvalidOperationException>(() => resumed.ReconcileNotice(attempt, report.ReportId));
+            Assert.IsEmpty(queue.Read(pair.Sender.Participant, 0, 5));
+            // Only the explicit producer can acknowledge this result.
+            Assert.ThrowsExactly<InvalidOperationException>(() =>
+                resumed.Publish(pair.Target, attempt, "input-2", "different result"));
+            Assert.AreEqual(report.ReportId, resumed.Publish(pair.Target, attempt, "input-2", result));
+            resumed.ReconcileNotice(attempt, report.ReportId);
+        }
 
         var notice = queue.Read(pair.Sender.Participant, 0, 5).Single();
         var id = (string)notice["id"]!;
         var seq = (long)notice["sequence"]!;
-        Assert.AreEqual(cut != "transfer", (bool?)notice["started"] == true);
+        Assert.AreEqual(!unstarted, (bool?)notice["started"] == true);
+        Assert.AreEqual(!unstarted && !settled ? report.ReportId : null, (string?)notice["acpSubmission"]?["pendingReport"]);
         Assert.AreEqual(recorded ? "input-2" : null, (string?)notice["acpSubmission"]?["messageId"]);
-        Assert.AreEqual(cut == "done", (bool)notice["delivered"]!);
+        Assert.AreEqual(cut == "done" || settled, (bool)notice["delivered"]!);
         resumed.ReconcileNotice(attempt, report.ReportId);
         Assert.AreEqual(seq, (long)queue.Read(pair.Sender.Participant, 0, 5).Single()["sequence"]!);
         await lab.StartAsync(PilotMode, ct);
         await using (var reader = await NativeMailboxOpening.OpenAsync(queue, back, MailMachine, lab.Pipe, ct))
         {
             Assert.AreEqual(recorded, reader.Confirm(id));
-            Assert.AreEqual(cut == "transfer", reader.ApproveNotice(resumed, report.ReportId, seq));
+            Assert.AreEqual(unstarted, reader.ApproveNotice(resumed, report.ReportId, seq));
             var retry = await reader.SubmitHeadAsync(ct);
-            if (cut == "transfer")
+            if (unstarted)
             {
                 Assert.IsNotNull(retry);
                 Assert.AreEqual(id, retry.Id);
@@ -96,6 +119,9 @@ public sealed partial class ClientV2FaceTests
         Assert.AreEqual("retained", reports.GetReport(report.ReportId).Status);
         var final = new MailboxStore(db);
         Assert.IsEmpty(final.Read(pair.Sender.Participant, 0, 5, true));
+        Assert.AreEqual(report.ReportId, (string?)final.Find("work")!["acpSubmission"]!["reportId"]);
+        Assert.IsNull(final.Find("work")!["acpSubmission"]!["pendingReport"]);
+        Assert.IsNull(final.Find(id)!["acpSubmission"]!["pendingReport"]);
         Assert.AreEqual(unknown, (bool?)final.Find(id)!["handoffUncertain"] == true);
         Assert.HasCount(unknown ? 1 : 0, final.Read(pair.Target.Participant, 0, 5, true));
         Assert.AreEqual("open", (string?)final.FindAssignment("work", pair.Sender.Participant)!["status"]);
@@ -110,6 +136,12 @@ public sealed partial class ClientV2FaceTests
         }
         Assert.IsTrue(calls.All(p => p["params"]!["idempotencyKey"] is null));
         Assert.IsEmpty(lab.Calls("session/cancel"));
+        Assert.IsEmpty(lab.Calls("session/new"));
+        Assert.IsEmpty(lab.Calls("session/steer"));
+        var opens = lab.Calls("session/resume");
+        CollectionAssert.AreEqual(new[] { sample.First, sample.Second, sample.First },
+            opens.Select(p => (string)p["params"]!["sessionId"]!).ToArray());
+        Assert.IsTrue(opens.All(p => (string?)p["params"]!["replayFrom"]!["type"] == "start"));
         lab.CheckDisk(body, report.ReportId, attempt.Key);
     }
 }

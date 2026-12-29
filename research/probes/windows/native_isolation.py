@@ -46,7 +46,7 @@ COORDINATION = {
     "NativeProcessMailboxRequiresFreshAuthorityAfterBusyOrStaleStore": 2,
     "NativeProcessDelegationReturnsOneReportAcrossRestart": 2,
     "NativeProcessDelegationRechecksParentCancellation": 4,
-    "NativeProcessDelegationRestartsWithoutReissuingAnAttempt": 10,
+    "NativeProcessDelegationRestartsWithoutReissuingAnAttempt": 16,
 }
 
 

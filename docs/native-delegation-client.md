@@ -113,7 +113,7 @@ and automatic delivery to production agents are outside these tests.
 
 ## Exiting inside the coordinator
 
-[Ten cases](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessDelegationCrash.cs)
+[Sixteen cases](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessDelegationCrash.cs)
 start a [separate coordinator](../tests/Gorynych.ReportHostProbe/NativeAssignmentInterrupt.cs)
 beside the test service, adapter host and human observer. Each uses one
 scripted adapter and two local sessions. The coordinator exits inside
@@ -123,12 +123,15 @@ and opens both stores anew. Every case has one original task input.
 
 | Coordinator exit | Parent inputs before / after restart | Recovery |
 | --- | --- | --- |
+| Report published, producer acknowledgement uncommitted | 0 / 1 | Producer confirms the same result, then authorize the first send |
 | Notice queued, transfer pending | 0 / 1 | Finish transfer and authorize the first send |
 | Notice claim committed, no bytes sent | 0 / 0 | Uncertain, one sender notice |
 | Parent input visible, reply write uncommitted | 1 / 0 | Uncertain, one sender notice |
 | Reply ID committed, observation pending | 1 / 0 | Confirm from full replay |
 | Observation committed | 1 / 0 | Preserve the decision |
+| Receipt committed, report still pending | 1 / 0 | Finish the report disposition |
+| Report retained, source release uncommitted | 1 / 0 | Release the last pin |
 
 The same cuts run on both adapters. The service receives no cross-session
 tools or queue data. The report remains readable and the assignment remains
-open in all five cases. The process probe never runs a model.
+open at all eight interruption points. The process probe never runs a model.

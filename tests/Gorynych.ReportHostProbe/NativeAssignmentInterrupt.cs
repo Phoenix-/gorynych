@@ -12,7 +12,7 @@ internal static class NativeAssignmentInterrupt
             !pipe.StartsWith("gyn207-", StringComparison.Ordinal) || !Guid.TryParseExact(pipe[7..], "N", out _) ||
             !Guid.TryParseExact(folder, "N", out _) || !Guid.TryParseExact(parent, "D", out _) ||
             !Guid.TryParseExact(child, "D", out _) || parent == child || name is not ("claude-acp" or "codex-acp") ||
-            cut is not ("transfer" or "start" or "reply" or "observe" or "done"))
+            cut is not ("publish" or "transfer" or "start" or "reply" or "observe" or "done" or "receipt" or "release"))
             throw new ArgumentException("Expected an isolated delegation test.");
 
         var root = Path.Combine(Path.GetTempPath(), "gorynych-tests", folder);
@@ -38,6 +38,15 @@ internal static class NativeAssignmentInterrupt
 
         // The script chooses to publish a result for the observed task.
         var id = (string)queue.Find("work")!["acpSubmission"]!["messageId"]!;
+        if (cut == "publish")
+        {
+            // Reserve, publish, then exit in the producer acknowledgement.
+            int commits = 0;
+            results.SqliteForTests.BeforeCommitForTests = () =>
+            {
+                if (++commits == 3) Environment.Exit(73);
+            };
+        }
         var report = worker.Publish(pair.Target, attempt, id, "explicit fixture result");
         if (cut == "transfer") queue.SqliteForTests.AfterCommitForTests = () => Environment.Exit(73);
         worker.ReconcileNotice(attempt, report);
@@ -51,14 +60,16 @@ internal static class NativeAssignmentInterrupt
         var writes = 0;
         queue.SqliteForTests.BeforeCommitForTests = () =>
         {
-            if (++writes == 2 && cut == "reply") Environment.Exit(73);
+            if ((cut, ++writes) is ("reply", 2) or ("release", 5)) Environment.Exit(73);
         };
         queue.SqliteForTests.AfterCommitForTests = () =>
         {
-            if ((cut, writes) is ("start", 1) or ("observe", 2) or ("done", 3)) Environment.Exit(73);
+            if ((cut, writes) is ("start", 1) or ("observe", 2) or ("done", 3) or ("receipt", 4))
+                Environment.Exit(73);
         };
         var claim = await tell.SubmitHeadAsync(ct) ?? throw new InvalidOperationException("No notice claim.");
         while (!tell.Confirm(claim.Id)) await Task.Delay(20, ct);
+        worker.ReconcileNotice(attempt, report);
         throw new InvalidOperationException("Missed interruption point.");
     }
 }
