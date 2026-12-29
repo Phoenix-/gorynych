@@ -113,13 +113,17 @@ python -B research/probes/windows/native_peer_trace.py $parent $child --check-gu
 ```
 
 The verifier uses the observed adapter requests, ID replies, live stream
-and replay for each session. It compares all four pair tool calls with
-their replayed arguments and results. It checks the task identity, the
-generation and revision change, the exact notification link and the
-bytes of the assistant answer returned by `read_report`. It also solves
-the challenge independently. The optional negative controls change a
-reply ID, remove a marker, insert a cold prompt and replace both copies
-of the report text. They work on in-memory copies.
+and replay for each session. It compares the ordered transcript by role,
+message ID and full text, including intermediate answers. It also compares
+all four pair tool calls with their replayed arguments and results.
+The checks cover the task identity, generation and revision, the exact
+notification link and the bytes of the answer returned by `read_report`.
+The verifier solves the challenge independently. The optional negative
+controls change a reply ID, remove a marker, insert a cold prompt and
+replace both copies of the report text. Three more controls change an
+assistant ID, append text to a correct answer or move answers ahead of
+their questions while preserving the order within each role. They work
+on in-memory copies.
 
 ### Observations on Windows
 
@@ -139,6 +143,9 @@ run used a new pair and a new assignment.
 | Cold reads | One resume per adapter for two readers, two user IDs per root and zero additional prompts |
 
 The four inputs include the child's preparation turn. The two readers
-of each root saw the original user IDs and text. This run covers one
-direction on live models. Both directions and the injected failure
-windows use the scripted processes.
+of each root saw the original user IDs and text. The adapter traces also
+matched all six assistant messages after replay, four from Codex and two
+from Claude. Only the four calls to the private MCP servers count as pair
+tools. The traces also contained two Codex Guardian reviews and a Claude
+tool search. This run covers one direction on live models. Both directions
+and the injected failure windows use the scripted processes.

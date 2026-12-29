@@ -19,20 +19,27 @@ def read(folder):
     return packets("calls"), packets("acks"), packets("source")
 
 
-def messages(rows, role):
+def transcript(rows):
+    # A header followed by chunks and a chunk-only stream can describe
+    # the same message. Preserve the order across both roles.
     parts = {}
     for row in rows:
         kind = row["sessionUpdate"]
-        if kind not in (role, role + "_chunk"):
+        role = kind.removesuffix("_chunk")
+        if role not in ("user_message", "agent_message"):
             continue
-        key = row["messageId"]
-        require(key and (key not in parts or kind != role), "replacement message")
+        key = role, row["messageId"]
+        require(key[1] and (key not in parts or kind != role), "replacement message")
         blocks = [row["content"]] if kind != role else row.get("content") or []
         parts.setdefault(key, [])
         for block in blocks:
             require(block["type"] == "text", "non-text input or answer")
             parts[key].append(block["text"])
-    return [(key, "".join(items)) for key, items in parts.items()]
+    return [(side, key, "".join(items)) for (side, key), items in parts.items()]
+
+
+def messages(rows, role):
+    return [(key, text) for side, key, text in transcript(rows) if side == role]
 
 
 def tool_events(rows):
@@ -94,8 +101,9 @@ def conversation(data, parent):
     require(len(turns) == len(inputs) and len(markers) == 1 and markers[0] >= start, "turn or marker count")
     replay = rows[start:markers[0]]
     tail = rows[markers[0] + 1:]
-    require(not messages(tail, "user_message") and not tool_events(tail), "work after replay")
+    require(not transcript(tail) and not tool_events(tail), "work after replay")
     require(messages(replay, "user_message") == inputs, "cold input or ID")
+    require(transcript(rows[:start]) == transcript(replay), "cold transcript mismatch")
     live_tools = []
     for turn, entry in zip(turns, inputs, strict=True):
         require(messages(turn, "user_message") == [entry], "live input or ID")
@@ -116,7 +124,8 @@ def verify(parent, child):
     (_, worker, _, query, task), (_, writing, _, change, done) = child_tools
     require(sending == reading and worker == writing and sending != worker, "server mix-up")
     require(send["session_id"] == b and send.get("delivery", "queue") == "queue" and
-            send["text"] in prompts[0][1] and receipt["status"] == "accepted", "acceptance")
+            send["text"] in prompts[0][1] and receipt["status"] == "accepted" and
+            receipt["delivery"] == "queue", "acceptance")
     key = receipt["messageId"]
     require(key and key == query.get("assignment_id", query.get("assignmentId")) ==
             change.get("assignment_id", change.get("assignmentId")), "assignment address")
@@ -141,7 +150,8 @@ def verify(parent, child):
         f"read_report with report_id {rid} " in prompts[-1][1], "notice envelope")
     result = "\n".join(text for _, text in messages(child_turns[-1], "agent_message"))
     require(result and result == report["text"] and report["totalBytes"] == len(result.encode()) and
-            report["outcome"] == "ended" and not report["incompleteReason"] and not report["nextCursor"],
+            report["outcome"] == "ended" and report["deliveryStatus"] == "retained" and
+            not report["incompleteReason"] and not report["nextCursor"],
             "report content")
     challenge = re.search(r"Compute (\d+) \+ (\d+)\..*?only (PAIR[0-9a-f]{6})-SUM", send["text"])
     require(challenge, "missing challenge")
@@ -150,6 +160,7 @@ def verify(parent, child):
     for stream in (child_turns[-1], parent_turns[-1], b_replay, a_replay):
         require(any(answer in text for _, text in messages(stream, "agent_message")), "missing result")
     return {"prompts": [len(prompts), len(work)], "tools": [len(parent_tools), len(child_tools)],
+            "replayedAnswers": [len(messages(r, "agent_message")) for r in (a_replay, b_replay)],
             "reportBytes": report["totalBytes"], "summaryIsReport": done["summary"] == result,
             "result": answer, "coldPrompts": 0}
 
@@ -174,8 +185,11 @@ def check_guards(parent, child):
             value["totalBytes"] = 5
             block["text"] = json.dumps(value)
 
-    for fault, expected in (("cold send", "extra or missing dispatch"), ("ACK", "cold input or ID"),
-                            ("marker", "turn or marker count"), ("answer", "report content")):
+    faults = (("cold send", "extra or missing dispatch"), ("ACK", "cold input or ID"),
+              ("marker", "turn or marker count"), ("answer", "report content"),
+              ("cold ID", "cold transcript mismatch"), ("cold text", "cold transcript mismatch"),
+              ("order", "cold transcript mismatch"))
+    for fault, expected in faults:
         inputs, target = copy.deepcopy((parent, child))
         if fault == "cold send":
             inputs[0].append(next(r for r in inputs[0] if r["method"] == "session/prompt"))
@@ -183,8 +197,25 @@ def check_guards(parent, child):
             target[1][-1]["messageId"] = "wrong"
         elif fault == "marker":
             inputs[2][:] = [r for r in inputs[2] if r["sessionUpdate"] != "replay_complete"]
-        else:
+        elif fault == "answer":
             replace_report(inputs)
+        else:
+            rows = inputs[2]  # The parent always has two turns.
+            begin = 1 + max(i for i, r in enumerate(rows) if r.get("stopReason") == "end_turn")
+            marker = next(i for i, r in enumerate(rows) if r["sessionUpdate"] == "replay_complete")
+            replay = rows[begin:marker]
+            key = messages(replay, "agent_message")[-1][0]
+            if fault == "cold ID":
+                for row in replay:
+                    if row["sessionUpdate"] in ("agent_message", "agent_message_chunk") and row["messageId"] == key:
+                        row["messageId"] = "changed"
+            elif fault == "cold text":
+                # The correct token is still present in the answer.
+                rows.insert(marker, {"sessionUpdate": "agent_message_chunk", "messageId": key,
+                                     "content": {"type": "text", "text": "!"}})
+            else:
+                # Swap roles in the replay without changing either role's own sequence.
+                rows[begin:marker] = sorted(replay, key=lambda r: r["sessionUpdate"].startswith("user_message"))
         try:
             verify(inputs, target)
         except ValueError as exc:
@@ -192,6 +223,7 @@ def check_guards(parent, child):
                 raise
         else:
             raise ValueError(f"accepted a corrupted {fault}")
+    return len(faults)
 
 
 def main():
@@ -203,8 +235,7 @@ def main():
     pair = read(args.parent), read(args.child)
     result = verify(*pair)
     if args.check_guards:
-        check_guards(*pair)
-        result["rejectedCorruptions"] = 4
+        result["rejectedCorruptions"] = check_guards(*pair)
     print(json.dumps(result))
 
 
