@@ -16,6 +16,14 @@ Keep the previous installation and its data available for rollback.
   automatic wake-up until explicitly released. Preserve external replies
   for collection. Keep ambiguous deliveries for review without resending
   them. A fresh database cannot establish that an input was never sent.
+- [ ] Test the two full working histories on isolated copies, individually
+  and together on one host. Measure actual ACP replay rows and bytes at
+  [ingress](../src/Gorynych.Service/NativeIngress.Follow.cs) and in the
+  [shared transcript](../src/Gorynych.Service/NativeTranscript.cs).
+  Concurrent openings share the host budget of 65,536 rows and 64 MiB.
+  Include command output, real subagents and a second reader. Require
+  complete replay and the first live update for both roots. An overrun
+  must leave input disabled and must never pass off a prefix as complete.
 - [ ] Reopen the same two roots by machine, adapter and native session ID.
   Compare history and replies in Zed. Grant the two peers communication
   explicitly on their current connections. Exercise reconnection with
