@@ -526,6 +526,7 @@ internal sealed class ClientConnection
         {
             extensions.Clear();
             legacy["_meta"]?.AsObject().Remove(GorynychProtocol.MetaSteering);
+            legacy["_meta"]?.AsObject().Remove(GorynychProtocol.MetaArchive);
         }
         else
         {

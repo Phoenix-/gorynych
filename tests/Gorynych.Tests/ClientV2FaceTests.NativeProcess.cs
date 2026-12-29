@@ -157,6 +157,9 @@ public sealed partial class ClientV2FaceTests
                 }, ct);
                 Assert.AreEqual(2, (int?)response?["protocolVersion"]);
                 Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.CapPromptReceipt]);
+                Assert.IsNull(response?["_meta"]?[GorynychProtocol.MetaArchive]);
+                Assert.IsNull(response?["_meta"]?[GorynychProtocol.MetaSteering]);
+                Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaArchive]);
                 return reader;
             }
             catch { await reader.DisposeAsync(); throw; }
