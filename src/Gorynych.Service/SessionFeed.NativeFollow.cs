@@ -219,8 +219,9 @@ internal sealed partial class SessionFeed
     }
 
     internal Task<NativeReader> StartNativeAsync(ClientConnection client, HostLink link,
-        long epoch, NativeIngress.Cursor start, JsonObject result, bool work, CancellationToken ct, long? priorReply = null) =>
-        RegisterNativeAsync(client, new(this, link, epoch, start, result, created: false, work) { PriorReply = priorReply },
+        long epoch, NativeIngress.Cursor start, JsonObject result, bool work, CancellationToken ct, long? priorReply = null,
+        bool priorCreation = false) =>
+        RegisterNativeAsync(client, new(this, link, epoch, start, result, created: false, work, priorCreation) { PriorReply = priorReply },
             first: true, ct);
 
     internal async Task AttachNewNativeAsync(ClientConnection client, HostLink link, NativeHostRead.NewStart start,
@@ -283,11 +284,14 @@ internal sealed partial class SessionFeed
     }
 
     internal sealed class NativeStream(SessionFeed feed, HostLink link, long epoch, NativeIngress.Cursor start,
-        JsonObject result, bool created, bool work = false)
+        JsonObject result, bool created, bool work = false, bool priorCreation = false)
     {
         readonly SemaphoreSlim reading = new(1, 1);
         readonly CancellationTokenSource lifetime = new();
-        readonly NativeTranscript transcript = new(feed.SessionId, follow: true, created, work);
+        // A returning reader replays a creation's rows without becoming
+        // the creator or inheriting any right to use an idempotency key.
+        internal readonly bool FromCreation = created || priorCreation;
+        readonly NativeTranscript transcript = new(feed.SessionId, follow: true, created || priorCreation, work);
         NativeIngress.Cursor next = start;
         internal NativeIngress.Cursor LastReadUnderGate => next;
         internal bool AwaitingCreator = created, InputRetired;
@@ -560,7 +564,7 @@ internal sealed partial class SessionFeed
         {
             try
             {
-                var history = LiteralReplay ? Prefix : NativeTranscript.Snapshot(feed.SessionId, Prefix, stream.Created);
+                var history = LiteralReplay ? Prefix : NativeTranscript.Snapshot(feed.SessionId, Prefix, stream.FromCreation);
                 foreach (var row in history) await WriteAsync(row, ct);
                 Prefix = [];
                 // Check for a gap during client I/O, then finish a fixed

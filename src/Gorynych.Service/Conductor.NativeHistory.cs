@@ -48,6 +48,23 @@ public sealed partial class Conductor
         return true;
     }
 
+    // A resumed bridge can ask for its quiet tabs before the tab whose
+    // pending question occupies the adapter. Both must still belong to the
+    // exact returning host. The host checks both openings again at read time.
+    (string Root, SessionFeed.AdoptedTurn Turn)? PilotNeighbor(AgentHost host, string root)
+    {
+        if (!NativePilot || options.NativeDiscoveryForTests is not { } selection ||
+            host.RouteOf(root) is not { NativeRead: true } link || ReportedWorkspace(link, root) is null)
+            return null;
+        foreach (var id in selection.Roots)
+            if (id != root && selection.CanWrite(id) && feeds.TryGetValue(id, out var other) &&
+                other.Adopted is { HostTurn: > 0, PromptId.Length: > 0 } held &&
+                held.Agent == host.Name && held.NativeOwner == link.Rpc && held.HostId == link.HostId &&
+                host.RouteOf(id) == link)
+                return (id, held);
+        return null;
+    }
+
     // The test root can be read once or followed. Readers following the
     // same opening share its source, never their downstream writes.
     async Task<JsonObject> OpenNativeHistoryAsync(ClientConnection client, SessionUse use,
@@ -74,8 +91,10 @@ public sealed partial class Conductor
         using (timing.Measure(SessionOpenTiming.Phase.Queue)) await feed.OpenGate.WaitAsync(ct);
         try
         {
+            var neighbor = feed.Adopted is null && feed.ReturningNativeBackground is null ? PilotNeighbor(host, root) : null;
             if (follow && feed.JoinNativeAsync(client, ct) is { } join) reader = await join;
-            else if (follow && NativeProcessForTests && (feed.Adopted is not null || feed.ReturningNativeBackground is not null))
+            else if (follow && NativeProcessForTests &&
+                (feed.Adopted is not null || feed.ReturningNativeBackground is not null || neighbor is not null))
             {
                 // A host waiting for the user's answer or running a job
                 // cannot be asked to start another resume. Retake only the
@@ -95,11 +114,19 @@ public sealed partial class Conductor
                         throw NativeHistoryUnavailable();
                     attempt = (held.HostTurn.Value, prompt);
                 }
+                else if (neighbor is { } other)
+                {
+                    if (other.Turn.NativeOwner != link.Rpc || !Ready() || other.Turn.HostTurn is not { } turn ||
+                        other.Turn.PromptId is not { } id) throw NativeHistoryUnavailable();
+                    attempt = (turn, id);
+                }
                 else if (feed.ReturningNativeBackground != link.Rpc) throw NativeHistoryUnavailable();
-                var (answer, through) = await NativeHostRead.RetakeAsync(link, root, attempt, ct);
-                var start = TakeNativeHistoryStart(root, answer);
-                if (through <= start.Position || !ReferenceEquals(feed.Adopted, held)) throw NativeHistoryUnavailable();
-                reader = await feed.StartNativeAsync(client, link, epoch, start, answer, work: true, ct, through);
+                var (answer, through, creation) = await NativeHostRead.RetakeAsync(link, root, attempt, ct, neighbor?.Root);
+                if (creation && !NativePilot) throw NativeHistoryUnavailable();
+                var start = TakeNativeHistoryStart(root, answer, creation);
+                if (through < start.Position || through == start.Position && !creation || !ReferenceEquals(feed.Adopted, held))
+                    throw NativeHistoryUnavailable();
+                reader = await feed.StartNativeAsync(client, link, epoch, start, answer, work: true, ct, through, creation);
             }
             else
             {
@@ -169,13 +196,13 @@ public sealed partial class Conductor
         }
     }
 
-    static NativeIngress.Cursor TakeNativeHistoryStart(string root, JsonObject result)
+    static NativeIngress.Cursor TakeNativeHistoryStart(string root, JsonObject result, bool creation = false)
     {
         if (result["_meta"] is not JsonObject meta ||
             !meta.Remove(NativeHostRead.Key, out var value) || value is not JsonObject start ||
             !Guid.TryParseExact(UpdateMetadata.Text(start["connection"]), "D", out var connection) ||
             connection == Guid.Empty || start["position"] is not JsonValue position ||
-            !position.TryGetValue<long>(out var after) || after <= 0)
+            !position.TryGetValue<long>(out var after) || after < 0 || after == 0 && !creation)
             throw NativeHistoryUnavailable();
         if (meta.Count == 0) result.Remove("_meta");
         return new(connection, root, after);

@@ -61,6 +61,34 @@ restores the additions. To open a previous creation after losing both
 processes, select its ID explicitly with the required access. No retry
 is sent to reproduce an earlier input.
 
+## Reconnecting during an approval
+
+A surviving host can have an unanswered permission request by the time
+it reconnects. A request tied to that returning turn waits for adoption
+to finish before checking the selection. Downstream approval still
+requires a current writable reader on that same route. A different
+owner, a viewer or a lost opening cannot answer on its behalf.
+
+A created tab has no upstream replay marker. The host can keep the
+bounded opening reply with its original ingress boundary, even at
+position zero. It must still be able to read the entire interval, through
+the response and all the way to the current tail. On reconnect the
+reader receives a snapshot with its own replay boundary. This does
+not give it the creator's credentials.
+
+A pending approval can prevent the adapter from reading a fresh
+`session/list` or `session/resume`. The bridge may ask for an idle tab
+first. In this case the service uses its previous workspace and opening
+on that same host. The host verifies the outstanding neighbor's exact
+turn, the original connection loss and the idle tab's own retained
+opening at takeover. A gap or a later reopen invalidates the proof.
+After a normal idle restart the service still asks for fresh history.
+
+The scripted check holds one original question open across service
+replacement. The two other tabs return without another request to the
+blocked adapter. The bridge delivers one explicit choice. An observer
+sees its result, and subsequent inputs can run on both writable tabs.
+
 The [process tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessPilot.cs)
 use both adapter names with a [scripted ACP agent](../tests/Gorynych.FakeClaude/NativeProcessPilot.cs).
 Two editable roots and a viewer have the same starting question and

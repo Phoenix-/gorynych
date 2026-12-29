@@ -204,8 +204,8 @@ public sealed partial class Conductor
         // An idle tab next to a returning background task needs a fresh
         // resume. Its own previous workspace can bypass a blocked list
         // only while that same host still owns both routes.
-        if (selection.Roots.Any(id => id != root && feeds.TryGetValue(id, out var sibling) &&
-                sibling.HasNativeBackgroundOn(rpc) && host.RouteOf(id)?.Rpc == rpc) &&
+        if ((PilotNeighbor(host, root) is not null || selection.Roots.Any(id => id != root &&
+                feeds.TryGetValue(id, out var sibling) && sibling.HasNativeBackgroundOn(rpc) && host.RouteOf(id)?.Rpc == rpc)) &&
             host.OnCurrentRoute(root, rpc, link => ReportedWorkspace(link, root), null) is { } prior)
             return Located(FolderPath.Normalize(prior));
 

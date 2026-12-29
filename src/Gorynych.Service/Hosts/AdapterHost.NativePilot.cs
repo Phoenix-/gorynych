@@ -9,6 +9,7 @@ public sealed partial class AdapterHost
     // Neither half can publish a session before the conductor confirms that
     // it has written the answer and activated the originating reader.
     sealed record PilotStart(Guid Connection, long Position, string Folder);
+    sealed record PilotAnswer(PilotStart Start, long Through, string Response);
     string? pilotScope;
     readonly HashSet<string> publishedPilot = new(StringComparer.Ordinal);
 
@@ -31,12 +32,19 @@ public sealed partial class AdapterHost
 
     // Called with state held. Only a genuine creation on the current RPC
     // is eligible. A refused or lost response leaves no transferable grant.
-    void NotePilotResult(Forwarded request, string root)
+    void NotePilotResult(Forwarded request, string root, JsonObject result)
     {
         if (request.Pilot is not { } start || current != request.Connection || request.Connection.IsLost ||
             subagents.RootOf(root) is not null || publishedPilot.Contains(root) ||
             request.Connection.PilotCreations.Count >= NativeDiscovery.Limit) return;
-        request.Connection.PilotCreations.TryAdd(root, start);
+        var boundary = options.Ingress!.Boundary();
+        if (boundary.Connection != start.Connection) return;
+        var response = (JsonObject)result.DeepClone();
+        (response["_meta"] ??= new JsonObject())[NativeHostRead.Key] = new JsonObject
+        {
+            ["connection"] = start.Connection.ToString("D"), ["position"] = start.Position,
+        };
+        request.Connection.PilotCreations.TryAdd(root, new(start, boundary.Position, response.ToJsonString()));
     }
 
     bool PublishPilot(Connection connection, string root, string scope, NativeIngress ingress)
@@ -45,9 +53,12 @@ public sealed partial class AdapterHost
         {
             if (current != connection || connection.IsLost || !live.Contains(root) || subagents.RootOf(root) is not null ||
                 pilotScope is not null && pilotScope != scope || publishedPilot.Count >= NativeDiscovery.Limit ||
-                !connection.PilotCreations.Remove(root, out var start) || ingress.Boundary().Connection != start.Connection ||
-                !publishedPilot.Add(root)) return false;
+                !connection.PilotCreations.Remove(root, out var reply) || publishedPilot.Contains(root)) return false;
+            var start = reply.Start;
+            if (!ingress.RememberCreation(new(start.Connection, root, start.Position), reply.Through, reply.Response))
+                return false;
             pilotScope = scope;
+            publishedPilot.Add(root);
             nativeWorkspaces[root] = start.Folder;
             return true;
         }

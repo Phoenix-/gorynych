@@ -74,12 +74,26 @@ internal static partial class NativeProcessAgent
                     Message(new JsonObject { ["sessionUpdate"] = "user_message", ["messageId"] = id,
                         ["content"] = parameters["prompt"]!.DeepClone() });
                     State("running");
+                    JsonObject Answer() => new()
+                    {
+                        ["sessionUpdate"] = "agent_message", ["messageId"] = "answer-" + number,
+                        ["content"] = new JsonArray(new JsonObject { ["type"] = "text",
+                            ["text"] = (string)selected["title"]! + " reply " + number }),
+                    };
+                    if (File.Exists(Path.Combine(home, "work.txt")))
+                    {
+                        reply(new JsonObject { ["messageId"] = id });
+                        await WorkAsync(home, root!, Answer(), (row, _) =>
+                        {
+                            if ((string?)row["sessionUpdate"] == "state_update") emit(row, root);
+                            else Message(row.AsObject());
+                        }, pause);
+                        return;
+                    }
                     void Finish()
                     {
                         reply(new JsonObject { ["messageId"] = id });
-                        Message(new JsonObject { ["sessionUpdate"] = "agent_message", ["messageId"] = "answer-" + number,
-                            ["content"] = new JsonArray(new JsonObject { ["type"] = "text",
-                                ["text"] = (string)selected["title"]! + " reply " + number }) });
+                        Message(Answer());
                         State("idle", "end_turn");
                     }
                     if (File.Exists(Path.Combine(home, "answer-during-new")) && !File.Exists(Path.Combine(home, "ack-held")))

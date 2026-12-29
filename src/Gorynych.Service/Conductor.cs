@@ -2545,6 +2545,11 @@ public sealed partial class Conductor : IAsyncDisposable
         JsonObject? filteredPermission = null;
         if (request.Method == AcpMethods.Client.SessionRequestPermission && UpstreamPermissionPolicy.Applies(host.Name) && request.Params is JsonObject permission)
         {
+            // The host can resend a pending request while replaying its
+            // report, before its pilot selection is published. Only the
+            // exact returning foreground owner may wait for that handoff.
+            if (NativePilot && source is not null && feed.Adopted?.NativeOwner == source)
+                await AwaitPilotHostAsync(sessionId, ct);
             filteredPermission = UpstreamPermissionPolicy.Filter(host.Name, permission);
             if (!UpstreamPermissionPolicy.HasReject(filteredPermission) ||
                 NativeProcessForTests && (!SelectedNativeRoot(sessionId) || source is null ||

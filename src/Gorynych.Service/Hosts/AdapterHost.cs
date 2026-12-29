@@ -507,7 +507,7 @@ public sealed partial class AdapterHost
                 break;
             case AcpMethods.Agent.SessionNew when Text(result?["sessionId"]) is { } created:
                 unloaded.Remove(created);
-                if (live.Add(created)) NotePilotResult(request, created);
+                if (live.Add(created)) NotePilotResult(request, created, result!);
                 else if (request.Pilot is not null) break;
                 nativeWorkspaces.Remove(created);
                 Configuration(created).Capture(result);
@@ -1468,13 +1468,18 @@ public sealed partial class AdapterHost
                         else if (read.ContainsKey("retake"))
                         {
                             NativeIngress.Cursor? input = null;
+                            var neighbor = Text(read["neighbor"]);
                             lock (state)
-                                if (current == connection && !connection.IsLost && read.Count == 3 &&
+                                if (current == connection && !connection.IsLost && read.Count == (neighbor is null ? 3 : 4) &&
                                     read["turn"] is JsonValue t && t.TryGetValue<long>(out var turn) &&
                                     forwarded.TryGetValue(turn, out var f) && f.ExpectsTerminal &&
-                                    f.SessionId == root && f.PromptId is { Length: > 0 } idOfPrompt &&
-                                    Text(read["retake"]) == idOfPrompt && f.Connection.IsLost)
-                                    input = f.NativeInput;
+                                    f.SessionId == (neighbor ?? root) && f.PromptId is { Length: > 0 } idOfPrompt &&
+                                    Text(read["retake"]) == idOfPrompt && f.Connection.IsLost && f.NativeInput is { } cursor)
+                                {
+                                    if (neighbor is null) input = cursor;
+                                    else if (neighbor != root && connection.ReturnedTabs.TryGetValue(root!, out var tab) &&
+                                        cursor.Connection == tab.Connection) input = tab;
+                                }
                             if (input is { } previous) reply = NativeHostRead.RetakeReply(ingress, previous);
                         }
                         else if (read.ContainsKey("authorizeKey") || read.ContainsKey("activateKeys"))
@@ -1945,8 +1950,11 @@ public sealed partial class AdapterHost
             // actual replay, before any client of the new service can open.
             if (options.Ingress is { } ingress)
                 foreach (var prior in ingress.CompletedBoundaries())
+                {
                     if (NativeHostRead.HasBackground(snapshot["sessionActivities"]?[prior.Root]))
                         connection.ReturnedBackgrounds.Add(prior.Root, prior);
+                    else connection.ReturnedTabs.Add(prior.Root, prior);
+                }
             if (!await TryWriteAsync(connection, Notification(GorynychProtocol.MethodHostState, snapshot)))
                 throw new IOException("the connection went");
             current = connection;
@@ -2219,7 +2227,8 @@ public sealed partial class AdapterHost
         public long NextAsk;
         public bool AcceptsIdle;
         public bool WantsShadow;
-        public readonly Dictionary<string, PilotStart> PilotCreations = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, PilotAnswer> PilotCreations = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, NativeIngress.Cursor> ReturnedTabs = new(StringComparer.Ordinal);
         public readonly Dictionary<string, NativeIngress.Cursor> ReturnedBackgrounds = new(StringComparer.Ordinal);
         public bool AcceptsClaudeObservation;
         public long ClaudeObservationEpoch;

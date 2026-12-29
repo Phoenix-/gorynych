@@ -68,6 +68,40 @@ public sealed class NativeRetakeTests
     }
 
     [TestMethod]
+    public void PilotCreationRetakeIncludesZeroAndStopsAtAnyGap()
+    {
+        var source = new NativeIngress(3, 4096);
+        var start = new NativeIngress.Cursor(source.Boundary().Connection, "root", 0);
+        Assert.IsFalse(source.RememberCreation(start with { Connection = Guid.NewGuid() }, 0, Answer));
+        Assert.IsFalse(source.RememberCreation(start, 1, Answer));
+        Assert.IsFalse(source.RememberCreation(start, 0, new string('x', 512 * 1024 + 1)));
+        Assert.IsTrue(source.RememberCreation(start, 0, Answer));
+        Assert.IsFalse(source.RememberCreation(start, 0, "another"));
+        var empty = source.RetainedOpening(start);
+        Assert.IsTrue(empty is { Creation: true, Through: 0, Answer: Answer });
+        source.Append(Row());
+        source.Append(Row("other"));
+        source.Append(Row());
+        var at = start with { Position = 3 };
+        Assert.AreEqual(empty, source.RetainedOpening(at));
+        Assert.AreEqual(2, source.Follow(start).Batch.Updates.Count);
+        source.Append(Row("other"));
+        Assert.IsNull(source.RetainedOpening(at));
+        Assert.IsTrue(source.Follow(start).Batch.Gap);
+
+        var next = start with { Position = 4 };
+        source.Forget("root");
+        Assert.IsFalse(source.RememberCreation(next, 5, Answer));
+        var fresh = next with { Position = 5 };
+        source.Append(Row());
+        Assert.IsTrue(source.RememberCreation(fresh, 6, Answer));
+        Assert.IsNull(source.RetainedOpening(fresh));
+        Assert.IsNotNull(source.RetainedOpening(fresh with { Position = 6 }));
+        source.BeginReplay("root", out _, follow: true)();
+        Assert.IsNull(source.RetainedOpening(fresh with { Position = 7 }));
+    }
+
+    [TestMethod]
     public void RetakeStartsAtTheOriginalAcceptedReplyAndRequiresEveryPage()
     {
         var source = new NativeIngress(512, 1 << 20);

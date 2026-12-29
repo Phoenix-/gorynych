@@ -320,6 +320,95 @@ public sealed partial class ClientV2FaceTests
         lab.CheckDisk(PilotText, "New sample");
     }
 
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", true, "no", false)]
+    [DataRow("claude-acp", false, "yes", false)]
+    [DataRow("codex-acp", false, "no", true)]
+    [DataRow("claude-acp", true, "yes", true)]
+    public async Task NativeProcessPilotRetakesAQuestionOnACreatedTab(string name, bool crash, string choice, bool siblings)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(80));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        var decision = Path.Combine(sample.Home, "decision.json");
+        var work = Path.Combine(sample.Home, "work.txt");
+        File.WriteAllText(work, "permission");
+        await lab.StartAsync(PilotMode, ct);
+        await using (var user = await lab.ClientAsync(PilotMode, true, ct))
+        {
+            var question = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var answer = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int asked = 0;
+            user.Rpc.RequestHandler = (req, token) =>
+            {
+                Interlocked.Increment(ref asked);
+                if (req.Method == "session/request_permission") question.TrySetResult(req.Params);
+                return answer.Task.WaitAsync(token);
+            };
+            if (siblings)
+            {
+                await user.Resume(sample.First, ct);
+                await user.Resume(sample.Watch, ct);
+            }
+            var created = await PilotNew(user, lab.Workspace, ct);
+            await lab.CheckHostAsync(user, 1, ct);
+            try
+            {
+                Assert.AreEqual("input-1", await PilotSend(user, created, ct));
+                var request = await question.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+                Assert.AreEqual(created, (string?)request?["sessionId"]);
+                Assert.AreEqual("review", (string?)request?["subject"]?["toolCall"]?["toolCallId"]);
+                int RequiresAction() => user.Routed.Count(r => r.Address == created &&
+                    (string?)r.Update["state"] == "requires_action");
+                await LinkHarness.Until(() => RequiresAction() == 1, "original question").WaitAsync(ct);
+                if (crash) await lab.CrashServiceAsync();
+                else await lab.StopAsync(restart: true);
+                await LinkHarness.Until(() => RequiresAction() == 2 || File.Exists(decision),
+                    "retained pilot permission", 20000).WaitAsync(ct);
+                Assert.IsFalse(File.Exists(decision), "No automatic choice on reconnect.");
+                await lab.CheckHostAsync(user, 1, ct);
+                await using var observer = await lab.ClientAsync(PilotMode, false, ct, requests: false);
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => DiscoveryList(observer, null, ct));
+                await observer.Resume(created, ct);
+                Assert.AreEqual(1, observer.Routed.Count(r => r.Address == created &&
+                    (string?)r.Update["toolCallId"] == "review" && (string?)r.Update["status"] == "pending"));
+                Assert.AreEqual(1, asked);
+                Assert.HasCount(siblings ? 1 : 0, lab.Calls("session/list"));
+                Assert.HasCount(siblings ? 2 : 0, lab.Calls("session/resume"));
+                if (siblings)
+                {
+                    foreach (var id in new[] { sample.First, sample.Watch })
+                        Assert.AreEqual(2, user.Routed.Count(r => r.Address == id && (string?)r.Update["state"] == "idle"),
+                            "Each sibling rejoins without asking the blocked agent for another replay.");
+                    await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(user, sample.Watch, ct));
+                }
+                answer.SetResult(new JsonObject { ["outcome"] = new JsonObject { ["outcome"] = "selected", ["optionId"] = choice } });
+                await PilotWait(user, created, "New sample 5 reply 1", ct);
+                await PilotWait(observer, created, "New sample 5 reply 1", ct);
+                Assert.AreEqual(choice, (string?)JsonNode.Parse(File.ReadAllText(decision))!["result"]?["outcome"]?["optionId"]);
+                Assert.AreEqual(1, asked);
+                File.Delete(work);
+                Assert.AreEqual("input-2", await PilotSend(observer, created, ct));
+                await PilotWait(user, created, "New sample 5 reply 2", ct);
+                if (siblings)
+                {
+                    Assert.AreEqual("input-2", await PilotSend(user, sample.First, ct));
+                    await PilotWait(user, sample.First, "Amber reply 2", ct);
+                }
+            }
+            finally
+            {
+                answer.TrySetResult(new JsonObject { ["outcome"] = new JsonObject { ["outcome"] = "cancelled" } });
+            }
+        }
+        await lab.StopReattachedAsync();
+        Assert.HasCount(siblings ? 3 : 2, lab.Calls("session/prompt"));
+        Assert.HasCount(1, lab.Calls("session/new"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+        lab.CheckDisk(PilotText, "New sample", "Review sample report");
+    }
+
     static async Task<string> PilotNew(ProcessReader client, string cwd, CancellationToken ct)
     {
         var result = await client.Rpc.SendRequestAsync("session/new", new JsonObject

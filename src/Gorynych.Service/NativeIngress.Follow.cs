@@ -46,9 +46,9 @@ internal sealed partial class NativeIngress
     // completed, retain the position of its last evicted event, including
     // child events. This lets a quiet tab cross an eviction solely due to
     // other roots, without granting a general-purpose or input cursor.
-    sealed class FollowState(Cursor start, Entry marker)
+    sealed class FollowState(Cursor start, Entry? marker)
     {
-        internal Opening? Pending = new(start, marker);
+        internal Opening? Pending = marker is null ? null : new(start, marker);
         internal Retake? Completed;
         internal long Floor = start.Position;
     }
@@ -81,7 +81,24 @@ internal sealed partial class NativeIngress
     // The host can keep one small open response per selected follow.
     // Its rows must still be in the ordinary live ring. Never keep a second
     // copy of the transcript, or accept a later state in place of the reply.
-    internal sealed record Retake(Cursor Start, long Through, string Answer);
+    internal sealed record Retake(Cursor Start, long Through, string Answer, bool Creation = false);
+
+    // A published session/new has no replay marker. Its first row is
+    // strictly after Start, which may be zero on an empty connection.
+    // Keep only the real opening reply. Any lost part of the interval
+    // still vetoes retake, including a close or a replay for this root.
+    internal bool RememberCreation(Cursor start, long through, string answer)
+    {
+        if (System.Text.Encoding.UTF8.GetByteCount(answer) > PageBytes) return false;
+        lock (gate)
+        {
+            if (start.Position < 0 || through < start.Position || through > position ||
+                follows.Count >= NativeDiscovery.Limit || follows.ContainsKey(start.Root) ||
+                !CoversUnderGate(start)) return false;
+            follows.Add(start.Root, new(start, null) { Completed = new(start, through, answer, Creation: true) });
+            return true;
+        }
+    }
 
     internal void RememberOpening(Cursor start, string answer)
     {
@@ -107,7 +124,7 @@ internal sealed partial class NativeIngress
         {
             if (follows.GetValueOrDefault(input.Root)?.Completed is not { } saved || input.Connection != connection ||
                 input.Position < saved.Through || input.Position > position ||
-                saved.Start.Position <= position - retained.Count || !CoversUnderGate(saved.Start))
+                !saved.Creation && saved.Start.Position <= position - retained.Count || !CoversUnderGate(saved.Start))
                 return null;
             return saved;
         }

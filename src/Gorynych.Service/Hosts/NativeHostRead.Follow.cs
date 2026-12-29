@@ -88,23 +88,24 @@ internal static partial class NativeHostRead
 
     static bool Held(JsonNode? value) => value is JsonValue flag && flag.TryGetValue<bool>(out var on) && on;
 
-    internal static async Task<(JsonObject Opened, long Through)> RetakeAsync(HostLink link,
-        string root, (long Turn, string Prompt)? attempt, CancellationToken ct)
+    internal static async Task<(JsonObject Opened, long Through, bool Creation)> RetakeAsync(HostLink link,
+        string root, (long Turn, string Prompt)? attempt, CancellationToken ct, string? neighbor = null)
     {
         var request = attempt is { } held
             ? new JsonObject { ["root"] = root, ["turn"] = held.Turn, ["retake"] = held.Prompt }
             : new JsonObject { ["root"] = root, ["retakeBackground"] = true };
+        if (neighbor is not null) request["neighbor"] = neighbor;
         var result = await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostState, Envelope(request), ct);
         if (link.Rpc.IsClosed || result?["_meta"]?[Key] is not JsonObject value ||
             value["opened"] is not JsonObject opened || UpdateMetadata.Text(opened["sessionId"]) != root ||
             value["through"] is not JsonValue end || !end.TryGetValue<long>(out var through))
             throw Unavailable();
-        return (opened, through);
+        return (opened, through, value["creation"] is JsonValue created && created.TryGetValue<bool>(out var yes) && yes);
     }
 
     internal static JsonObject RetakeReply(NativeIngress ingress, NativeIngress.Cursor input) =>
         ingress.RetainedOpening(input) is { } saved
-            ? Envelope(new() { ["opened"] = JsonNode.Parse(saved.Answer), ["through"] = saved.Through })
+            ? Envelope(new() { ["opened"] = JsonNode.Parse(saved.Answer), ["through"] = saved.Through, ["creation"] = saved.Creation })
             : new();
 
     // Only the in-host projection can report a refusal before the close
