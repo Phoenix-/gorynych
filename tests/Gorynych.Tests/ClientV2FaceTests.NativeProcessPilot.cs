@@ -80,6 +80,33 @@ public sealed partial class ClientV2FaceTests
         lab.NoJournal();
     }
 
+    [TestMethod]
+    public void NativePilotOnlyVetoesPreviouslyListedIdsWithinBounds()
+    {
+        static JsonArray Page(params string[] ids) =>
+            new(ids.Select(id => (JsonNode)new JsonObject { ["sessionId"] = id }).ToArray());
+
+        var pages = new NativePilotListings(maxIds: 2, maxBytes: 4);
+        pages.Remember(Page("X", "X"));
+        var before = pages.BeforeNew();
+        pages.Remember(Page("x"));
+        Assert.IsTrue(before.Contains("X"));
+        Assert.IsFalse(before.Contains("x"), "A concurrent list may already include the new ID.");
+        Assert.AreEqual(2, pages.BeforeNew().Count);
+        pages.Remember(Page("X", "x"));
+        Assert.AreEqual(2, pages.BeforeNew().Count);
+        pages.Remember(Page("z"));
+        Assert.ThrowsExactly<JsonRpcException>(() => pages.BeforeNew());
+        pages.Remember(Page("X"));
+        Assert.ThrowsExactly<JsonRpcException>(() => pages.BeforeNew(), "No evictions or resets on a later page.");
+
+        var size = new NativePilotListings(maxIds: 4, maxBytes: 6);
+        size.Remember(Page("abc"));
+        Assert.IsTrue(size.BeforeNew().Contains("abc"));
+        size.Remember(Page("d"));
+        Assert.ThrowsExactly<JsonRpcException>(() => size.BeforeNew());
+    }
+
     sealed class PilotCase
     {
         internal readonly string Home = TestDirs.New();
@@ -309,15 +336,26 @@ public sealed partial class ClientV2FaceTests
         await using (var user = await lab.ClientAsync(PilotMode, true, ct))
         await using (var watcher = await lab.ClientAsync(PilotMode, false, ct))
         {
+            // The configured viewer must stay protected even before discovery.
+            var duplicate = Path.Combine(sample.Home, "repeat-id");
+            File.WriteAllText(duplicate, sample.Watch);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotNew(watcher, lab.Workspace, ct));
+            Assert.IsEmpty(lab.Calls("session/list"));
             await user.Resume(sample.First, ct);
             await lab.CheckHostAsync(user, 1, ct);
-            var duplicate = Path.Combine(sample.Home, "repeat-id");
-            foreach (var id in new[] { sample.First, sample.Watch })
+            var initial = await DiscoveryList(watcher, null, ct);
+            Assert.HasCount(3, initial["sessions"]!.AsArray());
+            Assert.IsFalse(initial.ToJsonString().Contains(sample.Outside, StringComparison.Ordinal));
+            foreach (var id in new[] { sample.First, sample.Outside })
             {
                 File.WriteAllText(duplicate, id);
                 await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotNew(watcher, lab.Workspace, ct));
             }
             File.Delete(duplicate);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => watcher.Resume(sample.Outside, ct));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(watcher, sample.Outside, ct));
+            Assert.IsFalse(user.ListChanges.Any(r => (string?)r["sessionId"] == sample.Outside));
+            Assert.IsFalse((await DiscoveryList(watcher, null, ct)).ToJsonString().Contains(sample.Outside, StringComparison.Ordinal));
             await watcher.Resume(sample.Watch, ct);
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(watcher, sample.Watch, ct));
             Assert.AreEqual("input-2", await PilotSend(user, sample.First, ct));
@@ -340,10 +378,58 @@ public sealed partial class ClientV2FaceTests
             await PilotWait(user, sample.First, "Amber reply 3", ct);
         }
         await lab.StopAsync(restart: false);
-        Assert.HasCount(7, lab.Calls("session/new"));
+        Assert.HasCount(8, lab.Calls("session/new"));
+        Assert.IsTrue(lab.Calls("session/list").All(c => c["params"]?["_meta"] is null));
         Assert.HasCount(2, lab.Calls("session/prompt"));
         Assert.IsEmpty(lab.Calls("session/cancel"));
         lab.CheckDisk(PilotText, "New sample", "Amber reply");
+    }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task NativeProcessPilotRemembersExcludedIdsOnTheSurvivingHost(string name)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(75));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        await lab.StartAsync(PilotMode, ct);
+        await using (var user = await lab.ClientAsync(PilotMode, false, ct))
+        {
+            var listed = await DiscoveryList(user, null, ct);
+            Assert.IsFalse(listed.ToJsonString().Contains(sample.Outside, StringComparison.Ordinal));
+            var first = await PilotNew(user, lab.Workspace, ct);
+            await LinkHarness.Until(() => user.ListChanges.Any(r => (string?)r["sessionId"] == first),
+                "published before replacement", 10000).WaitAsync(ct);
+            await lab.CheckHostAsync(user, 1, ct);
+        }
+        await lab.StopAsync(restart: true);
+        await lab.StartAsync(PilotMode, ct);
+        await using (var next = await lab.ClientAsync(PilotMode, false, ct))
+        {
+            await lab.CheckHostAsync(next, 1, ct);
+            // The replacement service has no catalog. It must not issue
+            // another list or accept an old ID as a newly writable root.
+            var duplicate = Path.Combine(sample.Home, "repeat-id");
+            File.WriteAllText(duplicate, sample.Outside);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotNew(next, lab.Workspace, ct));
+            File.Delete(duplicate);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => next.Resume(sample.Outside, ct));
+            Assert.IsFalse(next.ListChanges.Any(r => (string?)r["sessionId"] == sample.Outside));
+            var fresh = await PilotNew(next, lab.Workspace, ct);
+            Assert.AreNotEqual(sample.Outside, fresh);
+            Assert.AreEqual("input-1", await PilotSend(next, fresh, ct));
+            await PilotWait(next, fresh, "New sample 6 reply 1", ct);
+        }
+        await lab.StopAsync(restart: false);
+        Assert.HasCount(1, lab.Calls("initialize"));
+        Assert.HasCount(1, lab.Calls("session/list"));
+        Assert.HasCount(3, lab.Calls("session/new"));
+        Assert.HasCount(1, lab.Calls("session/prompt"));
+        Assert.IsEmpty(lab.Calls("session/resume"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+        lab.CheckDisk(PilotText, "New sample", sample.Outside);
     }
 
     [TestMethod, DoNotParallelize]
@@ -564,7 +650,8 @@ public sealed partial class ClientV2FaceTests
         var ct = limit.Token;
         var sample = new PilotCase();
         await using var lab = sample.Prepare(name);
-        string child = sample.Outside;
+        // A live child must be protected even if no list ever mentioned it.
+        string child = Guid.NewGuid().ToString();
         File.WriteAllText(Path.Combine(sample.Home, "announce-child"), child);
         File.WriteAllText(Path.Combine(sample.Home, "repeat-id"), child);
         await lab.StartAsync(PilotMode, ct);

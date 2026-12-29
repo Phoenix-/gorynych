@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
+using Gorynych.Service.Hosts;
 
 namespace Gorynych.Service;
 
@@ -95,7 +96,7 @@ internal sealed partial class NativeDiscovery(string adapter, IReadOnlyList<stri
     {
         var hints = Hints(rpc);
         lock (hints)
-            hints.Returning = activities.Where(p => Hosts.NativeHostRead.HasBackground(p.Value))
+            hints.Returning = activities.Where(p => NativeHostRead.HasBackground(p.Value))
                 .Select(p => p.Key).ToArray();
     }
 
@@ -165,6 +166,7 @@ public sealed partial class Conductor
         if (!Current() || !host.CanList || selection.Roots.Any(root => TryRestoreNativeWorkspace(host, rpc, root)))
             throw NativeHistoryUnavailable();
         var query = new ListSessionsRequest { Cwd = cwd, Cursor = cursor };
+        if (selection.Pilot) query.Meta = new JsonObject { [NativeHostRead.Key] = "pilot" };
         var result = await rpc.SendRequestAsync(AcpMethods.Agent.SessionList, AcpJson.ToNode(query), ct);
         if (!Current() || result is not JsonObject obj || obj["sessions"] is not JsonArray sessions)
             throw NativeHistoryUnavailable();

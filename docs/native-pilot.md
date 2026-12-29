@@ -87,6 +87,21 @@ registering the new root. A duplicate child ID must leave the parent
 connected and able to announce that child again. The reader also records
 the response position before any subsequent live notification.
 
+The adapter connection remembers IDs from completed pilot
+[`session/list` pages](https://agentclientprotocol.com/protocol/v2/session-list)
+before the service filters them. If a later `session/new` returns one of
+these IDs, creation fails before the reader registers it. The check never
+grants access. It takes a snapshot before dispatch because a concurrent
+list may already include the new dialog. The private request marker
+stays inside the host link.
+
+Only the IDs are retained, up to 65,536 distinct values and 64 MiB of
+UTF-16 text. Overflow disables further creation on this connection while
+browsing remains available. Replacing the service keeps the check on a
+surviving host. Losing the adapter connection clears it. No extra list
+is sent. The adapter must supply a fresh ID even when no listing preceded
+creation or an older dialog never appeared in a requested page.
+
 The creator can submit as soon as its answer has reached the wire.
 Other clients discover the new root through an `added` notification
 or a later list. The service publishes only after writing the answer
