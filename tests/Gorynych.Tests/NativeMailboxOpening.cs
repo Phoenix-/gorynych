@@ -185,6 +185,13 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
         {
             if (Restricted(update)) withdrawn = true;
         }
+        // On a join the host emits its current command catalog between the
+        // replay marker and the answer. It is not a new input or an idle
+        // witness. A later change still withdraws the existing permission.
+        else if (!answered && kind == "available_commands_update" && update["availableCommands"] is JsonArray)
+        {
+            if (Restricted(update)) withdrawn = true;
+        }
         else if (kind != "usage_update") withdrawn = true;
     }
 
@@ -223,7 +230,7 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
         lock (gate) withdrawn = true;
     }
 
-    internal async Task<MailboxStore.AcpClaim?> SubmitHeadAsync(CancellationToken ct)
+    internal async Task<MailboxStore.AcpClaim?> SubmitHeadAsync(CancellationToken ct, Func<bool>? stillAuthorized = null)
     {
         ct.ThrowIfCancellationRequested();
         Permission offer;
@@ -248,12 +255,12 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
         bool Commit()
         {
             lock (gate) if (!Eligible) return false;
-            if (!offer.CanSend(route, entry)) return false;
+            if (stillAuthorized?.Invoke() == false || !offer.CanSend(route, entry)) return false;
             claim = store.ClaimAcpHeadForTests(route.Target.Participant, route.Target.Agent, offer.Sequence, offer.Assignment, offer.Report);
             if (claim is null || claim.Id != offer.Id || !store.AcpClaimCurrentForTests(claim)) return false;
             lock (gate)
             {
-                if (!Eligible || ct.IsCancellationRequested) return false;
+                if (!Eligible || ct.IsCancellationRequested || stillAuthorized?.Invoke() == false) return false;
                 liveStart = evidence.Count;
                 dispatched = true;
                 return true;

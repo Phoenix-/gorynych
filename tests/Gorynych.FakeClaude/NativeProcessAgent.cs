@@ -15,6 +15,8 @@ internal static partial class NativeProcessAgent
         var calls = Path.Combine(directory, "calls.jsonl");
         var recording = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_RECORDING");
         var discovery = File.Exists(Path.Combine(directory, "pages.jsonl")) ? new Discovery(directory, root, recording) : null;
+        using var peers = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_PEERS_EXE") is { Length: > 0 } exe
+            ? new PeerScript(directory, exe) : null;
         var pilot = File.Exists(Path.Combine(directory, "pilot.json")) ? new Pilot(directory, cwd) : null;
         var receipts = new Dictionary<string, string>(StringComparer.Ordinal);
         async Task Pause(string point)
@@ -31,7 +33,7 @@ internal static partial class NativeProcessAgent
             var parameters = frame["params"];
             File.AppendAllText(calls, new JsonObject
             {
-                ["pid"] = Environment.ProcessId, ["method"] = method, ["params"] = parameters?.DeepClone(),
+                ["pid"] = Environment.ProcessId, ["method"] = method, ["params"] = peers is not null && method == "session/new" ? null : parameters?.DeepClone(),
             }.ToJsonString() + "\n");
             if (frame["id"] is null && (pilot is null || method != "session/cancel")) continue;
             void Reply(JsonObject result) => Console.WriteLine(new JsonObject
@@ -74,8 +76,18 @@ internal static partial class NativeProcessAgent
                     });
                     break;
                 case "session/new":
+                    if (peers is not null)
+                    {
+                        await peers.StartAsync(parameters?["mcpServers"]);
+                        Emit(JsonNode.Parse("""{"sessionUpdate":"available_commands_update","availableCommands":[]}""")!);
+                    }
                     State("idle");
                     Reply(new JsonObject { ["sessionId"] = root });
+                    if (File.Exists(Path.Combine(directory, "later-commands")))
+                    {
+                        await Pause("later-commands");
+                        Emit(JsonNode.Parse("""{"sessionUpdate":"available_commands_update","availableCommands":[]}""")!);
+                    }
                     break;
                 case "session/resume" when ((string?)parameters?["sessionId"] == root):
                     if (!string.IsNullOrEmpty(recording))
@@ -115,9 +127,13 @@ internal static partial class NativeProcessAgent
                     File.AppendAllLines(history, [input.ToJsonString()]);
                     Emit(input);
                     State("running");
+                    var early = peers is not null && File.Exists(Path.Combine(directory, "before-reply"))
+                        ? peers.AnswerAsync((string)parameters["prompt"]![0]!["text"]!) : null;
                     await Pause("before-reply");
                     Reply(new JsonObject { ["messageId"] = id });
                     await Pause("after-reply");
+                    if (peers is not null)
+                        answer["content"]![0]!["text"] = await (early ?? peers.AnswerAsync((string)parameters["prompt"]![0]!["text"]!));
                     if (File.Exists(Path.Combine(directory, "work.txt")))
                     {
                         await WorkAsync(directory, root, answer, Emit, Pause);

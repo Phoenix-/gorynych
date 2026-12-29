@@ -19,6 +19,7 @@ public sealed partial class ClientV2FaceTests
         internal readonly string Data = Directory.CreateDirectory(Path.Combine(home, "service")).FullName;
         internal readonly string Workspace = cwd ?? Directory.CreateDirectory(Path.Combine(home, "workspace")).FullName;
         internal readonly string Root = root;
+        internal bool ScriptedPeers { get; init; }
         internal string? Recording { get; init; }
         internal string? TreeRecording { get; init; }
         internal string[] OtherRoots { get; init; } = [];
@@ -101,6 +102,7 @@ public sealed partial class ClientV2FaceTests
                 if (!File.Exists(tool)) File.WriteAllText(tool, "");
                 info.Environment["PATH"] = home + Path.PathSeparator + info.Environment["PATH"];
                 info.Environment["GORYNYCH_TEST_NATIVE_FIXTURE"] = home;
+                if (ScriptedPeers) info.Environment["GORYNYCH_TEST_NATIVE_PEERS_EXE"] = exe;
                 info.Environment["GORYNYCH_TEST_NATIVE_RECORDING"] = Recording;
                 info.Environment["GORYNYCH_TEST_NATIVE_TREE_RECORDING"] = TreeRecording;
             }
