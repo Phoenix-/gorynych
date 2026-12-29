@@ -258,8 +258,9 @@ text or arrives before the response. Equal text has no role in this association.
   response to a new prompt. Deliver the terminal to the closing reader.
 * By default, reject a keyed submission before lookup, reservation or refresh.
   Preserve old receipts even if the visible transcript uses different IDs.
-  Commands, Steer, application mail and other content types are outside the
-  experiment.
+  Commands, Steer, application mail and other content types are outside
+  this prompt experiment. The [isolated process tests](native-steering.md)
+  handle corrections through a separately negotiated method.
 
 The catalog keeps the new root and its location. The experiment neither
 journals messages nor stores a second message ID, provisional title or new

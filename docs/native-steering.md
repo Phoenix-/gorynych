@@ -135,6 +135,42 @@ the test window. Run the printed `native_pilot.py --steer --check`
 command for the recorded directory. It verifies adapter calls and
 records independently of what the editor displayed.
 
+## Two tabs on one bridge
+
+[The recovery test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessSteeringRestore.cs)
+opens Amber and Blue with 520 additional messages per tab. Their old
+message IDs overlap. The bridge restores both selected writers after
+a graceful service restart or a crash. It receives the last historical
+message of each root again. Reopening sends no input.
+
+The same editor connection then starts both turns with identical text.
+Both adapters in this scripted test assign `input-2` within each root.
+Correct Blue first, then Amber. Blue must finish without ending Amber's
+turn. Each tab gets one fresh input and one matching answer. The bridge
+uses its normal echo behavior without requesting IDs in its replies.
+
+[The idle test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessSteeringIdle.cs)
+keeps one foreground turn running on the bridge while a direct reader
+leaves the neighboring tab. The normal ten-minute timer must close only
+the abandoned tab. The same text then reaches the active turn as a
+correction with its own ID. The adapter log must contain two resumes,
+one prompt, one close, one Steer and no cancellation.
+
+Set `GORYNYCH_TEST_NATIVE_IDLE=1` for this test alone. Optionally point
+`GORYNYCH_TEST_NATIVE_EXE` to an isolated Native AOT service binary.
+Both adapter profiles use local test doubles.
+
+```powershell
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeProcessPilotSteerAfterNeighborUnload'
+```
+
+On Windows, all four restart cases passed both on a managed service
+without `e_sqlite3.dll` and on Native AOT. On the managed copy the
+observer saw the idle close after 600.54 s for Codex and 600.55 s for
+Claude. On Native AOT it observed 600.04 s and 600.02 s respectively.
+Each trace used one adapter process and distinct IDs for the identical
+initial text and correction.
+
 ## Reproduction
 
 ```powershell

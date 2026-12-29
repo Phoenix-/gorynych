@@ -80,8 +80,8 @@ and a missing-library failure in the runtime copy. Both test phases use
 the second copy. The queue retains its own SQLite library. The probe
 selects scripted inputs only and leaves the two TRX reports and smoke logs
 in the printed directory. The transport phase covers 31 discovery checks
-and 109 [pilot checks](native-pilot.md) on one hosted adapter at a time,
-including 39 [checks for steering](native-steering.md).
+and 113 [pilot checks](native-pilot.md) on one hosted adapter at a time,
+including 43 [checks for steering](native-steering.md).
 The queue phase has 104 cases. The original 26 cover delivery, interruption
 and the [round trip between two services](native-mailbox-input.md#a-question-and-a-reply-across-two-runtimes).
 Another 44 exercise authorization after restart, competing input,

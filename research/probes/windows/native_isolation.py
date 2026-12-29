@@ -65,6 +65,7 @@ TRANSPORT = {
     "NativeProcessPilotSteerWaitsForEveryTextChunk": 1,
     "NativeProcessPilotSteerSpansDiscardedPages": 2,
     "NativeProcessPilotSteerDoesNotReplayAfterServiceLoss": 4,
+    "NativeProcessPilotSteerRestoresBothTabs": 4,
 }
 COORDINATION = {
     "NativeProcessMailboxSurvivesFreshRuntime": 6,

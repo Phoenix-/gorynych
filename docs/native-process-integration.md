@@ -29,13 +29,18 @@ directory empty so a corrected launch can use it.
 | --- | --- | --- |
 | `--native-test-mode read --native-test-root ID` | One explicit root | None |
 | `--native-test-mode read-many` with repeated `--native-test-root ID` | [Two to eight selected roots](native-multi-session.md) | None |
-| `--native-test-mode pilot` | [Selected tabs and new dialogs](native-pilot.md) | Unkeyed text on explicit writers and successfully created tabs |
+| `--native-test-mode pilot` | [Selected tabs and new dialogs](native-pilot.md) | Unkeyed text and [Steer](native-steering.md) on explicit writers and successfully created tabs |
 | `--native-test-mode continue --native-test-root ID` | Same as read | One plain text block per unkeyed prompt on an active v2 subscription |
-| `--native-test-mode new` | One direct v2 creation and its readers | Unkeyed text on the created opening |
+| `--native-test-mode new` | One direct v2 creation and its readers | Unkeyed text on the created opening. A direct client can opt in to [Steer](native-steering.md#steered-mail) there |
 | `--native-test-mode new-keys` | Same creation boundary | Also allow [adapter-owned keys](native-session-keys.md) over direct v2 on this opening |
 
-The test profile refuses other roots, v1 session calls, Steer, configuration
-changes and deletion. The bridge never advertises service receipt recovery
+The test profile refuses other roots, v1 session calls, configuration
+changes and deletion. Only `pilot` and direct unkeyed `new` can accept
+`_session/steering`. Both require negotiated IDs from the adapter,
+the current writable subscription and a running foreground turn. In
+`new`, the direct caller must also negotiate IDs. Neither a bridge
+joining `new` nor a client in `new-keys` can steer.
+The bridge never advertises service receipt recovery
 on this route. A request carrying a key cannot fall through to a service
 reservation. The ordinary service outside this profile keeps its own rules.
 The profile omits the archive capability. A viewer gets a read-only reason
@@ -197,8 +202,10 @@ While an ordinary bridge remains connected, an internal resume can deliver
 the same headers again by ID. Its private replay marker stays inside the link.
 The old local journal and accepted receipt remain byte-for-byte unchanged.
 A v1 client on the same pipe cannot list, load or submit a prompt during
-an active v2 conversation. Neither v2 client can request a service receipt
-or send a Steer on that conversation. These checks run after a restart.
+an active v2 conversation. In `continue`, neither v2 client can request
+a service receipt or send a Steer. These checks run after a restart.
+[Separate pilot tests](native-steering.md#two-tabs-on-one-bridge) steer
+both tabs after reconnect and the active tab after a neighbor unloads.
 
 A second service started with `new` or `new-keys` has no selected root yet.
 The surviving host can replay a buffered compatibility copy of the previous

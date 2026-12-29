@@ -33,10 +33,16 @@ Keep the previous installation and its data available for rollback.
   explicitly on their current connections. Exercise reconnection with
   [peer tools](native-peer-tools.md) on existing roots. The current test
   provisions tools at creation and reopens history without them.
-- [ ] From Zed and from the other peer, send a normal message and a Steer
-  during an active turn. Verify replies both ways, including a wake from
-  idle. Check exact recipients, matching input IDs and no extra starts
-  after a disconnect before or after acknowledgement.
+- [x] Verify [Steer on the editor bridge and between fresh peers](native-steering.md).
+  Check both adapter directions, linked replies and waking an idle sender.
+  Match live inputs to replay by root, ID and complete text. Exercise
+  loss of a reader or service on either side of the adapter reply on
+  the scripted stand. One correction must never count as two insertions.
+- [ ] In Zed, [queue a correction and click Steer](native-steering.md#editor-check).
+  Check the actual queue, one visible user message per input and the reply.
+  Repeat with the two existing pilot peers after their tools have been
+  authorized on the reopened connections. The bridge and fresh pair
+  checks above do not establish this.
 - [ ] Exercise harness start, cancel, stop, idle unload and restart during
   a working day. Preserve active turns, permission requests and background
   work through client reconnects. Verify that restarting the service does
