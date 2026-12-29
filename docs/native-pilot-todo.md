@@ -20,12 +20,14 @@ Keep the previous installation and its data available for rollback.
   65,536-row and 64 MiB limits and discard delivered live messages.
   Check a second reader, cancellation, a missing child marker and two
   interleaved command histories on one host.
-- [ ] Test the two full working histories on isolated copies, individually
-  and together on one host. Measure actual ACP rows, bytes and time to
-  first output. Include real commands, subagents and a second reader.
-  Check the first live update for both roots and repeat after a reconnect
-  with a busy tab whose prefix has left the buffer. A partial opening must
-  never grant input.
+- [x] [Compare both working histories](native-streaming.md#read-only-comparison-with-codex)
+  with the output of an isolated pilot host and two stdio clients.
+  Measure ACP updates, bytes and time to first output using read-only
+  native snapshots, including commands and a real subagent.
+- [ ] On isolated copies, check the first live update for both roots and
+  repeat after a reconnect with a busy tab whose prefix has left the
+  buffer. A partial opening must never grant input. A native read without
+  a writer cannot verify this transition.
 - [ ] Reopen the same two roots by machine, adapter and native session ID.
   Compare history and replies in Zed. Grant the two peers communication
   explicitly on their current connections. Exercise reconnection with

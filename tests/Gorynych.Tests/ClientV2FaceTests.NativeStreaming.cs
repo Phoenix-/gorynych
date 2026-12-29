@@ -55,6 +55,66 @@ public sealed partial class ClientV2FaceTests
     [TestMethod]
     [DataRow("codex-acp")]
     [DataRow("claude-acp")]
+    public async Task NativeStreamingRelaysAResourceInALongToolHistory(string name)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(name, existing: name, pilot: true, process: true, ring: 8, work: true);
+        await using var client = await lab.Connect(ct);
+        var tool = JsonNode.Parse("""
+            {"sessionUpdate":"tool_call_update","toolCallId":"file","status":"completed","content":[
+              {"type":"content","content":{"type":"resource_link","name":"file","uri":"file:///test/no-open","_meta":{"test":1}}}
+            ]}
+            """)!.AsObject();
+        var blocks = JsonNode.Parse("""
+            [{"type":"resource","resource":{"uri":"test:one","text":"body"}},
+             {"type":"resource","resource":{"uri":"test:two","blob":"AQI="}},
+             {"type":"audio","data":"AA==","mimeType":"audio/wav"},
+             {"type":"_test.ext","arbitrary":{"terminalId":"not-a-reference"}}]
+            """)!.AsArray();
+        lab.History = async () =>
+        {
+            for (int i = 0; i < 300; ++i) await lab.Message("agent_message", $"answer-{i}", "before reference");
+            await lab.Emit(tool.DeepClone().AsObject());
+            await lab.Emit(new() { ["sessionUpdate"] = "agent_message", ["messageId"] = "details", ["content"] = blocks.DeepClone() });
+        };
+        await FollowLab.Open(client, ct);
+        await lab.Active(1, ct);
+        var received = client.Rows.Single(r => (string?)r["toolCallId"] == "file");
+        Assert.IsTrue(JsonNode.DeepEquals(tool["content"], received["content"]));
+        Assert.IsTrue(JsonNode.DeepEquals(blocks, client.Rows.Single(r => (string?)r["messageId"] == "details")["content"]));
+        Assert.AreEqual(1, client.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete"));
+        Assert.IsEmpty(lab.Calls);
+        lab.NoJournal();
+    }
+
+    [TestMethod]
+    [DataRow("""{"type":"resource_link","uri":"test:one"}""")]
+    [DataRow("""{"type":"resource","resource":{"uri":"test:two"}}""")]
+    [DataRow("""{"type":"audio","mimeType":"audio/wav"}""")]
+    [DataRow("""{"type":null}""")]
+    public async Task NativeStreamingMalformedBlocksCannotAuthorizeTheReader(string bad)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = limit.Token;
+        const string name = "codex-acp";
+        await using var lab = new NativeSessionLab(name, existing: name, pilot: true, process: true, work: true);
+        await using var client = await lab.Connect(ct);
+        lab.History = () => lab.Emit(new()
+        {
+            ["sessionUpdate"] = "agent_message", ["messageId"] = "bad",
+            ["content"] = new JsonArray(JsonNode.Parse(bad)),
+        });
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => FollowLab.Open(client, ct));
+        Assert.IsFalse(client.Rows.Any(r => (string?)r["sessionUpdate"] == "replay_complete"));
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => client.Rpc.SendRequestAsync("session/prompt", Prompt("early"), ct));
+        Assert.IsEmpty(lab.Calls);
+        lab.NoJournal();
+    }
+
+    [TestMethod]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
     public async Task NativeStreamingAnInvalidSuffixCannotAuthorizeThePrefix(string name)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(25));
