@@ -188,6 +188,84 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    [DataRow("codex-acp", false, false)]
+    [DataRow("claude-acp", false, false)]
+    [DataRow("codex-acp", true, false)]
+    [DataRow("claude-acp", true, false)]
+    [DataRow("codex-acp", false, true)]
+    [DataRow("claude-acp", false, true)]
+    public async Task NativeStreamingAnInvalidTailWaitsForTheLoadReplyOrCancellation(
+        string name, bool invalidBlock, bool cancel)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(name, existing: name, pilot: true, process: true, ring: 8);
+        await using var client = await lab.Connect(ct);
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tail = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Wire? wire = null;
+        lab.History = async () =>
+        {
+            wire = lab.Hosts.WireOf(lab.Hosts[name]);
+            wire.HoldBackFromService(line =>
+            {
+                if (JsonNode.Parse(line)?["result"]?["_meta"]?["gorynych/nativeRead"] is not JsonObject read ||
+                    read["position"] is null) return false;
+                if (read["page"] is null) return answer.TrySetResult();
+                tail.TrySetResult();
+                return false;
+            });
+            wire.HoldBackFromLink(line =>
+            {
+                if (line.Contains("\"release\":true")) release.TrySetResult();
+                return false;
+            });
+            await lab.Message("user_message", "first", "invalid snapshot");
+            if (invalidBlock)
+                await lab.Emit(new()
+                {
+                    ["sessionUpdate"] = "agent_message", ["messageId"] = "bad",
+                    ["content"] = new JsonArray(new JsonObject { ["type"] = "resource_link" }),
+                });
+            else
+                await lab.Emit(new() { ["sessionUpdate"] = "subagent_update", ["sessionId"] = "missing-end" });
+        };
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var opening = FollowLab.Open(client, request.Token);
+        try
+        {
+            // Terminal page and session/load travel as independent replies.
+            // Hold the latter even after the host has delivered the former.
+            await Task.WhenAll(answer.Task, tail.Task).WaitAsync(ct);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
+                client.Rpc.SendRequestAsync("session/prompt", Prompt("early"), ct));
+            await Task.WhenAny(release.Task, Task.Delay(200, ct));
+            Assert.IsFalse(release.Task.IsCompleted, "The failed tail released a still outstanding load.");
+            Assert.IsFalse(opening.IsCompleted);
+            if (cancel)
+            {
+                await request.CancelAsync();
+                await Assert.ThrowsAsync<OperationCanceledException>(() => opening);
+                await release.Task.WaitAsync(ct);
+                await LinkHarness.Until(() => !lab.Feed.Relaying, "cancel pending load").WaitAsync(ct);
+            }
+        }
+        finally { if (wire is not null) await wire.LetGoToServiceAsync(); }
+
+        if (!cancel) await Assert.ThrowsExactlyAsync<JsonRpcException>(() => opening);
+        await release.Task.WaitAsync(ct);
+        Assert.IsEmpty(client.Rows);
+        lab.History = () => lab.Message("user_message", "fresh", "new start");
+        await FollowLab.Open(client, ct);
+        await lab.Active(1, ct);
+        Assert.AreEqual(2, lab.Resumes);
+        Assert.AreEqual(1, client.Rows.Count(r => (string?)r["messageId"] == "fresh"));
+        Assert.IsEmpty(lab.Calls);
+        lab.NoJournal();
+    }
+
+    [TestMethod]
     [DataRow("codex-acp")]
     [DataRow("claude-acp")]
     public async Task NativeStreamingAnInvalidSuffixCannotAuthorizeThePrefix(string name)

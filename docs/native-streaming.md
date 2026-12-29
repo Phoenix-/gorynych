@@ -30,10 +30,13 @@ apply to native subagents. Each announced address needs its own
    process working set also includes those copies and the runtime.
 3. [The service](../src/Gorynych.Service/SessionFeed.NativeRelay.cs) checks
    each address and validates the opening as it goes. It sends full pages
-   immediately. It waits for the ordered upstream response before sending
-   the final page. The response position must agree with the end of the
-   stream. A live update after the response cannot complete a broken
-   opening. Historical tool content and terminal output go directly to the
+   immediately. The host seals the last page at the adapter's reply.
+   The service waits for the host's load response before it validates
+   that page. This keeps an invalid tail from releasing the same root
+   to a new open while the previous load still owns it. The response
+   position must agree with the end of the stream. A live update after
+   the response cannot complete a broken opening.
+   Historical tool content and terminal output go directly to the
    client without a second compatibility transcript or a permanent index
    of completed messages. The pilot forwards
    [ACP v2 content](https://agentclientprotocol.com/protocol/v2/content)
