@@ -267,3 +267,40 @@ This checks the two adapters on newly established connections. The
 existing-root test uses an explicit supervisor and scripted adapters.
 It does not install a peer server into an existing native conversation,
 reconnect an old tool lease or transfer authority from another profile.
+
+For an existing conversation, opening history again can change its
+tools. The pilot sends an empty `mcpServers` list on a fresh resume
+(`Conductor.NativeRelay.cs`). In Claude ACP `276c49c`, resuming the
+active session calls `setMcpServers` with the new list. Codex ACP
+`8128d32` treats an old or new nonempty list as a refresh, even when
+the entries are identical. It refuses that refresh during a turn,
+an outstanding subagent operation or another pending open. Before
+testing peer tools on an existing conversation, bind them to an
+explicitly approved session and connection, and exercise renewal
+and detachment while idle. Reading history does not grant that access.
+
+## Replaying the live captures offline
+
+Keep the three private recording directories for each adapter in the
+order shown below. The sender and recipient come from opposite runs
+of the pair. The test only reads the captured JSONL files. It checks
+the two original input IDs against the receipts, then compares the
+complete text of the live and cold messages, including whitespace.
+
+```powershell
+$env:GORYNYCH_RECORDED_CLAUDE_STEERING = @($claudeUser, $claudeSender, $claudeRecipient) -join [IO.Path]::PathSeparator
+$env:GORYNYCH_RECORDED_CODEX_STEERING = @($codexUser, $codexSender, $codexRecipient) -join [IO.Path]::PathSeparator
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeProcessRecordedSteeringOverTwoBridges'
+```
+
+Use absolute directory paths. Each profile replays the cold root
+updates before the marker under three fresh addresses on a scripted
+adapter. Two stdio bridges open those tabs in opposite orders. After
+a service restart they must recover all three on the retained host.
+The check compares each message and tool update in sequence on both
+passes. The bridge consumes the second replay marker internally.
+The projection omits cursors and removes a null `capabilities` field
+from tool updates. A non-null value in this fixture fails the check.
+No recorded tool is executed. The adapter log must contain one
+initialization, two resumes per address and no new session, prompt,
+Steer or cancel.
