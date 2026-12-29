@@ -33,7 +33,7 @@ internal static partial class NativeProcessAgent
             {
                 ["pid"] = Environment.ProcessId, ["method"] = method, ["params"] = parameters?.DeepClone(),
             }.ToJsonString() + "\n");
-            if (frame["id"] is null) continue;
+            if (frame["id"] is null && (pilot is null || method != "session/cancel")) continue;
             void Reply(JsonObject result) => Console.WriteLine(new JsonObject
             {
                 ["jsonrpc"] = "2.0", ["id"] = frame["id"]!.DeepClone(), ["result"] = result,

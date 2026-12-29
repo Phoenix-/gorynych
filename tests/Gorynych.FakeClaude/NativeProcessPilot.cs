@@ -8,6 +8,7 @@ internal static partial class NativeProcessAgent
     sealed class Pilot(string home, string cwd)
     {
         Action? late;
+        readonly HashSet<string> awaiting = new(StringComparer.Ordinal);
         readonly string catalog = Path.Combine(home, "pilot.json");
         readonly string history = Path.Combine(home, "pilot-events.jsonl");
         readonly JsonArray sessions = JsonNode.Parse(File.ReadAllText(Path.Combine(home, "pilot.json")))!.AsArray();
@@ -98,6 +99,13 @@ internal static partial class NativeProcessAgent
                         ["content"] = new JsonArray(new JsonObject { ["type"] = "text",
                             ["text"] = (string)selected["title"]! + " reply " + number }),
                     };
+                    var waiting = Path.Combine(home, "await-cancel");
+                    if (File.Exists(waiting) && File.ReadAllText(waiting) == root)
+                    {
+                        awaiting.Add(root!);
+                        reply(new JsonObject { ["messageId"] = id });
+                        return;
+                    }
                     if (File.Exists(Path.Combine(home, "work.txt")))
                     {
                         reply(new JsonObject { ["messageId"] = id });
@@ -120,6 +128,9 @@ internal static partial class NativeProcessAgent
                         File.WriteAllText(Path.Combine(home, "ack-held"), "");
                     }
                     else Finish();
+                    return;
+                case "session/cancel":
+                    if (awaiting.Remove(root!)) State("idle", "cancelled");
                     return;
                 case "session/close" when selected is not null:
                     reply([]);

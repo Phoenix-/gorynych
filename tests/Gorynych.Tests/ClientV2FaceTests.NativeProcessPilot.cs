@@ -154,6 +154,47 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", true)]
+    [DataRow("claude-acp", false)]
+    [DataRow("codex-acp", false)]
+    [DataRow("claude-acp", true)]
+    public async Task NativeProcessPilotClosesIdleTabsWithoutCancellingAnActiveNeighbor(string name, bool explicitCancel)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(75));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        await lab.StartAsync(PilotMode, ct);
+        await using (var user = await lab.ClientAsync(PilotMode, true, ct))
+        {
+            await user.Resume(sample.First, ct);
+            await user.Resume(sample.Watch, ct);
+            var active = await PilotNew(user, lab.Workspace, ct);
+            await lab.CheckHostAsync(user, 1, ct);
+            File.WriteAllText(Path.Combine(sample.Home, "await-cancel"), active);
+            Assert.AreEqual("input-1", await PilotSend(user, active, ct));
+            await LinkHarness.Until(() => user.Routed.Any(r => r.Address == active && (string?)r.Update["state"] == "running"),
+                "acknowledged pilot prompt still running").WaitAsync(ct);
+            await DiscoveryClose(user, sample.First, ct);
+            await DiscoveryClose(user, sample.Watch, ct);
+            Assert.IsEmpty(lab.Calls("session/cancel"));
+            if (explicitCancel)
+            {
+                await user.Rpc.SendNotificationAsync("session/cancel", new JsonObject { ["sessionId"] = active });
+                await LinkHarness.Until(() => Cancelled() == 1, "explicit pilot cancel").WaitAsync(ct);
+            }
+            await DiscoveryClose(user, active, ct);
+            int Cancelled() => user.Routed.Count(r => r.Address == active && (string?)r.Update["stopReason"] == "cancelled");
+            Assert.AreEqual(1, Cancelled());
+            Assert.AreEqual(active, (string?)lab.Calls("session/cancel").Single()["params"]!["sessionId"]);
+        }
+        await lab.StopAsync(restart: false);
+        Assert.HasCount(3, lab.Calls("session/close"));
+        Assert.HasCount(1, lab.Calls("session/prompt"));
+        lab.CheckDisk(PilotText);
+    }
+
+    [TestMethod, DoNotParallelize]
     [DataRow("codex-acp")]
     [DataRow("claude-acp")]
     public async Task NativeProcessPilotLimitsCreationAndPreservesEarlierGrants(string name)
@@ -251,6 +292,9 @@ public sealed partial class ClientV2FaceTests
             await PilotWait(observer, created, "New sample 5 reply 2", ct);
             Assert.AreEqual("input-2", await PilotSend(user, sample.First, ct));
             await PilotWait(user, sample.First, "Amber reply 2", ct);
+            await LinkHarness.Until(() => user.Routed.Any(r => r.Address == sample.First &&
+                (string?)r.Update["stopReason"] == "end_turn"), "idle before closing the restored tabs").WaitAsync(ct);
+            foreach (var id in roots) await DiscoveryClose(user, id, ct);
         }
         await lab.StopReattachedAsync();
         Assert.HasCount(1, lab.Calls("session/new"));

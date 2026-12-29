@@ -26,6 +26,17 @@ The response carries the ID assigned by the adapter. A missing reply
 never triggers an automatic resend. A root, an entity kind and an ID
 identify one visible message. Its text or ID alone cannot do so.
 
+## Closing a tab
+
+The pilot checks the current reader's state again before translating
+[close](https://agentclientprotocol.com/protocol/v2/session-setup)
+into a cancellation. A confirmed idle writer with no outstanding prompt,
+question or uncertain submission needs no extra `session/cancel`.
+The service still withdraws the closing client's access and closes the
+session upstream when the last reader releases it. Closing an active
+writer forwards the cancel and waits for the terminal state. An explicit
+cancel from a writer still reaches the adapter.
+
 ## Creating a tab
 
 An empty selection supports starting from scratch. A successful

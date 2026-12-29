@@ -305,6 +305,7 @@ internal sealed partial class SessionFeed
         internal CancellationToken Lifetime => lifetime.Token;
         internal NativeKeyWrites? KeyWrites;
         internal bool? ForegroundActive;
+        internal bool Idle;
         internal bool CanSnapshot;
         internal readonly JsonObject Result = result;
         internal readonly List<NativeTranscript.Frame> Frames = [];
@@ -437,7 +438,11 @@ internal sealed partial class SessionFeed
                     Frames.AddRange(rows);
                     CanSnapshot = canSnapshot;
                     if (rows.LastOrDefault(f => f.Session == feed.SessionId && f.Kind == "state_update") is { } state)
-                        ForegroundActive = UpdateMetadata.Text(state.Value["state"]) is "running" or "requires_action";
+                    {
+                        var activity = UpdateMetadata.Text(state.Value["state"]);
+                        ForegroundActive = activity is "running" or "requires_action";
+                        Idle = activity == "idle";
+                    }
                     var busy = work && ForegroundActive == true;
                     if (!busy && !transcript.HasBackground) feed.nativeUse = null;
                     else if (feed.nativeUse is not { Returning: false } held || held.Source != Link.Rpc ||
@@ -625,9 +630,22 @@ internal sealed partial class SessionFeed
         {
             if (!Current()) return;
             feed.CancelV2Prompts();
+            var closingPilot = origin == "service" && feed.NativeSelection is { Pilot: true };
+            if (closingPilot) await stream.RefreshAsync(stream.Lifetime);
             await feed.ForwardGate.WaitAsync();
             try
             {
+                // A tab can be closed while its neighbor is running. Only
+                // omit the implicit cancel on positive evidence from this
+                // opening. An accepted prompt can still be waiting for its
+                // first state update. An explicit user cancel always passes.
+                if (closingPilot)
+                {
+                    lock (feed.clientsGate)
+                        if (!CurrentUnderGate || stream.Idle && !stream.UncertainInput &&
+                            feed.PendingAdapterPrompt is null && feed.PendingRequests == 0 && feed.Asking == 0)
+                            return;
+                }
                 await stream.Link.Rpc.SendGuardedNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject
                 {
                     ["sessionId"] = feed.SessionId,
