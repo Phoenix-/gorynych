@@ -60,6 +60,14 @@ is pending. Concurrent creation requests can be refused. The profile
 accepts one absolute workspace and an empty MCP server list for each
 new tab. It never gives a new tab ownership of idempotency keys.
 
+The empty-selection test uses the same bridge to create eight dialogs and
+close six. Two dialogs receive the same input and have identical message
+IDs. After a service restart or crash the two open tabs resume on the
+original host. The other six remain listed. A closed tab cannot accept
+input until it has been opened again. The test reopens one of them
+explicitly and verifies that the adapter saw exactly three resumes, four
+prompts, eight creations and no cancellations.
+
 ## Restarting a service
 
 A bridge repeats the original selection on reconnect. An isolated

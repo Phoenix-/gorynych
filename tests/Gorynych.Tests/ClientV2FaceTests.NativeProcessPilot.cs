@@ -126,6 +126,75 @@ public sealed partial class ClientV2FaceTests
         await LinkHarness.Until(() => PilotAnswers(reader, root).Contains(answer), "addressed pilot answer", 15000).WaitAsync(ct);
 
     [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", false)]
+    [DataRow("claude-acp", true)]
+    [DataRow("codex-acp", true)]
+    [DataRow("claude-acp", false)]
+    public async Task NativeProcessPilotStartsEmptyAndRetainsClosedTabs(string name, bool crash)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(80));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        lab.PilotViewers = lab.PilotWriters = [];
+        var service = await lab.StartAsync(PilotMode, ct);
+        List<string> roots = [];
+        await using (var user = await lab.ClientAsync(PilotMode, true, ct))
+        {
+            async Task CheckList()
+            {
+                var page = await DiscoveryList(user, null, ct);
+                CollectionAssert.AreEquivalent(roots, page["sessions"]!.AsArray()
+                    .Select(s => (string)s!["sessionId"]!).ToArray());
+            }
+            await CheckList();
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => user.Resume(sample.First, ct));
+            for (int i = 0; i < NativeDiscovery.Limit; i++)
+            {
+                var created = await PilotNew(user, lab.Workspace, ct);
+                CollectionAssert.DoesNotContain(roots, created);
+                roots.Add(created);
+                if (i >= 2) await DiscoveryClose(user, created, ct);
+            }
+            await lab.CheckHostAsync(user, 1, ct);
+            await CheckList();
+
+            async Task SendPair(int number)
+            {
+                for (int i = 0; i < 2; i++)
+                {
+                    Assert.AreEqual("input-" + number, await PilotSend(user, roots[i], ct));
+                    await PilotWait(user, roots[i], $"New sample {i + 5} reply {number}", ct);
+                    await LinkHarness.Until(() => user.Routed.Count(r => r.Address == roots[i] &&
+                        (string?)r.Update["stopReason"] == "end_turn") == number, "pilot turn ended").WaitAsync(ct);
+                }
+            }
+
+            await SendPair(1);
+            if (crash) await lab.CrashServiceAsync();
+            else await lab.StopAsync(restart: true);
+            await LinkHarness.Until(() => roots.Take(2).All(id => PilotAnswers(user, id).Length == 2),
+                "two new dialogs on the returning host", 25000).WaitAsync(ct);
+            var status = await user.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+            Assert.AreNotEqual(service, (int)status!["processId"]!);
+            await lab.CheckHostAsync(user, 1, ct);
+            await CheckList();
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotNew(user, lab.Workspace, ct));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(user, roots[2], ct));
+            await SendPair(2);
+            await user.Resume(roots[2], ct);
+            foreach (var id in roots.Take(3)) await DiscoveryClose(user, id, ct);
+        }
+        await lab.StopReattachedAsync();
+        Assert.HasCount(NativeDiscovery.Limit, lab.Calls("session/new"));
+        Assert.HasCount(4, lab.Calls("session/prompt"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+        CollectionAssert.AreEquivalent(roots.Take(3).ToArray(), lab.Calls("session/resume")
+            .Select(c => (string)c["params"]!["sessionId"]!).ToArray());
+        lab.CheckDisk(PilotText, "New sample");
+    }
+
+    [TestMethod, DoNotParallelize]
     [DataRow("codex-acp", true)]
     [DataRow("claude-acp", true)]
     [DataRow("codex-acp", false)]
