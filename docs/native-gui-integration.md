@@ -15,6 +15,7 @@ in its normal per-user location, run these commands from the repository root.
 dotnet build tests/Gorynych.Tests -c Release
 python research/probes/windows/native_gui.py --adapter claude-acp --open
 python research/probes/windows/native_gui.py --adapter codex-acp --viewer --open
+python research/probes/windows/native_gui.py --adapter codex-acp --two-sessions --open
 ```
 
 Without `--open` the [probe](../research/probes/windows/native_gui.py) only
@@ -24,6 +25,9 @@ running editor. The test server always runs the scripted executable, including
 when its adapter name is `codex-acp`. It never runs a model or a shell command.
 The fixture retains its local inputs and outputs for inspection. Use sample
 text only.
+
+For `--two-sessions`, follow the [two-tab restart check](native-multi-session.md#reproduction).
+The other profiles use a single dialog.
 
 1. Choose **Stay in Restricted Mode**. If the threads sidebar is hidden,
    open it with the lower-left button. Select **same question**. The two

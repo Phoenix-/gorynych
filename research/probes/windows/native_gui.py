@@ -9,7 +9,33 @@ import tempfile
 import uuid
 
 
-def prepare(adapter, viewer):
+def write_two_sessions(home, first, second):
+    # The two conversations deliberately reuse both message IDs and the
+    # question. Only the session ID determines where each answer belongs.
+    def item(root, title):
+        return {"sessionId": root, "cwd": str(home / "workspace"), "title": title}
+
+    with (home / "pages.jsonl").open("w", encoding="utf-8") as pages:
+        for page in [
+            {"sessions": [item(first, "Amber report")], "nextCursor": ""},
+            {"sessions": [item(str(uuid.uuid4()), "Outside the selection")], "nextCursor": "after/2"},
+            {"sessions": [item(second, "Blue report")]},
+        ]:
+            print(json.dumps(page), file=pages)
+    with (home / "histories.jsonl").open("w", encoding="utf-8") as history:
+        for session, answer in [(first, "Amber sample 207-A"), (second, "Blue sample 207-B")]:
+            for update in [
+                {"sessionUpdate": "user_message", "messageId": "same",
+                 "content": [{"type": "text", "text": "Read the sample report."}]},
+                {"sessionUpdate": "agent_message", "messageId": "answer",
+                 "content": [{"type": "text", "text": answer}]},
+                {"sessionUpdate": "replay_complete"},
+                {"sessionUpdate": "state_update", "state": "idle", "background": []},
+            ]:
+                print(json.dumps({"sessionId": session, "update": update}), file=history)
+
+
+def prepare(adapter, viewer, two_sessions=False):
     repo = Path(__file__).resolve().parents[3]
     build = "bin/Release/net10.0"
     service = repo / "src/Gorynych.Service" / build / "Gorynych.Service.exe"
@@ -26,25 +52,33 @@ def prepare(adapter, viewer):
     for folder in (data, profile / "config", workspace):
         folder.mkdir(parents=True)
     (home / "root.txt").write_text(root, encoding="utf-8")
-    (home / "work.txt").write_text("interactive", encoding="utf-8")
-    (home / "hold-work").touch()
+    if not two_sessions:
+        (home / "work.txt").write_text("interactive", encoding="utf-8")
+        (home / "hold-work").touch()
     # The upstream launcher checks for a native executable on PATH. The
     # fixture ignores the path and handles all ACP traffic in its own process.
     (home / (adapter.split("-")[0] + ".exe")).touch()
-    with (home / "source.jsonl").open("w", encoding="utf-8") as history:
-        for role, text in [("user", "Sample request GYN207"), ("agent", "Verified reply ORANGE-207")]:
-            print(json.dumps({
-                "sessionUpdate": role + "_message", "messageId": str(uuid.uuid4()),
-                "content": [{"type": "text", "text": text}],
-            }), file=history)
+    if two_sessions:
+        second = str(uuid.uuid4())
+        write_two_sessions(home, root, second)
+    else:
+        with (home / "source.jsonl").open("w", encoding="utf-8") as history:
+            for role, text in [("user", "Sample request GYN207"), ("agent", "Verified reply ORANGE-207")]:
+                print(json.dumps({
+                    "sessionUpdate": role + "_message", "messageId": str(uuid.uuid4()),
+                    "content": [{"type": "text", "text": text}],
+                }), file=history)
 
     args = [
         "acp", "--agent", adapter, "--pipe", pipe, "--data", str(data),
         "--agents", adapter, "--default-agent", adapter, "--hosts", "on",
         "--no-channel", "--no-peers", "--upstream-acp-v2", adapter,
         f"--{adapter}-executable", str(fake),
-        "--native-test-mode", "read" if viewer else "continue", "--native-test-root", root,
+        "--native-test-mode", "read-many" if two_sessions else "read" if viewer else "continue",
+        "--native-test-root", root,
     ]
+    if two_sessions:
+        args += ["--native-test-root", second]
     settings = {
         "feature_flags": {"acp-beta": "on"},
         "auto_update": False, "telemetry": {"diagnostics": False, "metrics": False},
@@ -64,6 +98,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adapter", choices=["claude-acp", "codex-acp"], default="claude-acp")
     parser.add_argument("--viewer", action="store_true", help="Check the read-only composer.")
+    parser.add_argument("--two-sessions", action="store_true", help="List two read-only conversations on one bridge.")
     parser.add_argument("--background-seconds", type=int, default=5, metavar="1..45",
                         help="Hold the terminal open for a manual service restart (default 5).")
     parser.add_argument("--open", action="store_true", help="Open the disposable profile in Zed Gorynych.")
@@ -76,7 +111,7 @@ def main():
     if args.open and not zed.is_file():
         raise SystemExit(f"Zed Gorynych not found at {zed}")
 
-    home, service, pipe = prepare(args.adapter, args.viewer)
+    home, service, pipe = prepare(args.adapter, args.viewer, args.two_sessions)
     print(f"Fixture: {home}\nPipe: {pipe}", flush=True)
     if not args.open:
         return
@@ -85,12 +120,14 @@ def main():
     env = dict(os.environ, ZED_STATELESS="1", GORYNYCH_TEST_REQUIRE_ISOLATION="1",
                GORYNYCH_TEST_NATIVE_FIXTURE=str(home), PATH=str(home) + os.pathsep + os.environ["PATH"])
     env.pop("GORYNYCH_TEST_NATIVE_RECORDING", None)
+    env.pop("GORYNYCH_TEST_NATIVE_TREE_RECORDING", None)
     workspace = home / "workspace"
-    print("Stay in Restricted Mode. Open 'same question' in the threads sidebar.", flush=True)
-    if not args.viewer:
+    titles = "'Amber report' and 'Blue report'" if args.two_sessions else "'same question'"
+    print(f"Stay in Restricted Mode. Open {titles} in the threads sidebar.", flush=True)
+    if not args.viewer and not args.two_sessions:
         print(f"Send one test line and choose Reject once. Background output follows in {args.background_seconds}s.",
               flush=True)
-        print(f'Optional restart in PowerShell: & "{service}" restart --pipe {pipe} --no-wait', flush=True)
+    print(f'Optional restart in PowerShell: & "{service}" restart --pipe {pipe} --no-wait', flush=True)
     with subprocess.Popen([zed, "--user-data-dir", home / "zed", "--foreground", workspace],
                           cwd=workspace, env=env) as editor:
         while editor.poll() is None:
