@@ -6,6 +6,76 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
+    // The byte window can move on a newly created tab long before the row
+    // window fills. Another tab with the same IDs and input still fits.
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", true)]
+    [DataRow("claude-acp", false)]
+    public async Task NativeProcessStreamsCreatedTabAfterByteEviction(string name, bool bridge)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var ct = limit.Token;
+        const int turns = 6;
+        const string sentinel = "created-tab-byte-window";
+        string text = sentinel + new string('x', 96 * 1024);
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        lab.PilotViewers = lab.PilotWriters = [];
+        await lab.StartAsync(PilotMode, ct);
+        string large;
+        await using (var first = await lab.ClientAsync(PilotMode, bridge, ct))
+        await using (var second = await lab.ClientAsync(PilotMode, !bridge, ct))
+        {
+            large = await PilotNew(first, lab.Workspace, ct);
+            var small = await PilotNew(first, lab.Workspace, ct);
+            Assert.AreNotEqual(large, small);
+            for (int i = 1; i <= turns; i++)
+            {
+                Assert.AreEqual($"input-{i}", await PilotSend(first, large, ct, text));
+                await Wait(first, large, i);
+            }
+            Assert.AreEqual("input-1", await PilotSend(first, small, ct, text));
+            await Wait(first, small, 1);
+            await second.Resume(small, ct);
+            Assert.IsEmpty(lab.Calls("session/resume"));
+            await second.Resume(large, ct);
+            Check(second, small, 1, 6);
+            Check(second, large, turns, 5);
+            Assert.AreEqual($"input-{turns + 1}", await PilotSend(second, large, ct, text));
+            await Wait(first, large, turns + 1);
+            await Wait(second, large, 1);
+            foreach (var reader in new[] { first, second })
+            {
+                Check(reader, small, 1, 6);
+                Check(reader, large, turns + 1, 5);
+            }
+
+            Task Wait(ProcessReader reader, string root, int count) =>
+                LinkHarness.Until(() => reader.Routed.Count(r => r.Address == root && TurnEnd(r.Update)) == count,
+                    "live turn on created tab", 20000).WaitAsync(ct);
+
+            void Check(ProcessReader reader, string root, int count, int tab)
+            {
+                var rows = reader.Routed.Where(r => r.Address == root).Select(r => r.Update).ToArray();
+                Assert.AreEqual(reader == first ? 0 : 1, rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete"));
+                Assert.AreEqual(2 * count, rows.Count(r => r["messageId"] is not null));
+                var messages = NativeMessages(rows, trim: false);
+                Assert.HasCount(count * 2, messages);
+                for (int i = 1; i <= count; i++)
+                {
+                    Assert.IsTrue(messages[2 * i - 2] == ("user_message", $"input-{i}", text));
+                    Assert.AreEqual(("agent_message", $"answer-{i}", $"New sample {tab} reply {i}"), messages[2 * i - 1]);
+                }
+            }
+        }
+        await lab.StopAsync(restart: false);
+        Assert.HasCount(2, lab.Calls("session/new"));
+        Assert.AreEqual(large, (string?)lab.Calls("session/resume").Single()["params"]!["sessionId"]);
+        Assert.HasCount(turns + 2, lab.Calls("session/prompt"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+        lab.CheckDisk(sentinel, "New sample");
+    }
+
     // A disconnected observer cannot use an old opening or restart the
     // writer's busy session. It can ask for fresh history on the same RPC
     // once the adapter answers. Count rows as well as reconstructed IDs.

@@ -175,6 +175,17 @@ stayed within 1 MiB for each pair. The measurements include startup and
 reflect these runs only. Larger individual notifications, extra concurrent
 tabs and a growing live backlog can all increase memory use.
 
+`NativeProcessStreamsCreatedTabAfterByteEviction` opens two new tabs.
+The first gets six inputs of about 96 KiB each and the second gets one
+of the same inputs. A second reader reuses the short history and triggers
+exactly one adapter resume on the larger tab. Both readers then see one
+more explicit prompt and its reply on that tab. The two profiles passed
+with overlapping message IDs, no cancellations and no stored transcript.
+
+All twelve `NativeProcessStreams` cases also ran against a managed test
+copy without `e_sqlite3.dll`. The control copy passed the SQLite WAL
+check before the isolated run.
+
 `NativeProcessStreamsToReturningReaderAfterTheBusyTurn` drops a second
 reader after both clients receive 640 scripted messages. While the writer
 is busy the returning reader gets a refusal before any replay or input
