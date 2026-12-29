@@ -10,7 +10,7 @@ namespace Gorynych.Service;
 
 public sealed partial class Conductor
 {
-    ReportStore reports = null!;
+    ReportStore reports => Coordination.Reports;
     string? reportRecoveryFailure;
     internal ReportStore ReportStorage => reports;
     readonly ConcurrentDictionary<string, ReportAdmission> admittedReports = new(StringComparer.Ordinal);

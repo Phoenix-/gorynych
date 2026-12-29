@@ -8,7 +8,7 @@ namespace Gorynych.Service;
 
 public sealed partial class Conductor
 {
-    MailboxStore mailbox = null!;
+    MailboxStore mailbox => Coordination.Mailbox;
     Task mailboxHistoryPruning = Task.CompletedTask;
     internal MailboxStore ReplyMailbox => mailbox;
     internal Action? BeforeMailboxMarkStarted { get; set; }
@@ -38,7 +38,6 @@ public sealed partial class Conductor
 
     void InitializeMailbox()
     {
-        mailbox = options.MailboxStoreFactory?.Invoke() ?? new MailboxStore(Path.Combine(options.DataDirectory, "gorynych.db"), clock: options.Time);
         foreach (var group in mailbox.PendingSteerReadChecks().GroupBy(e => (Recipient: (string)e["recipient"]!, Batch: (string)e["steerBatch"]!)))
         {
             var check = group.First()["readCheck"]!;

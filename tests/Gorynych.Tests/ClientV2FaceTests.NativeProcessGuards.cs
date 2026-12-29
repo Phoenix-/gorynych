@@ -164,7 +164,7 @@ public sealed partial class ClientV2FaceTests
         }
         await lab.StopReattachedAsync();
         Assert.HasCount(2, lab.Calls("session/resume"));
-        Assert.HasCount(1, lab.Calls("session/list"));
+        Assert.HasCount(2, lab.Calls("session/list")); // The restarted process rediscovers the root once.
         Assert.HasCount(1, lab.Calls("session/prompt"));
         Assert.IsEmpty(lab.Calls("session/load"));
         Assert.IsEmpty(lab.Calls(GorynychProtocol.MethodPromptReceipt));

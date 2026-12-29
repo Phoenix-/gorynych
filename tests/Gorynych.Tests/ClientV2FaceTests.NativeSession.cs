@@ -64,7 +64,7 @@ public sealed partial class ClientV2FaceTests
             });
             adapter = new V2Upstream(source, observe: item => Raw.Enqueue(item.Update.DeepClone().AsObject()),
                 ingress: Ingress, nativePermissions: process);
-            Hosts = new InProcessHosts(_ => adapter) { Ingress = keySource ?? Ingress };
+            Hosts = new InProcessHosts(_ => adapter) { Ingress = keySource ?? Ingress, CaptureReports = !process };
             Journal = Path.Combine(Dir, "journal", SessionJournal.FileNameFor(Session));
             Service = new Conductor(new ConductorOptions
             {
@@ -76,7 +76,7 @@ public sealed partial class ClientV2FaceTests
             }, [adapter]);
             Hosts.Service = Service;
             if (existing is not null)
-                Service.Store.Update(Session, name, r => { r.Draft = false; r.Cwd = Dir; }, durable: true);
+                Service.Store.Update(Session, name, r => { r.Draft = false; r.Cwd = Dir; }, durable: !process);
         }
 
         internal async Task RestartKeyReaderAsync(bool dropFirst, CancellationToken ct, bool selected = true)

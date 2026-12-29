@@ -19,6 +19,11 @@ public sealed partial class Conductor
     {
         if (Interlocked.Exchange(ref nativeNewStarted, 1) != 0)
             throw new JsonRpcException(JsonRpcException.InvalidRequest, "This test host allows one creation.");
+        // A volatile catalog cannot exclude old service-owned receipts
+        // in a reused directory. Refuse delegation without opening a store.
+        var keys = options.NativePromptKeysForTests;
+        bool OldCatalog() => keys && NativeProcessForTests && SessionStorage.HasLegacyCatalogForTests(options.DataDirectory);
+        if (OldCatalog()) throw NativeHistoryUnavailable();
         var rpc = await host.OpenTargetAsync(null, ct);
         NativeHostRead.NewStart? reserved = null;
         try
@@ -28,7 +33,6 @@ public sealed partial class Conductor
                 throw NativeHistoryUnavailable();
 
             openingNative = rpc;
-            var keys = options.NativePromptKeysForTests;
             if (keys && host.Name is not ("codex-acp" or "claude-acp")) throw NativeHistoryUnavailable();
             var start = await NativeHostRead.BeforeNewAsync(link, ct, keys);
             reserved = start;
@@ -49,12 +53,12 @@ public sealed partial class Conductor
 
             nativeNewRoot = id;
             var feed = Feed(id);
-            if (!feed.NativeHistoryOnly || keys && feed.Journal.HasLegacyInputFilesForTests() ||
+            if (!feed.NativeHistoryOnly || OldCatalog() || keys && SessionStorage.HasLegacyInputFilesForTests(JournalPath(id)) ||
                 !host.MarkLiveFromOpen(id, rpc)) throw NativeHistoryUnavailable();
-            // The new native root must survive draft cleanup even if a prompt
-            // was dispatched and its reply was lost. Keep only the catalog.
+            // Never reap this root as an unprompted draft. The standalone
+            // runtime rebuilds its catalog from the adapter on restart.
             if (store.Update(id, host.Name, r => { r.Cwd = FolderPath.Normalize(request.Cwd); r.Draft = false; },
-                    durable: true) is not { Deleted: false } record || record.Agent != host.Name)
+                    durable: !NativeProcessForTests) is not { Deleted: false } record || record.Agent != host.Name)
                 throw NativeHistoryUnavailable();
             await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer, options.ReplayNativeWorkForTests,
                 ReadOnlyOf(response.Meta));

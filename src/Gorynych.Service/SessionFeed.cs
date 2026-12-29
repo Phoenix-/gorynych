@@ -10,7 +10,7 @@ namespace Gorynych.Service;
 /// keeps journal order, live delivery and replay consistent. A client that attaches during
 /// a replay sees the whole history and then every later update exactly once.
 /// </summary>
-internal sealed partial class SessionFeed(string sessionId, SessionJournal journal)
+internal sealed partial class SessionFeed(string sessionId, SessionJournal? journal)
 {
     // Both state ownership and delivery are serialized by gate, so a late host-loss callback
     // cannot replace a newer host's already-delivered observation.
@@ -1143,7 +1143,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     }
 
     public string SessionId { get; } = sessionId;
-    public SessionJournal Journal { get; } = journal;
+    public SessionJournal Journal => journal ?? throw new InvalidOperationException("The native runtime has no compatibility journal.");
     internal bool NativeHistoryOnly { get; init; }
     public int PendingRequests => Volatile.Read(ref pendingRequests);
 

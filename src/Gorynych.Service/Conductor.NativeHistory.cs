@@ -23,6 +23,27 @@ public sealed partial class Conductor
             PutInteractivity(meta, restriction ?? NativeViewer);
     }
 
+    // A surviving host may be blocked inside a permission request or a job.
+    // Do not put session/list ahead of the only client able to answer. Use
+    // the workspace of its previous follow on this connection only. A
+    // separate retake still has to prove the exact opening and its coverage.
+    bool TryRestoreNativeWorkspace(AgentHost host, JsonRpcConnection rpc, string root)
+    {
+        if (!NativeProcessForTests || !SelectedNativeRoot(root) || !feeds.TryGetValue(root, out var feed) ||
+            feed.Adopted is null && !feed.HasNativeWork && feed.Asking == 0 && feed.PendingRequests == 0) return false;
+        if (store.Get(root) is { Listed: true } known && known.Agent == host.Name &&
+            host.OnCurrentRoute(root, rpc, link => link.NativeRead, false)) return true;
+
+        var cwd = host.OnCurrentRoute<string?>(root, rpc, link =>
+            link.NativeRead && (feed.Adopted?.NativeOwner == rpc || feed.ReturningNativeBackground == rpc) &&
+            link.ReturningWorkspaces?[root] is JsonValue entry && entry.TryGetValue<string>(out var value) &&
+            Path.IsPathFullyQualified(value) ? value : null, null);
+        if (cwd is null) throw NativeHistoryUnavailable();
+        if (store.Get(root) is null)
+            store.Update(root, host.Name, r => r.Cwd = FolderPath.Normalize(cwd));
+        return true;
+    }
+
     // The test root can be read once or followed. Readers following the
     // same opening share its source, never their downstream writes.
     async Task<JsonObject> OpenNativeHistoryAsync(ClientConnection client, SessionUse use,
