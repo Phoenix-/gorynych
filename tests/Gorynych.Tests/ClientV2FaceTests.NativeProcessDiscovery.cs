@@ -382,6 +382,7 @@ public sealed partial class ClientV2FaceTests
             CheckDiscoveryReader(reader, sample, sample.First);
             sample.Pages();
             if (reason == "error") File.Delete(Path.Combine(sample.Home, "fail-page"));
+            await lab.CheckHostAsync(reader, 1, ct);
             await reader.Resume(sample.Second, ct);
             CheckDiscoveryReader(reader, sample, sample.Second);
             CheckDiscoveryReader(reader, sample, sample.First);
@@ -441,6 +442,9 @@ public sealed partial class ClientV2FaceTests
                 Assert.AreEqual(1, reader.Routed.Count(r => r.Address == child && (string?)r.Update["messageId"] == "answer"));
                 CheckDiscoveryReader(reader, sample, sample.Second, child: child);
             }
+            // StopAsync can wait for the host's log writer only after
+            // this fixture has captured the actual slot from status.
+            await lab.CheckHostAsync(reader, 1, ct);
         }
         await lab.StopAsync(false);
         lab.CheckDisk("child answer", sample.Answer(sample.Second));
