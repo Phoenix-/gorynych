@@ -50,6 +50,22 @@ uses a single ordinary text block, without an
 Reopening a session grants no rights over an old key. The stdio bridge can
 be used by the human observer. The coordinator never reconnects through it.
 
+## Mail to a created tab
+
+A [process test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessPilotMail.cs)
+creates a tab through the bridge. The queue opens it on a separate direct
+connection and approves an unstarted letter. A service restart invalidates
+that approval. If the original host survives, the new queue reader can be
+the first client to reopen the new tab. If the host is also replaced, the
+reader must wait for the user to select that ID explicitly. Either path
+requires fresh approval before submitting the letter.
+
+A person sends a copy of the exact envelope to another tab before the
+queue sends its message. Both tabs receive `input-2`. After a second full
+restart both are read-only. Only the addressed tab can confirm delivery.
+The test checks the saved attempt and the actual adapter calls, including
+the absence of a retry or a submission key on the wire.
+
 ## Process checks
 
 [Recovery tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessMailboxRecovery.cs)

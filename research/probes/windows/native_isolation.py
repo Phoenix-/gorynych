@@ -64,6 +64,7 @@ COORDINATION = {
     "NativeProcessMailboxRejectsRelocationAndReaderRights": 2,
     "NativeProcessMailboxChecksTheLastWriteBoundary": 6,
     "NativeProcessMailboxRequiresFreshAuthorityAfterBusyOrStaleStore": 2,
+    "NativeProcessMailboxRequiresFreshApprovalForACreatedTab": 4,
     "NativeProcessDelegationReturnsOneReportAcrossRestart": 2,
     "NativeProcessDelegationRechecksParentCancellation": 4,
     "NativeProcessDelegationRestartsWithoutReissuingAnAttempt": 10,
