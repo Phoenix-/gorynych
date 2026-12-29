@@ -67,7 +67,21 @@ public sealed partial class ClientV2FaceTests
     [DataRow("claude-acp", "CLAUDE", "root")]
     [DataRow("codex-acp", "CODEX", "missing")]
     [DataRow("codex-acp", "CODEX", "empty-child-control")]
-    public async Task NativeProcessDiscoveryRecordedPair(string name, string adapter, string shape)
+    public Task NativeProcessDiscoveryRecordedPair(string name, string adapter, string shape) =>
+        RecordedPairAsync(name, adapter, shape, treeWriter: null);
+
+    // Check the whole retained view before submitting one synthetic turn.
+    // The test double handles prompt only for its configured primary root.
+    // None of these input files is a target for writes.
+    [TestMethod, DoNotParallelize]
+    [DataRow("claude-acp", "CLAUDE", "root", false)]
+    [DataRow("claude-acp", "CLAUDE", "root", true)]
+    [DataRow("codex-acp", "CODEX", "missing", true)]
+    [DataRow("codex-acp", "CODEX", "empty-child-control", true)]
+    public Task NativeProcessRecordedPilotPair(string name, string adapter, string shape, bool treeWriter) =>
+        RecordedPairAsync(name, adapter, shape, treeWriter);
+
+    static async Task RecordedPairAsync(string name, string adapter, string shape, bool? treeWriter)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         var ct = limit.Token;
@@ -77,15 +91,18 @@ public sealed partial class ClientV2FaceTests
         Assert.IsFalse(history.Addresses.Intersect(tree.Addresses).Any());
         var sample = new DiscoveryCase(home) { First = history.Root, Second = tree.Root };
         sample.Pages();
-        File.WriteAllText(Path.Combine(home, "root.txt"), history.Root);
+        var mode = treeWriter is null ? ReadMany : PilotMode;
+        var (primary, secondary) = treeWriter is true ? (tree, history) : (history, tree);
+        File.WriteAllText(Path.Combine(home, "root.txt"), primary.Root);
         File.WriteAllText(Path.Combine(home, "overlap"), "");
-        await using var lab = new ProcessLab(name, home, history.Root)
+        await using var lab = new ProcessLab(name, home, primary.Root)
         {
-            OtherRoots = [tree.Root], Recording = history.PathOnDisk, TreeRecording = tree.PathOnDisk,
+            OtherRoots = [secondary.Root], Recording = primary.PathOnDisk, TreeRecording = secondary.PathOnDisk,
+            PilotWriters = [primary.Root], PilotViewers = [secondary.Root],
         };
-        await lab.StartAsync(ReadMany, ct);
-        await using (var ordinary = await lab.ClientAsync(ReadMany, true, ct))
-        await using (var direct = await lab.ClientAsync(ReadMany, false, ct))
+        await lab.StartAsync(mode, ct);
+        await using (var ordinary = await lab.ClientAsync(mode, true, ct))
+        await using (var direct = await lab.ClientAsync(mode, false, ct))
         {
             var start = Stopwatch.GetTimestamp();
             Task first = history.Incomplete
@@ -111,14 +128,40 @@ public sealed partial class ClientV2FaceTests
             Console.WriteLine($"NATIVE_PAIR {name} shape={shape} rows={ordinary.Routed.Count}/{direct.Routed.Count} " +
                 $"elapsedMs={Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} evidence={home}");
             await lab.CheckHostAsync(direct, 1, ct);
+            if (treeWriter is not null)
+            {
+                Assert.IsFalse(primary.Incomplete);
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(ordinary, secondary.Root, ct));
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => direct.Rpc.SendRequestAsync("session/prompt",
+                    Keyed(primary.Root, "pilot-key", PilotText), ct));
+                Assert.IsEmpty(lab.Calls("session/prompt"));
+                var id = await PilotSend(ordinary, primary.Root, ct);
+                foreach (var reader in new[] { ordinary, direct })
+                {
+                    // Recorded messages may have an empty header and continue in chunks.
+                    // Only the two fresh messages have the test agent's single-block shape.
+                    await LinkHarness.Until(() => reader.Routed.Any(r => (string?)r.Update["messageId"] == "answer-" + id),
+                        "answer after recorded history", 15000).WaitAsync(ct);
+                    foreach (var (expected, kind, text) in new[] { (id, "user_message", PilotText),
+                        ("answer-" + id, "agent_message", "reply-" + id) })
+                    {
+                        var row = reader.Routed.Single(r => (string?)r.Update["messageId"] == expected);
+                        Assert.AreEqual(primary.Root, row.Address);
+                        Assert.AreEqual(kind, (string?)row.Update["sessionUpdate"]);
+                        Assert.AreEqual(text, (string?)row.Update["content"]![0]!["text"]);
+                    }
+                }
+            }
         }
         await lab.StopAsync(false);
-        lab.CheckDisk([.. history.Sentinels(), .. tree.Sentinels()]);
+        lab.CheckDisk([.. history.Sentinels(), .. tree.Sentinels(), PilotText]);
         var opens = lab.Calls("session/resume");
         CollectionAssert.AreEquivalent(new[] { history.Root, tree.Root },
             opens.Select(c => (string)c["params"]!["sessionId"]!).ToArray());
         Assert.AreEqual(1, opens.Select(c => (int)c["pid"]!).Distinct().Count());
-        foreach (var method in new[] { "session/new", "session/prompt", "session/cancel" }) Assert.IsEmpty(lab.Calls(method));
+        if (treeWriter is null) Assert.IsEmpty(lab.Calls("session/prompt"));
+        else Assert.AreEqual(primary.Root, (string?)lab.Calls("session/prompt").Single()["params"]?["sessionId"]);
+        foreach (var method in new[] { "session/new", "session/cancel" }) Assert.IsEmpty(lab.Calls(method));
     }
 
     sealed class RecordedReplay

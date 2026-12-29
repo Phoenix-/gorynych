@@ -41,8 +41,9 @@ cancel from a writer still reaches the adapter.
 
 An empty selection supports starting from scratch. A successful
 `session/new` adds an editable root alongside the selected tabs. The
-limit is eight roots including viewers and creations. An unanswered
-creation reserves space until the service exits. A ninth creation is
+limit is eight roots including viewers and creations. Closing a tab leaves
+it in the selection. An unanswered creation reserves space until the
+service exits. A ninth creation is
 refused before dispatch. A returned ID already used by another tab
 cannot grant access, including an unopened viewer. The adapter-facing
 reader checks the ID against its live roots and child addresses before
@@ -132,6 +133,35 @@ Two editable roots and a viewer have the same starting question and
 message IDs. Two connections take turns sending identical input.
 Closing a tab withdraws that connection's access while the other client
 keeps reading and writing its own active sessions.
+
+## Continuing a recorded dialog
+
+[NativeProcessRecordedPilotPair](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessRecorded.cs)
+opens an existing long history alongside a different recorded dialog with
+a subagent. For each profile set `GORYNYCH_BENCH_CLAUDE` or
+`GORYNYCH_BENCH_CODEX` to a directory with `resume.jsonl` and `session-id`.
+Set the matching `GORYNYCH_RECORDED_CLAUDE_TREE` or
+`GORYNYCH_RECORDED_CODEX_TREE` to a directory with `wire-1.jsonl` and
+`source-1.jsonl`. Run the following in a checkout with the offline fixtures.
+
+```powershell
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeProcessRecordedPilotPair'
+```
+
+The bridge and a direct client open opposite tabs first, then inspect each
+other's history. The tests compare the projected patches and their order
+up to every address's replay marker. They compare the resulting session
+attributes after the marker. Only then does one client submit a fresh
+unkeyed prompt. Both readers must see the same adapter ID, address, text
+and reply. The scripted agent appends to its own disposable file.
+The recordings are read-only inputs.
+
+In the Claude pair either recording can take the new input. The long
+Codex recording lacks markers for four announced children. It must
+yield an error with no partial output. The other tab stays writable.
+A separate control supplies four explicitly empty child histories in
+the scripted agent and checks that both tabs open. This control cannot
+establish what the missing children actually said.
 
 ## Reproduction and limits
 

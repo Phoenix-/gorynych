@@ -734,6 +734,11 @@ public sealed partial class ClientV2FaceTests
                 var unknown = (string)catalog.Last()!["sessionId"]!;
                 await Assert.ThrowsExactlyAsync<JsonRpcException>(() => user.Resume(unknown, ct));
                 await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(user, unknown, ct));
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotNew(user, lab.Workspace, ct));
+                Assert.HasCount(1, lab.Calls("session/new"));
+                var status = await user.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+                Assert.AreEqual(sample.First, (string?)status!["sessionDetails"]?.AsArray().Single()?["sessionId"]);
+                Assert.IsFalse(status.ToJsonString().Contains(unknown, StringComparison.Ordinal));
                 Assert.IsFalse(creation.IsCompleted);
                 Assert.IsFalse(user.ListChanges.Any(r => (string?)r["sessionId"] == unknown));
                 Assert.AreEqual("input-2", await submitted.WaitAsync(TimeSpan.FromSeconds(10), ct));
