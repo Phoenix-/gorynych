@@ -70,7 +70,10 @@ route epoch and last read position. The idle timer and generation sweep
 can use that position once. The existing conditional close checks it
 under the adapter writer. An intervening row for this root or one of its
 children, a gap, a replaced opening or a host without the guard prevents
-automatic close. An unrelated root can advance without blocking it.
+automatic close. An unrelated root can advance without blocking it as
+long as the sampled position is still covered by the ring. After eviction,
+a live follow can [refresh across unrelated rows](native-multi-session.md#concurrent-reads-and-reconnection).
+An unattended session cannot refresh its own idle proof.
 A generation change cannot evict an active reader or stop a shared host.
 
 A dispatched input with an uncertain outcome leaves no automatic close

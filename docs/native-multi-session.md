@@ -56,7 +56,9 @@ creates no synthetic list addition.
   the last eviction for each root, including its children's updates. Losing
   an unread row in that tree, forgetting the root or replacing the connection
   invalidates the interval. This rule cannot recover an evicted opening,
-  validate an input cursor or grant a write.
+  validate an input cursor or grant a write. An explicit close needs a
+  position inside the ring. A live reader can take a fresh position.
+  A timer cannot reuse the evicted position saved at disconnect.
 * A surviving host can retake a busy tab only from its own retained opening,
   reply and contiguous updates. Two live terminals with the same ID in
   different roots remain independent. Ending one cannot release the other.

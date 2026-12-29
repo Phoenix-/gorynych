@@ -163,8 +163,9 @@ internal sealed partial class NativeIngress
         lock (gate) return CoversUnderGate(after, forInput: true);
     }
 
-    // A viewer may release an idle session. Any intervening row for this
-    // root or its children invalidates the sampled idle position.
+    // Close needs a retained idle position. A live Follow can advance past
+    // unrelated evictions and take a fresh sample. An unattended timer has
+    // no reader to do so and must fail closed on its old position.
     internal bool Unchanged(Cursor after)
     {
         lock (gate) return CoversUnderGate(after, unchanged: true);
@@ -174,7 +175,7 @@ internal sealed partial class NativeIngress
     {
         long floor = position - retained.Count;
         if (after.Connection != connection || string.IsNullOrWhiteSpace(after.Root) ||
-            after.Position > position || after.Position < floor && !(unchanged && OnlyOtherRootsEvicted(after))) return false;
+            after.Position > position || after.Position < floor) return false;
         if (after.Position == position) return true;
         foreach (var row in retained)
             if (++floor > after.Position && (unchanged || row.Json is null || forInput && row.RestrictsInput) &&

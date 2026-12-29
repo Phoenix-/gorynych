@@ -158,13 +158,15 @@ public sealed class NativeDiscoveryTests
         Assert.IsNull(source.RetainedOpening(cursor));
         Assert.IsTrue(source.Read("quiet", cursor).Gap);
         Assert.IsFalse(source.CoversInput(cursor));
+        Assert.IsFalse(source.Unchanged(cursor));
         var next = source.Follow(cursor);
         Assert.IsFalse(next.Batch.Gap);
         Assert.IsEmpty(next.Batch.Updates);
-        Assert.IsTrue(source.Unchanged(cursor));
+        Assert.IsFalse(source.Unchanged(cursor), "A refresh must not renew an old close request.");
+        Assert.IsTrue(source.Unchanged(next.Batch.Next));
         source.Append(Row("quiet", child: child));
         Assert.IsTrue(await next.Changed!.WaitAsync(TimeSpan.FromSeconds(2)));
-        Assert.IsFalse(source.Unchanged(cursor));
+        Assert.IsFalse(source.Unchanged(next.Batch.Next));
         var actual = source.Follow(cursor);
         Assert.IsFalse(actual.Batch.Gap);
         Assert.HasCount(1, actual.Batch.Updates);
