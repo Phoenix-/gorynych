@@ -84,7 +84,14 @@ from text. An explicit close keeps the [client rules](native-gui-integration.md#
 
 The [timer tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeIdle.cs)
 use a manual clock and change the stream between the service decision and
-the host write. Set `GORYNYCH_TEST_NATIVE_IDLE=1` and filter on
+the host write. `NativeIdleUnloadRearmsOnRepeatedReturnsAcrossTheDeadline`
+also drives 16 cycles on one scripted host for each adapter. A second reader
+stays for one interval. Both disconnect, then a reader returns one second
+before the old deadline. Only a full idle interval after that reader leaves
+can unload the session. The test checks the growing history, insertion IDs,
+explicit sends and upstream closes over eight hours of simulated time.
+
+Set `GORYNYCH_TEST_NATIVE_IDLE=1` and filter on
 [`NativeProcessIdleUnloadAt`](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessIdle.cs)
 to exercise the default ten-minute delay in isolated scripted processes.
 One test disconnects two readers of the same session and reopens it after

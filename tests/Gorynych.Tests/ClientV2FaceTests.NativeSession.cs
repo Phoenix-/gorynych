@@ -32,7 +32,7 @@ public sealed partial class ClientV2FaceTests
 
         internal NativeSessionLab(string name = "codex-acp", int ring = 128, Func<string, Task>? answering = null,
             string? existing = null, bool work = true, bool keys = false, NativeIngress? keySource = null,
-            bool process = false, bool viewer = false, ManualTime? idleClock = null)
+            bool process = false, bool viewer = false, ManualTime? idleClock = null, TimeSpan? unloadAfter = null)
         {
             Name = name;
             Ingress = new NativeIngress(ring, 128 * 1024);
@@ -75,7 +75,7 @@ public sealed partial class ClientV2FaceTests
                 NativePromptKeysForTests = keys,
                 Time = idleClock ?? TimeProvider.System,
                 HostGeneration = idleClock is null ? null : _ => new HostGeneration(Hosts.Build, []),
-                UnloadAfter = idleClock is null ? ConductorOptions.DefaultUnloadAfter : TimeSpan.FromSeconds(2),
+                UnloadAfter = unloadAfter ?? (idleClock is null ? ConductorOptions.DefaultUnloadAfter : TimeSpan.FromSeconds(2)),
                 CleanupQuietPeriod = idleClock is null ? TimeSpan.FromMinutes(1) : TimeSpan.Zero,
             }, [idleClock is null ? adapter : new MutableGeneration(adapter)]);
             Hosts.Service = Service;

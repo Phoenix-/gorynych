@@ -270,6 +270,103 @@ public sealed partial class ClientV2FaceTests
         Assert.IsEmpty(lab.Calls);
     }
 
+    [TestMethod]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task NativeIdleUnloadRearmsOnRepeatedReturnsAcrossTheDeadline(string name)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var ct = limit.Token;
+        var clock = new ManualTime();
+        var started = clock.GetUtcNow();
+        var delay = ConductorOptions.DefaultUnloadAfter;
+        await using var lab = new NativeSessionLab(name, existing: name, process: true,
+            idleClock: clock, unloadAfter: delay);
+        System.Collections.Concurrent.ConcurrentQueue<string>? controls = null;
+        const string input = "same input";
+        var history = new List<(string Kind, string Id, string Text)>();
+        lab.History = async () =>
+        {
+            foreach (var (kind, id, text) in history) await lab.Message(kind, id, text);
+        };
+        lab.Answer = (n, _) => Task.FromResult<JsonNode?>(new JsonObject { ["messageId"] = $"u{n}" });
+
+        // Each cycle covers three full intervals on the service clock.
+        // Over eight hours the opening and old timers change repeatedly.
+        for (var turn = 1; turn <= 16; ++turn)
+        {
+            await using (var observer = await lab.Connect(ct))
+            {
+                await using (var writer = await lab.Connect(ct))
+                {
+                    await Task.WhenAll(FollowLab.Open(writer, ct), FollowLab.Open(observer, ct));
+                    await lab.Active(2, ct);
+                    controls ??= WatchAutomaticControls(lab);
+                    Assert.AreEqual(2 * turn - 1, lab.Resumes);
+                    Check(writer);
+                    Check(observer);
+                    var reply = await writer.Rpc.SendRequestAsync("session/prompt", Prompt(input), ct);
+                    Assert.AreEqual($"u{turn}", (string?)reply?["messageId"]);
+                    await lab.State("running");
+                    await lab.Message("user_message", $"u{turn}", input);
+                    await lab.Message("agent_message", $"a{turn}", $"answer {turn}");
+                    await lab.State("idle");
+                    history.Add(("user_message", $"u{turn}", input));
+                    history.Add(("agent_message", $"a{turn}", $"answer {turn}"));
+                    await LinkHarness.Until(() => lab.Feed.PendingAdapterPrompt is null &&
+                        ReachedIdle(writer) && ReachedIdle(observer), "both readers reached the new idle").WaitAsync(ct);
+                    Check(writer);
+                    Check(observer);
+                }
+                await lab.Active(1, ct);
+                await Advance(delay);
+                Assert.IsTrue(lab.Host.IsLive(Session));
+            }
+            await WaitForTimer();
+            var margin = TimeSpan.FromSeconds(1);
+            await Advance(delay - margin);
+            Assert.IsTrue(lab.Host.IsLive(Session));
+            await using (var returned = await lab.Connect(ct))
+            {
+                await FollowLab.Open(returned, ct);
+                await lab.Active(1, ct);
+                await Advance(margin);
+                Assert.IsTrue(lab.Host.IsLive(Session), "The old timer must not close a new opening.");
+                Assert.AreEqual(2 * turn, lab.Resumes);
+                Check(returned);
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => returned.Rpc.SendRequestAsync(
+                    "session/prompt", Keyed(Session, "no-owner", input), ct));
+            }
+            await WaitForTimer();
+            await Advance(delay);
+            Assert.IsFalse(lab.Host.IsLive(Session), "The next full interval must still unload.");
+            Assert.HasCount(turn, lab.Calls);
+            Assert.HasCount(turn, controls);
+            Assert.Contains("session/close", controls.Last());
+            lab.NoJournal();
+        }
+        Assert.AreEqual(TimeSpan.FromHours(8), clock.GetUtcNow() - started);
+        Assert.AreEqual(0, lab.New);
+
+        static bool ReachedIdle(V2Wire reader) => reader.Rows.Count(r => (string?)r["state"] == "idle") == 2;
+
+        void Check(V2Wire reader)
+        {
+            Assert.AreEqual(1, reader.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete"));
+            Assert.AreEqual(history.Count, reader.Rows.Count(r => r["messageId"] is not null));
+            CollectionAssert.AreEqual(history.ToArray(), NativeMessages(reader.Rows, trim: false));
+        }
+
+        Task WaitForTimer() => LinkHarness.Until(() => lab.Feed.Clients().Length == 0 &&
+            clock.WaitingFor(delay) != 0, "last reader idle timer").WaitAsync(ct);
+
+        async Task Advance(TimeSpan by)
+        {
+            clock.Advance(by);
+            await lab.Service.CleanupsIdleAsync().WaitAsync(ct);
+        }
+    }
+
     static System.Collections.Concurrent.ConcurrentQueue<string> WatchAutomaticControls(NativeSessionLab lab)
     {
         var requests = new System.Collections.Concurrent.ConcurrentQueue<string>();
