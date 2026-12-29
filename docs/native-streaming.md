@@ -137,6 +137,15 @@ waits until the counter is stable for a second, checks that the source
 has more rows to send, then resumes reading. It checks every message,
 the marker, the second open and the subsequent live turn.
 
+The `NativeProcessStreamsPastAPausedLiveReader` check pauses the direct
+reader after the first live message. Its default 512 messages fit in
+the live buffer. Set `GORYNYCH_TEST_STREAM_LIVE_LAG=1` to hold that
+reader through 40,960 messages (70 MiB of text). The editor on the
+stdio bridge must receive every message, the accepted input ID and
+its reply. The paused reader must either catch up in the short case
+or lose the connection in the overflow case. The test checks for
+one upstream prompt and no cancel.
+
 Set `GORYNYCH_TEST_STREAM_RECONNECT_SLOW=1` for
 `NativeProcessStreamsBothTabsAcrossOneBridgeRestart` to hold each of the
 first 600 messages on the returning bridge for 120 ms. The two tabs share
@@ -176,6 +185,12 @@ fixtures with generated values matching the update types and sizes of two
 real command histories. It delivered 33,260 and 46,528 updates including
 the scripted marker and current state for each root, through both readers.
 
+In a separate two-processor run with 24,000 generated commands per tab,
+the bridge received both first updates within 1.86 seconds and both
+72,002-update histories in 14.65 seconds. The direct reader's pair took
+13.81 seconds. The service peaked at 128.8 MiB. Both readers matched the
+ordered commands on both tabs and saw both live replies once.
+
 On the Windows Native AOT pilot the same four runs gave the following
 results. The time columns are for the first replay. The peak columns
 use the larger sample from the two opens. The bridge ran on the first
@@ -193,6 +208,12 @@ stayed within 1 MiB for each pair. The measurements include startup and
 reflect these runs only. Larger individual notifications, extra concurrent
 tabs and a growing live backlog can all increase memory use.
 
+In the live pause check both the editor and the paused reader got all
+512 messages after the reader resumed. With 40,960 messages, the editor
+got all 70 MiB and the reply in 4.57 seconds on the Codex profile and
+4.76 seconds on Claude. Only the lagging connection closed. Each run
+used one upstream prompt and no cancel.
+
 `NativeProcessStreamsCreatedTabAfterByteEviction` opens two new tabs.
 The first gets six inputs of about 96 KiB each and the second gets one
 of the same inputs. A second reader reuses the short history and triggers
@@ -200,7 +221,7 @@ exactly one adapter resume on the larger tab. Both readers then see one
 more explicit prompt and its reply on that tab. The two profiles passed
 with overlapping message IDs, no cancellations and no stored transcript.
 
-All twelve `NativeProcessStreams` cases also ran against a managed test
+All fourteen `NativeProcessStreams` cases also ran against a managed test
 copy without `e_sqlite3.dll`. The control copy passed the SQLite WAL
 check before the isolated run.
 
