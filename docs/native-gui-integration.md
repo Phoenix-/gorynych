@@ -6,6 +6,9 @@ pipe and data directory. Its adapter host owns the upstream connection.
 No editor patch, service setting, account change or conversion of a native
 transcript is required.
 
+For an isolated delegation across two agents in the same workspace,
+see [observing the pair in Zed](native-peer-editor.md).
+
 ## Reproduce the scripted case on Windows
 
 Build the service and the scripted agent together. With Zed Gorynych installed

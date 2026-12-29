@@ -11,6 +11,9 @@ internal static partial class NativeProcessAgent
         Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
         var root = File.ReadAllText(Path.Combine(directory, "root.txt"));
         var cwd = Path.Combine(directory, "workspace");
+        // On cold open a pair shares its editor workspace, without a live MCP peer.
+        var pair = Path.Combine(directory, "pair.json");
+        if (File.Exists(pair)) cwd = (string?)JsonNode.Parse(File.ReadAllText(pair))?["cwd"] ?? cwd;
         var history = Path.Combine(directory, "source.jsonl");
         var calls = Path.Combine(directory, "calls.jsonl");
         var recording = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_RECORDING");

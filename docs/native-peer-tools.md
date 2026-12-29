@@ -91,6 +91,10 @@ inside the claim commit. The tests count adapter requests to detect any
 unsolicited send. The command catalog cases deliver a late change to an
 idle subscriber and require fresh approval on a new opening.
 
+The [editor bridge checks](native-peer-editor.md) also join both sides
+from stdio clients before delivery. They can run with two disposable Zed
+windows or with the same editor commands driven by a test client.
+
 ### Opt-in live check
 
 This creates two real test conversations. Use a fresh private workspace

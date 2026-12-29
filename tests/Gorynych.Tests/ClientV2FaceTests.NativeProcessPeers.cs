@@ -29,7 +29,8 @@ public sealed partial class ClientV2FaceTests
             Assert.Inconclusive("Requires an explicit live parent, both adapter entries and GORYNYCH_LIVE=1.");
             return;
         }
-        await RunNativePeersAsync(Environment.GetEnvironmentVariable("GORYNYCH_LIVE_NATIVE_PAIR")!, claude, codex);
+        await RunNativePeersAsync(Environment.GetEnvironmentVariable("GORYNYCH_LIVE_NATIVE_PAIR")!, claude, codex,
+            editors: Environment.GetEnvironmentVariable("GORYNYCH_TEST_PEER_WINDOWS") is { Length: > 0 });
     }
 
 
@@ -174,10 +175,12 @@ public sealed partial class ClientV2FaceTests
     }
 
     static async Task RunNativePeersAsync(string parentAgent, string? claude = null, string? codex = null,
-        bool disrupt = false)
+        bool disrupt = false, bool editors = false)
     {
         var scripted = claude is null && codex is null;
-        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(scripted ? 2 : 6));
+        var windows = editors ? PeerWindows.Requested(parentAgent) : null;
+        var workspace = windows?.Workspace;
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(windows is not null ? 25 : scripted ? 2 : 6));
         var ct = limit.Token;
         var childAgent = parentAgent == "claude-acp" ? "codex-acp" : "claude-acp";
         var parentHome = TestDirs.New();
@@ -199,6 +202,7 @@ public sealed partial class ClientV2FaceTests
             $"Then reply only {word}-SUM replacing SUM with the number. No other tools.";
         await using var a = Prepare(parentAgent, parentHome, parentRoot);
         await using var b = Prepare(childAgent, childHome, childRoot);
+        await using var liveEditors = windows is null ? null : new PeerWindows.Lifetime(windows, "new");
         await a.StartAsync("new", ct);
         await b.StartAsync("new", ct);
         await using var parent = await a.ClientAsync("new", false, ct);
@@ -261,6 +265,14 @@ public sealed partial class ClientV2FaceTests
         Assert.AreEqual("queued", (string?)box.FindAssignment(id, pair.Sender.Participant)!["delivery"]);
         Assert.IsNull(coordinator.ReportId);
         var parentOffset = parent.Routed.Count;
+        await using var sendView = editors ? await PeerEditor.JoinAsync(a, "new", parentRoot, parent, ct) : null;
+        await using var workView = editors ? await PeerEditor.JoinAsync(b, "new", childRoot, child, ct) : null;
+        if (windows is not null)
+        {
+            windows.Describe("new", "parent", parentAgent, a, parentRoot);
+            windows.Describe("new", "child", childAgent, b, childRoot);
+            await windows.PauseAsync("new", "open", ct);
+        }
         var attempt = await Dispatch(notice: false);
         Assert.AreEqual(id, attempt.Id);
         await LinkHarness.Until(() => child.Rows.Skip(childOffset).Any(TurnEnd), "child ended work turn", 90000).WaitAsync(ct);
@@ -296,6 +308,15 @@ public sealed partial class ClientV2FaceTests
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => coordinator.DeliverAsync(false, ct));
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => coordinator.DeliverAsync(true, ct));
         coordinator.Revoke();
+        if (editors)
+        {
+            await sendView!.CheckTurnAsync(parent, ct);
+            await workView!.CheckTurnAsync(child, ct);
+            if (windows is not null) await windows.PauseAsync("new", "done", ct);
+            // A surviving stdio bridge can restart a service as it shuts down.
+            await workView.DisposeAsync();
+            await sendView.DisposeAsync();
+        }
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => coordinator.RequestAsync(GorynychProtocol.MethodReadReport,
             new JsonObject { ["reportId"] = result, ["_meta"] = new JsonObject { [GorynychProtocol.MetaPeerToken] = leftPeer.Token } }, ct));
         await b.StopAsync(false);
@@ -311,6 +332,7 @@ public sealed partial class ClientV2FaceTests
         Assert.HasCount(1 + setup, b.Calls("session/prompt"));
         foreach (var lab in new[] { a, b })
         {
+            if (editors) await PeerEditor.AssertStoppedAsync(lab, ct);
             Assert.IsEmpty(lab.Calls("session/cancel"));
             Assert.IsEmpty(lab.Calls("session/resume"));
             lab.CheckDisk(word, id, result, leftPeer.Token, rightPeer.Token);
@@ -324,15 +346,22 @@ public sealed partial class ClientV2FaceTests
 
         // Replace the runtime and adapter host. The old MCP endpoint is not
         // offered to either resumed root. A read is not a request for work.
-        await Cold(childAgent, childHome, childRoot, child, 1 + setup, id, pair);
-        await Cold(parentAgent, parentHome, parentRoot, parent, 2, notification.Id, back);
+        if (editors)
+            await Task.WhenAll(Cold(childAgent, childHome, childRoot, child, 1 + setup, id, pair),
+                Cold(parentAgent, parentHome, parentRoot, parent, 2, notification.Id, back));
+        else
+        {
+            await Cold(childAgent, childHome, childRoot, child, 1 + setup, id, pair);
+            await Cold(parentAgent, parentHome, parentRoot, parent, 2, notification.Id, back);
+        }
 
         async Task Cold(string agent, string home, string root, ProcessReader before, int sends,
             string key, NativeMailRoute route)
         {
             var entry = agent == "claude-acp" ? claude : codex;
             await using var lab = new ProcessLab(agent, home, root,
-                scripted ? null : NativeProcessTrace(home, Path.GetFullPath(entry!), root));
+                scripted ? null : NativeProcessTrace(home, Path.GetFullPath(entry!), root), cwd: workspace);
+            await using var coldEditors = windows is null ? null : new PeerWindows.Lifetime(windows, "read");
             await lab.StartAsync("read", ct);
             await using var original = await lab.ClientAsync("read", false, ct);
             await using var watcher = await lab.ClientAsync("read", false, ct, requests: false);
@@ -347,15 +376,27 @@ public sealed partial class ClientV2FaceTests
                 CollectionAssert.AreEqual(expected, replay.Where(m => m.Kind == "user_message").ToArray());
                 Assert.IsTrue(replay.Any(m => m.Kind == "agent_message" && m.Text.Contains(answer, StringComparison.Ordinal)));
             }
+            if (editors)
+            {
+                await using var view = await PeerEditor.JoinAsync(lab, "read", root, original, ct);
+                if (windows is not null)
+                {
+                    var role = agent == parentAgent ? "parent" : "child";
+                    windows.Describe("read", role, agent, lab, root);
+                    await windows.PauseAsync("read", role, ct);
+                }
+            }
             if (scripted)
                 await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
                     original.Rpc.SendRequestAsync("session/prompt", Prompt("not authorized", root), ct));
             await lab.StopAsync(false);
+            if (editors) await PeerEditor.AssertStoppedAsync(lab, ct);
             Assert.AreEqual(0, lab.Calls("session/resume").Single()["params"]!["mcpServers"]!.AsArray().Count);
             Assert.HasCount(sends, lab.Calls("session/prompt"));
             Assert.IsEmpty(lab.Calls("session/cancel"));
             lab.CheckDisk(word, id, result, leftPeer.Token, rightPeer.Token);
-            Console.WriteLine($"cold {agent} users={sends} readers=2 extraPrompt=0");
+            var readers = windows is not null ? 4 : editors ? 3 : 2;
+            Console.WriteLine($"cold {agent} users={sends} readers={readers} extraPrompt=0");
         }
 
         async Task<MailboxStore.AcpClaim> Dispatch(bool notice)
@@ -387,14 +428,14 @@ public sealed partial class ClientV2FaceTests
         ProcessLab Prepare(string agent, string home, string root)
         {
             if (!scripted) return new ProcessLab(agent, home, root,
-                NativeProcessTrace(home, Path.GetFullPath((agent == "claude-acp" ? claude : codex)!), ""));
+                NativeProcessTrace(home, Path.GetFullPath((agent == "claude-acp" ? claude : codex)!), ""), cwd: workspace);
             File.WriteAllText(Path.Combine(home, "root.txt"), root);
             File.WriteAllText(Path.Combine(home, "source.jsonl"), "");
             File.WriteAllText(Path.Combine(home, "pair.json"), new JsonObject
             {
-                ["target"] = childRoot, ["body"] = body, ["answer"] = answer,
+                ["target"] = childRoot, ["body"] = body, ["answer"] = answer, ["cwd"] = workspace,
             }.ToJsonString());
-            return new ProcessLab(agent, home, root) { ScriptedPeers = true };
+            return new ProcessLab(agent, home, root, cwd: workspace) { ScriptedPeers = true };
         }
     }
 }

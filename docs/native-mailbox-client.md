@@ -81,7 +81,7 @@ the second copy. The queue retains its own SQLite library. The probe
 selects scripted inputs only and leaves the two TRX reports and smoke logs
 in the printed directory. The transport phase covers 31 discovery checks
 and 70 [pilot checks](native-pilot.md) on one hosted adapter at a time.
-The queue phase has 80 cases. The original 26 cover delivery, interruption
+The queue phase has 82 cases. The original 26 cover delivery, interruption
 and the [round trip between two services](native-mailbox-input.md#a-question-and-a-reply-across-two-runtimes).
 Another 44 exercise authorization after restart, competing input,
 [mail to created tabs](native-mailbox-recovery.md#mail-to-a-created-tab),
@@ -89,10 +89,12 @@ delegation and recovery of report notices on the pilot. They include
 [ten coordinator interruption points on each adapter](native-delegation-client.md#exiting-inside-the-coordinator).
 The coordinator [retains the assignment and report](native-delegation-client.md#retention-and-notification)
 while the notice needs them. With no room for the notice, the queue
-refuses it and preserves the assignment for recovery. The final ten
+refuses it and preserves the assignment for recovery. Ten
 [peers tool cases](native-peer-tools.md) exercise both directions of
 a delegation, early tool calls, lost receipts, a change to the command
-list and loss of either creator before and during dispatch.
+list and loss of either creator before and during dispatch. Two further
+[editor bridge cases](native-peer-editor.md) attach to both sides of the
+delegation and replay it again after replacing the services and hosts.
 
 Both phases require every selected case to pass. The check compares
 the number of cases per method and rejects duplicate case names, missing

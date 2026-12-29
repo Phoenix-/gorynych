@@ -71,6 +71,7 @@ COORDINATION = {
     "NativeProcessDelegationRechecksParentCancellation": 4,
     "NativeProcessDelegationRestartsWithoutReissuingAnAttempt": 20,
     "NativeProcessPeersPassOneAssignmentOverStdio": 2,
+    "NativeProcessPeersWithEditorBridges": 2,
     "NativeProcessPeersWaitForInputAndRecoverLostReceipts": 2,
     "NativeProcessPeersWithdrawOnLaterCommandChange": 2,
     "NativeProcessPeersRecheckEachCreatorAtDispatch": 4,
