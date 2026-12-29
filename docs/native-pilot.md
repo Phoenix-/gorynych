@@ -248,4 +248,6 @@ dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedNa
 The [editor fixture](native-gui-integration.md#pilot-tabs) has two writers,
 a viewer and a fourth, unselected dialog. The tests exercise one adapter
 per service. They make no claim about model execution, native disk
-durability, recovery of lost keys, Steer or a general rollout.
+durability, recovery of lost keys or a general rollout. A separate
+[Steer test](native-steering.md) covers a correction during a running
+turn in an explicitly writable pilot tab.

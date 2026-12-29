@@ -85,6 +85,14 @@ A failed check exits with an error. The printed directory holds the fixture
 and the call log. Use the manual procedure for editor rendering, focus and
 keyboard input.
 
+## Steering an active tab
+
+In a disposable profile run the [native steering check](native-steering.md#editor-check).
+The adapter holds Amber's first turn open until the user steers a
+second line. The automatic variant exercises the profile command and
+checks the recorded adapter input. The window variant also checks the
+editor's queue, Steer button and rendering.
+
 ## Pilot tabs
 
 Use `--pilot` with either adapter name. The fixture supplies the

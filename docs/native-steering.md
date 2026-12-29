@@ -1,0 +1,135 @@
+# Native steering in the isolated pilot
+
+This is a test of a user correction and an explicitly authorized peer
+letter during an existing foreground turn. It runs on disposable pipes
+and workspaces. It leaves service startup, production mail and adapter
+selection unchanged.
+
+## Wire and admission
+
+The [ACP v2 prompt lifecycle](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+lets a busy agent decide when to handle another ordinary prompt. A
+correction here must join the running turn. The pilot uses the existing
+[Steer extension](steering.md) with
+[`_meta` capability negotiation](https://agentclientprotocol.com/protocol/v2/extensibility).
+It accepts one nonempty plain text block, no leading slash command and no
+idempotency key. A request to a writable root looks like this.
+
+```json
+{
+  "method": "_session/steering",
+  "params": {
+    "sessionId": "selected-root",
+    "prompt": [{"type":"text","text":"update 207"}],
+    "_meta": {"steering":{"idleBehavior":"promptRequired"}}
+  }
+}
+```
+
+* Both the declared adapter and the attached session must support
+  steering. A client sees `_meta.gorynych/steering` on new or resume.
+  A selected viewer has no grant. A held tab, its reader, the current
+  connection and the activity interval are checked at submission. The
+  adapter host checks the native cursor and the turn again when writing.
+  The caller cannot supply those guards or choose the native message ID.
+* Known idle returns `promptRequired` with `noRunningTurn`. Only the
+  caller may decide to start a separate prompt. A pending question or
+  uncertain activity does not authorize an insertion. Other tabs can
+  keep receiving updates while an insertion is outstanding.
+* The isolated host asks for `gorynych/steeringMessageId` in
+  `capabilities._meta` on initialize. The adapter confirms it in
+  `_meta` and returns the input ID in the same field on an
+  `injected` reply. A missing capability disables steering for that
+  session. The original turn owns its cancellation and completion.
+* An ID can be assigned before the agent consumes the input. The service
+  waits for both the reply and a live user message with the same ID,
+  addressed to the root and matching the complete text. Either can
+  arrive first. The evidence can be a whole message or text chunks with
+  an optional empty header. The proof window begins at dispatch and
+  ends with the original turn. Each attempt tracks offsets for up to
+  32 candidate IDs. A conflicting response, missing evidence or a lost
+  connection leaves uncertainty. No automatic replay of the request.
+* `gorynych/steeringEcho` tells the editor to expect the adapter's own
+  user message. The service adds no synthetic input to the stream or
+  durable receipt. It strips private correlation metadata from native
+  updates. A client that also negotiates the ID extension can read the
+  confirmed ID from the result. Plain editor requests get the usual
+  `injected` outcome. On a missing response the bridge cannot use a
+  textual match as a receipt.
+
+## Steered mail
+
+The [separate coordinator](native-peer-tools.md) admits one exact
+message and its reply. The MCP `message_id` identifies the letter.
+The adapter's `messageId` identifies one insertion of its complete
+envelope. A successful tool call stores the letter in the coordinator.
+It alone does not establish that an agent received the envelope.
+
+The direct ACP client checks the selected machine, adapter, root and
+reader and waits for replay completion, the opening response and a
+running state with no background work. It checks again around the
+durable claim. A new input or loss of the opening withdraws permission.
+An idle queue worker cannot silently take a steered item. Only plain
+letters can use this path. Assignment and report notices keep their
+existing delivery rules.
+
+After interruption, a stored native ID and the exact envelope in the
+addressed replay can finish the claim. An attempted letter with no ID
+stays uncertain even if its text appears in history. Never send the
+letter a second time to discover whether the first attempt landed.
+
+The scripted cases cover two enrolled existing roots on one pilot host.
+They exercise a linked reply through both active Steer and idle delivery.
+Another case holds the recipient's `list_agents` tool call open until
+the sender's authorized `send_message` reaches the adapter. This pair
+uses two fresh unkeyed `new` profiles with per-session MCP servers.
+A direct client explicitly negotiating IDs on the original opening can
+steer. A new host cannot recreate that permission by resuming history.
+In this case the reply wakes the idle sender through one ordinary prompt.
+The two services never share a queue database with their runtimes.
+
+## Editor check
+
+Run in a Release checkout with the scripted adapter and service built.
+
+```powershell
+python -B research/probes/windows/native_pilot.py --steer
+python -B research/probes/windows/native_gui.py --adapter claude-acp --pilot steer --open
+```
+
+The first command tests both adapter profiles over the bridge command
+without opening a window. The second opens a disposable Zed profile.
+Stay in restricted mode and open Amber. Send `start 207`, then queue
+`update 207` during that turn and select Steer once. Look for each input
+once and a reply containing `received` plus the second input ID. Close
+the test window. Run the printed `native_pilot.py --steer --check`
+command for the recorded directory. It verifies adapter calls and
+records independently of what the editor displayed.
+
+## Reproduction
+
+```powershell
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeProcessPilotSteer|FullyQualifiedName~NativeProcessMailboxSteer|FullyQualifiedName~NativeProcessPeersSteer'
+python -B research/probes/windows/native_isolation.py
+```
+
+The [isolation probe](native-mailbox-client.md) runs transport before
+mail, with SQLite removed from the runtime copy. Live cases are separate
+and require explicit opt-in. Set `GORYNYCH_LIVE=1` and the absolute paths
+`GORYNYCH_CLAUDE_PROCESSING_ENTRY` and `GORYNYCH_CODEX_DIALOGUE_ENTRY`
+to the adapter entry modules with the negotiated ID extension. The
+released Claude build used for the initial pilot lacks that extension.
+Use a separate local build for the test.
+
+* `NativeProcessPilotUserCorrectionLive` selects one adapter with
+  `GORYNYCH_LIVE_STEERING_USER` (`codex-acp` or `claude-acp`). A user
+  on the editor bridge sends a correction with a fresh code during a
+  model response. A direct observer checks the answer. Two fresh readers
+  then verify the exact input IDs, bodies and answer after host replacement.
+* `NativeProcessPeersSteeringLive` uses `GORYNYCH_LIVE_STEERING_PAIR`
+  to select the sender. The recipient runs the other adapter. Each
+  test creates a fresh pair. It checks one tool-assisted exchange,
+  direct and bridged replay of both roots, and the absence of resends.
+
+These tests exercise model calls on new sessions. Never aim them at an
+existing working conversation.

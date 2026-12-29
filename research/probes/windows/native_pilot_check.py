@@ -43,6 +43,37 @@ def check_restart(service, original, selected):
             "Unexpected service openings before or after restart.")
 
 
+def check_steer(home: Path):
+    """Check only the isolated adapter records. Rendering requires a separate observation."""
+    catalog = json.loads((home / "pilot.json").read_text(encoding="utf-8-sig"))
+    require([s["title"] for s in catalog] == ["Amber", "Blue", "Locked", "Outside"], "Unexpected catalog.")
+    root = catalog[0]["sessionId"]
+    require(root and (home / "await-cancel").read_text(encoding="utf-8-sig") == root, "Wrong active root.")
+    calls = rows(home / "calls.jsonl")
+    require(len({c["pid"] for c in calls}) == 1 and calls[0]["method"] == "initialize", "Unexpected adapter.")
+    operations = [c for c in calls[1:] if c["method"] not in ("session/list", "session/resume", "session/close")]
+    require([c["method"] for c in operations] == ["session/prompt", "_session/steering"], "Unexpected input calls.")
+    for call, text in zip(operations, ["start 207", "update 207"]):
+        params = call["params"]
+        require(params["sessionId"] == root and params["prompt"] == [{"type": "text", "text": text}]
+                and "idempotencyKey" not in params, "Wrong addressed input.")
+    require(operations[1]["params"].get("_meta") == {"steering": {"idleBehavior": "promptRequired"}},
+            "Unexpected adapter metadata.")
+    history = rows(home / "pilot-events.jsonl")
+    require(len(history) == 11 and all(h["sessionId"] == root for h in history[8:]), "Unexpected extra updates.")
+    prompt, steer, answer = (h["update"] for h in history[8:])
+    key = steer["messageId"]
+    require(prompt["sessionUpdate"] == "user_message" and prompt["content"] == operations[0]["params"]["prompt"]
+            and key and key not in ("input-1", prompt["messageId"]), "Missing or reused input ID.")
+    require((steer["sessionUpdate"], steer["content"]) in (
+        ("user_message", operations[1]["params"]["prompt"]),
+        ("user_message_chunk", operations[1]["params"]["prompt"][0])), "Steer did not match the stored input.")
+    require(answer["sessionUpdate"] == "agent_message" and
+            answer["content"] == [dict(type="text", text=f"received {key}")], "Wrong answer.")
+    for name in ("gorynych.db", "journal", "mailbox.json"):
+        require(not (home / "service" / name).exists(), "Unexpected service persistence.")
+
+
 def check(home: Path, empty: bool):
     catalog = json.loads((home / "pilot.json").read_text(encoding="utf-8-sig"))
     titles = ["Amber", "Blue", "Locked", "Outside", "New sample 5"]

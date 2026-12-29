@@ -56,6 +56,10 @@ TRANSPORT = {
     "NativeProcessPilotAnswersSiblingWhileCreating": 2,
     "NativeProcessPilotNeedsTheCreatorsSuccessfulAnswer": 2,
     "NativeProcessPilotDoesNotPublishAnUnusableCreation": 2,
+    "NativeProcessPilotSteerJoinsOnlyThisTurn": 4,
+    "NativeProcessPilotSteerNeverInfersAnInsertion": 11,
+    "NativeProcessPilotSteerWaitsForEveryTextChunk": 1,
+    "NativeProcessPilotSteerDoesNotReplayAfterServiceLoss": 4,
 }
 COORDINATION = {
     "NativeProcessMailboxSurvivesFreshRuntime": 6,
@@ -75,6 +79,10 @@ COORDINATION = {
     "NativeProcessPeersWaitForInputAndRecoverLostReceipts": 2,
     "NativeProcessPeersWithdrawOnLaterCommandChange": 2,
     "NativeProcessPeersRecheckEachCreatorAtDispatch": 4,
+    "NativeProcessMailboxSteerRequiresAnActiveTarget": 6,
+    "NativeProcessMailboxSteerNeverGuessesAfterInterruption": 6,
+    "NativeProcessPeersSteerTwoExistingRoots": 4,
+    "NativeProcessPeersSteerDuringAnOpenTool": 2,
 }
 
 

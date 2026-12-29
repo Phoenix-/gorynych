@@ -57,8 +57,9 @@ regular service.
 This probe has one trusted supervisor and an explicitly enrolled local
 pair. The test owns the bindings for the lifetime of those two direct
 connections. It does not discover relationships from ordinary user tabs,
-expose a daemon, start another session on demand, steer a running turn or
-restore tool permission from a retained message. Existing coordinator
+expose a daemon, start another session on demand or restore tool
+permission from a retained message. A separate [conversation test](native-steering.md#steered-mail)
+admits one steered letter and one linked reply. Existing coordinator
 [interruption tests](native-delegation-client.md#exiting-inside-the-coordinator)
 cover storage recovery separately.
 

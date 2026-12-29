@@ -50,7 +50,9 @@ def write_pilot(home, amber, blue, locked, excluded):
     (home / "pilot.json").write_text(json.dumps(sessions), encoding="utf-8")
 
 
-def prepare(adapter, viewer, two_sessions=False, pilot=False, *, empty=False):
+def prepare(adapter, viewer, two_sessions=False, pilot=False, *, empty=False, steer=False):
+    if steer and (not pilot or empty):
+        raise ValueError("Steer requires the populated pilot.")
     if empty and not pilot:
         raise ValueError("An empty selection requires the pilot.")
     if pilot and (viewer or two_sessions):
@@ -80,6 +82,9 @@ def prepare(adapter, viewer, two_sessions=False, pilot=False, *, empty=False):
     if pilot:
         second, locked, outside = (str(uuid.uuid4()) for _ in range(3))
         write_pilot(home, root, second, locked, outside)
+        if steer:
+            (home / "steering").write_text("chunk" if adapter == "codex-acp" else "ack-first", encoding="utf-8")
+            (home / "await-cancel").write_text(root, encoding="utf-8")
         (workspace / "PILOT-207.txt").write_text(
             "Gorynych Test 207. Test workspace only. Use sample text only.\n", encoding="utf-8")
     elif two_sessions:
@@ -136,8 +141,8 @@ def fixture_environment(home):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adapter", choices=["claude-acp", "codex-acp"], default="claude-acp")
-    parser.add_argument("--pilot", nargs="?", const="mixed", choices=("mixed", "empty"),
-                        help="Start with two writers and a viewer (default) or no selected dialogs.")
+    parser.add_argument("--pilot", nargs="?", const="mixed", choices=("mixed", "empty", "steer"),
+                        help="Start with two writers and a viewer, an empty selection or an active Steer exercise.")
     parser.add_argument("--viewer", action="store_true", help="Check the read-only composer.")
     parser.add_argument("--two-sessions", action="store_true", help="List two read-only conversations on one bridge.")
     parser.add_argument("--background-seconds", type=int, default=5, metavar="1..45",
@@ -155,7 +160,7 @@ def main():
         raise SystemExit(f"Zed Gorynych not found at {zed}")
 
     home, service, pipe = prepare(args.adapter, args.viewer, args.two_sessions,
-                                  pilot=bool(args.pilot), empty=args.pilot == "empty")
+                                  pilot=bool(args.pilot), empty=args.pilot == "empty", steer=args.pilot == "steer")
     print(f"Fixture: {home}\nPipe: {pipe}", flush=True)
     if not args.open:
         return
@@ -166,7 +171,10 @@ def main():
     titles = "'Amber report' and 'Blue report'" if args.two_sessions else "'same question'"
     if args.pilot:
         print(f"Test workspace: {workspace} (PILOT-207.txt).", flush=True)
-    if args.pilot == "empty":
+    if args.pilot == "steer":
+        print("Stay in Restricted Mode. Open Amber. Send 'start 207', queue 'update 207', then click Steer once. "
+              "Wait for 'received' followed by the input ID. Close this test window.", flush=True)
+    elif args.pilot == "empty":
         print("Stay in Restricted Mode. Create two tabs with Gorynych Test 207 and send one line in each. "
               "After restart send the same second line in both.", flush=True)
     elif args.pilot:
@@ -178,7 +186,8 @@ def main():
         print(f"Send one test line and choose Reject once. Background output follows in {args.background_seconds}s.",
               flush=True)
     restart = "Pilot restart" if args.pilot else "Optional restart"
-    print(f'{restart} in PowerShell: & "{service}" restart --pipe {pipe} --no-wait', flush=True)
+    if args.pilot != "steer":
+        print(f'{restart} in PowerShell: & "{service}" restart --pipe {pipe} --no-wait', flush=True)
     with subprocess.Popen([zed, "--user-data-dir", home / "zed", "--foreground", workspace],
                           cwd=workspace, env=env) as editor:
         while editor.poll() is None:
@@ -195,7 +204,7 @@ def main():
     print(f"Fixture and local call log retained under {home}")
     if args.pilot:
         checker = Path(__file__).with_name("native_pilot.py")
-        layout = "--empty " if args.pilot == "empty" else ""
+        layout = {"empty": "--empty ", "steer": "--steer "}.get(args.pilot, "")
         print(f'Check after the full exercise: python "{checker}" {layout}--check "{home}"')
 
 
