@@ -400,7 +400,7 @@ internal sealed partial class SessionFeed
                         foreach (var item in batch.Updates)
                         {
                             if (feed.NativeSelection is { } reserved && SubagentRouting.Announcement(item.Update) is { } child &&
-                                reserved.Contains(child)) throw Conductor.NativeHistoryUnavailable();
+                                reserved.Reserved(child)) throw Conductor.NativeHistoryUnavailable();
                             if (transcript.Project(item) is not { } frame) continue;
                             rows.Add(frame);
                             if (!item.History && frame.Session == feed.SessionId && frame.Kind == "session_info_update" &&

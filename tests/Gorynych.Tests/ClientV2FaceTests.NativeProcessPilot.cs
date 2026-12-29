@@ -152,4 +152,166 @@ public sealed partial class ClientV2FaceTests
         Assert.IsTrue(inputs.All(c => c["params"]!["_meta"] is null && c["params"]!["idempotencyKey"] is null));
         lab.CheckDisk(PilotText, "Amber reply", "Blue reply", "pilot-key");
     }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task NativeProcessPilotLimitsCreationAndPreservesEarlierGrants(string name)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(75));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        await lab.StartAsync(PilotMode, ct);
+        await using (var user = await lab.ClientAsync(PilotMode, true, ct))
+        await using (var watcher = await lab.ClientAsync(PilotMode, false, ct))
+        {
+            await user.Resume(sample.First, ct);
+            await lab.CheckHostAsync(user, 1, ct);
+            var duplicate = Path.Combine(sample.Home, "repeat-id");
+            foreach (var id in new[] { sample.First, sample.Watch })
+            {
+                File.WriteAllText(duplicate, id);
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotNew(watcher, lab.Workspace, ct));
+            }
+            File.Delete(duplicate);
+            await watcher.Resume(sample.Watch, ct);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(watcher, sample.Watch, ct));
+            Assert.AreEqual("input-2", await PilotSend(user, sample.First, ct));
+            await PilotWait(user, sample.First, "Amber reply 2", ct);
+
+            HashSet<string> expected = [sample.First, sample.Second, sample.Watch];
+            while (expected.Count < NativeDiscovery.Limit)
+            {
+                var created = await PilotNew(user, lab.Workspace, ct);
+                Assert.IsTrue(expected.Add(created));
+                await LinkHarness.Until(() => watcher.ListChanges.Any(change =>
+                    (string?)change["sessionId"] == created && (string?)change["change"] == "added"),
+                    "pilot publication", 5000).WaitAsync(ct);
+            }
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotNew(user, lab.Workspace, ct));
+            var page = await DiscoveryList(watcher, null, ct);
+            CollectionAssert.AreEquivalent(expected.ToArray(), page["sessions"]!.AsArray()
+                .Select(s => (string)s!["sessionId"]!).ToArray());
+            Assert.AreEqual("input-3", await PilotSend(user, sample.First, ct));
+            await PilotWait(user, sample.First, "Amber reply 3", ct);
+        }
+        await lab.StopAsync(restart: false);
+        Assert.HasCount(7, lab.Calls("session/new"));
+        Assert.HasCount(2, lab.Calls("session/prompt"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+        lab.CheckDisk(PilotText, "New sample", "Amber reply");
+    }
+
+    static async Task<string> PilotNew(ProcessReader client, string cwd, CancellationToken ct)
+    {
+        var result = await client.Rpc.SendRequestAsync("session/new", new JsonObject
+        {
+            ["cwd"] = cwd, ["mcpServers"] = new JsonArray(),
+        }, ct);
+        return (string)result!["sessionId"]!;
+    }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", true)]
+    [DataRow("claude-acp", true)]
+    [DataRow("codex-acp", false)]
+    [DataRow("claude-acp", false)]
+    public async Task NativeProcessPilotCreateAndContinueBesideExistingTabs(string name, bool bridge)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(75));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        await lab.StartAsync(PilotMode, ct);
+        await using (var user = await lab.ClientAsync(PilotMode, bridge, ct))
+        await using (var observer = await lab.ClientAsync(PilotMode, !bridge, ct))
+        {
+            await user.Resume(sample.First, ct);
+            await user.Resume(sample.Watch, ct);
+            await lab.CheckHostAsync(user, 1, ct);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotNew(user, "relative", ct));
+            var first = await PilotNew(user, lab.Workspace, ct);
+            Assert.AreEqual("input-1", await PilotSend(user, first, ct));
+            await PilotWait(user, first, "New sample 5 reply 1", ct);
+            await observer.Resume(first, ct);
+            var second = await PilotNew(observer, lab.Workspace, ct);
+            Assert.AreNotEqual(first, second);
+            Assert.AreEqual("input-1", await PilotSend(observer, second, ct));
+            await PilotWait(observer, second, "New sample 6 reply 1", ct);
+            await user.Resume(second, ct);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(user, sample.Watch, ct));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => user.Rpc.SendRequestAsync("session/prompt",
+                Keyed(first, "pilot-key", PilotText), ct));
+            var page = await DiscoveryList(observer, null, ct);
+            var ids = page["sessions"]!.AsArray().Select(s => (string)s!["sessionId"]!).ToArray();
+            CollectionAssert.AreEquivalent(new[] { sample.First, sample.Second, sample.Watch, first, second }, ids);
+            await DiscoveryClose(observer, first, ct);
+            Assert.IsEmpty(lab.Calls("session/close"));
+            await DiscoveryClose(user, first, ct);
+            await user.Resume(first, ct);
+            Assert.AreEqual("input-2", await PilotSend(user, first, ct));
+            Assert.AreEqual("input-2", await PilotSend(user, second, ct));
+            Assert.AreEqual("input-2", await PilotSend(user, sample.First, ct));
+            await PilotWait(user, first, "New sample 5 reply 2", ct);
+            await PilotWait(observer, second, "New sample 6 reply 2", ct);
+            await PilotWait(user, sample.First, "Amber reply 2", ct);
+            Assert.IsTrue(PilotAnswers(user, first).All(t => t.StartsWith("New sample 5 ", StringComparison.Ordinal)));
+            Assert.IsTrue(PilotAnswers(user, second).All(t => t.StartsWith("New sample 6 ", StringComparison.Ordinal)));
+            await lab.CheckHostAsync(observer, 1, ct);
+            Assert.HasCount(3, lab.Calls("session/resume"));
+        }
+        await lab.StopAsync(restart: false);
+        Assert.HasCount(2, lab.Calls("session/new"));
+        Assert.HasCount(5, lab.Calls("session/prompt"));
+        lab.CheckDisk(PilotText, "New sample", "Amber reply", "pilot-key");
+    }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task NativeProcessPilotAnswersSiblingWhileCreating(string name)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        File.WriteAllText(Path.Combine(sample.Home, "answer-during-new"), "");
+        File.WriteAllText(Path.Combine(sample.Home, "hold-new"), "");
+        await lab.StartAsync(PilotMode, ct);
+        await using (var user = await lab.ClientAsync(PilotMode, true, ct))
+        await using (var observer = await lab.ClientAsync(PilotMode, false, ct))
+        {
+            await user.Resume(sample.First, ct);
+            var submitted = PilotSend(user, sample.First, ct);
+            await LinkHarness.Until(() => File.Exists(Path.Combine(sample.Home, "ack-held")), "sibling request").WaitAsync(ct);
+            var creation = PilotNew(observer, lab.Workspace, ct);
+            try
+            {
+                await LinkHarness.Until(() => File.Exists(Path.Combine(sample.Home, "paused")), "entered creation").WaitAsync(ct);
+                var catalog = JsonNode.Parse(File.ReadAllText(Path.Combine(sample.Home, "pilot.json")))!.AsArray();
+                var unknown = (string)catalog.Last()!["sessionId"]!;
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => user.Resume(unknown, ct));
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(user, unknown, ct));
+                Assert.IsFalse(creation.IsCompleted);
+                Assert.IsFalse(user.ListChanges.Any(r => (string?)r["sessionId"] == unknown));
+                Assert.AreEqual("input-2", await submitted.WaitAsync(TimeSpan.FromSeconds(10), ct));
+                await PilotWait(user, sample.First, "Amber reply 2", ct);
+                Assert.IsFalse(creation.IsCompleted);
+                Assert.HasCount(1, lab.Calls("session/resume"));
+            }
+            finally { File.WriteAllText(Path.Combine(sample.Home, "release"), ""); }
+            var created = await creation;
+            // Another connection learns the ID on publication. Only the
+            // creator can act at the exact response delimiter.
+            await LinkHarness.Until(() => user.ListChanges.Any(r => (string?)r["sessionId"] == created &&
+                (string?)r["change"] == "added"), "creator's answer published", 10000).WaitAsync(ct);
+            await user.Resume(created, ct);
+            Assert.AreEqual("input-1", await PilotSend(user, created, ct));
+            await PilotWait(observer, created, "New sample 5 reply 1", ct);
+            Assert.HasCount(2, lab.Calls("session/prompt"));
+        }
+        await lab.StopAsync(restart: false);
+        lab.CheckDisk(PilotText);
+    }
 }

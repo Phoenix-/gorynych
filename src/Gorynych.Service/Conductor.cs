@@ -2058,7 +2058,10 @@ public sealed partial class Conductor : IAsyncDisposable
         if (sessionId is null || removed.ContainsKey(sessionId)) return;
         // Before session/new answers, only the host knows the new root.
         // Its native ingress already has these rows, including early state.
-        if (source is not null && source == openingNative && method == AcpMethods.Client.SessionUpdate) return;
+        // A prompt on an already published sibling can be acknowledged
+        // while session/new is in flight on this same host connection.
+        if (source is not null && source == openingNative && method == AcpMethods.Client.SessionUpdate &&
+            options.NativeDiscoveryForTests?.Contains(sessionId) != true) return;
         var supportsSubagents = host.Name is "codex" or "claude" || host.Name == "codex-acp" && host.IsUpstreamV2(source);
         var root = supportsSubagents ? RootOfSubagent(sessionId) : null;
         var feed = Feed(root ?? sessionId);
@@ -2799,7 +2802,8 @@ public sealed partial class Conductor : IAsyncDisposable
         if (NativeProcessForTests && options.NativeNewAdapterForTests != host.Name) throw NativeHistoryUnavailable();
         if (options.NativeNewAdapterForTests == host.Name && options.FollowNativeHistoryForTests)
         {
-            if (!client.IsV2 || client.IsV2Bridge || initialAttributes is not null ||
+            if (!client.IsV2 || client.IsV2Bridge && !NativePilot || initialAttributes is not null ||
+                NativePilot && (!Path.IsPathFullyQualified(request.Cwd) || request.McpServers is { Count: > 0 }) ||
                 request.Meta?[GorynychProtocol.MetaConfigOptions] is not null || options.NativeHistoryRootForTests is not null)
                 throw NativeHistoryUnavailable();
             if (!NativeProcessForTests) request.Meta = PeerMetaFor(host, request.Meta);

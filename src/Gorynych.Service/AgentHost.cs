@@ -789,10 +789,12 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
     /// <summary>The session is open in a host of an earlier generation: it moves once it is idle.</summary>
     internal bool IsStale(string sessionId) => RouteOf(sessionId) is { Current: false };
 
-    internal bool IsSoleOpening(HostLink link)
+    internal bool AllowsNativeCreation(HostLink link, NativeDiscovery? pilot)
     {
         lock (linksGate) return links.Contains(link) && !link.Rpc.IsClosed && !link.Stopping &&
-            link.Opening == 1 && link.Sessions.Count == 0;
+            (pilot is { Pilot: true }
+                ? link.Current && link.Opening > 0 && link.Sessions.All(pilot.Reserved)
+                : link.Opening == 1 && link.Sessions.Count == 0);
     }
 
     // Serialize the open response with route replacement and link removal.

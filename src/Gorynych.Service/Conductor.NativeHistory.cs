@@ -202,7 +202,9 @@ internal sealed partial class SessionFeed
     // A viewer observes someone else's work. An adapter's temporary
     // restriction on new input does not by itself change turn ownership.
     bool NativeViewerUnderGate => NativeViewerByDefault &&
-        native is not { Created: true, AwaitingCreator: false, InputRetired: false };
+        (native is { Created: true } first
+            ? first.AwaitingCreator || first.InputRetired
+            : NativeSelection?.CanWrite(SessionId) != true);
 
     internal bool NativeViewOnly => NativeRestriction is not null;
     internal ReadOnlyState? NativeRestriction

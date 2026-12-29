@@ -7,6 +7,7 @@ internal static partial class NativeProcessAgent
     // repeat across sessions, even when both users send the same text.
     sealed class Pilot(string home, string cwd)
     {
+        Action? late;
         readonly string catalog = Path.Combine(home, "pilot.json");
         readonly string history = Path.Combine(home, "pilot-events.jsonl");
         readonly JsonArray sessions = JsonNode.Parse(File.ReadAllText(Path.Combine(home, "pilot.json")))!.AsArray();
@@ -45,11 +46,19 @@ internal static partial class NativeProcessAgent
                     reply(new JsonObject { ["sessions"] = sessions.DeepClone() });
                     return;
                 case "session/new":
+                    var duplicate = Path.Combine(home, "repeat-id");
+                    if (File.Exists(duplicate))
+                    {
+                        reply(new JsonObject { ["sessionId"] = File.ReadAllText(duplicate) });
+                        return;
+                    }
                     root = Guid.NewGuid().ToString();
                     sessions.Add(new JsonObject { ["sessionId"] = root, ["cwd"] = (string?)parameters["cwd"] ?? cwd,
                         ["title"] = "New sample " + (sessions.Count + 1) });
                     File.WriteAllText(catalog, sessions.ToJsonString());
                     State("idle");
+                    late?.Invoke();
+                    late = null;
                     await pause("hold-new");
                     reply(new JsonObject { ["sessionId"] = root });
                     return;
@@ -65,11 +74,20 @@ internal static partial class NativeProcessAgent
                     Message(new JsonObject { ["sessionUpdate"] = "user_message", ["messageId"] = id,
                         ["content"] = parameters["prompt"]!.DeepClone() });
                     State("running");
-                    reply(new JsonObject { ["messageId"] = id });
-                    Message(new JsonObject { ["sessionUpdate"] = "agent_message", ["messageId"] = "answer-" + number,
-                        ["content"] = new JsonArray(new JsonObject { ["type"] = "text",
-                            ["text"] = (string)selected["title"]! + " reply " + number }) });
-                    State("idle", "end_turn");
+                    void Finish()
+                    {
+                        reply(new JsonObject { ["messageId"] = id });
+                        Message(new JsonObject { ["sessionUpdate"] = "agent_message", ["messageId"] = "answer-" + number,
+                            ["content"] = new JsonArray(new JsonObject { ["type"] = "text",
+                                ["text"] = (string)selected["title"]! + " reply " + number }) });
+                        State("idle", "end_turn");
+                    }
+                    if (File.Exists(Path.Combine(home, "answer-during-new")) && !File.Exists(Path.Combine(home, "ack-held")))
+                    {
+                        late = Finish;
+                        File.WriteAllText(Path.Combine(home, "ack-held"), "");
+                    }
+                    else Finish();
                     return;
                 case "session/close" when selected is not null:
                     reply([]);

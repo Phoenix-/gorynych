@@ -226,10 +226,16 @@ internal sealed class ClientConnection
     {
         GorynychProtocol.MethodStatus or GorynychProtocol.MethodRestart or GorynychProtocol.MethodShutdown => true,
         AcpMethods.Agent.SessionList or AcpMethods.Agent.SessionNew => IsV2,
-        AcpMethods.Agent.SessionResume or AcpMethods.Agent.SessionPrompt or AcpMethods.Agent.SessionClose =>
-            IsV2 && conductor.SelectedNativeRoot(RequireSession(request)),
+        AcpMethods.Agent.SessionResume => IsV2 && conductor.SelectedNativeRoot(RequireSession(request)),
+        AcpMethods.Agent.SessionPrompt or AcpMethods.Agent.SessionClose => IsV2 && NativeAction(RequireSession(request)),
         _ => false,
     };
+
+    // The creator can send immediately after the response delimiter.
+    // Only that RPC has the pending opening. AfterNativeOpenAsync still
+    // verifies ordering, successful activation and exact reader identity.
+    bool NativeAction(string root) => conductor.SelectedNativeRoot(root) ||
+        conductor.NativePilot && nativeOpenings?.ContainsKey(root) == true;
 
     async Task<JsonNode?> HandleAsync(JsonRpcRequest request, CancellationToken ct)
     {
@@ -428,7 +434,7 @@ internal sealed class ClientConnection
         if ((string?)@params?["sessionId"] is not { } sid) return;
         if (conductor.NativeProcessForTests)
         {
-            if (!IsV2 || !conductor.SelectedNativeRoot(sid) || method != AcpMethods.Agent.SessionCancel) return;
+            if (!IsV2 || !NativeAction(sid) || method != AcpMethods.Agent.SessionCancel) return;
             // Keep the relative order even while activation is pending.
             // A preceding prompt waiting on the same opening must see this
             // cancellation before it can race to dispatch.

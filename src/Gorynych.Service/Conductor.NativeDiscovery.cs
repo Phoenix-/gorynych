@@ -16,9 +16,41 @@ internal sealed partial class NativeDiscovery(string adapter, IReadOnlyList<stri
     internal bool Pilot => writers is not null;
     internal IReadOnlyList<string> Viewers => viewers;
     internal IReadOnlyList<string> Writers => writers ?? [];
-    internal IReadOnlyList<string> Roots { get; } = [.. viewers, .. writers ?? []];
-    internal bool Contains(string root) => Roots.Contains(root, StringComparer.Ordinal);
-    internal bool CanWrite(string root) => Writers.Contains(root, StringComparer.Ordinal);
+    volatile string[] roots = [.. viewers, .. writers ?? []];
+    internal IReadOnlyList<string> Roots => roots;
+    internal bool Contains(string root) => roots.Contains(root, StringComparer.Ordinal);
+    internal bool CanWrite(string root) => Pilot && Contains(root) && !Viewers.Contains(root, StringComparer.Ordinal);
+
+    // All reads of the published set see a single immutable snapshot.
+    // Unknown, locally refused and not-yet-answered creations are invisible.
+    // A failed answer cannot give the same ID to a later creator.
+    readonly Lock creationGate = new();
+    readonly HashSet<string> unpublished = new(StringComparer.Ordinal);
+
+    internal bool HasRoom
+    {
+        get { lock (creationGate) return Pilot && roots.Length + unpublished.Count < Limit; }
+    }
+
+    internal bool Reserved(string id)
+    {
+        lock (creationGate) return Contains(id) || unpublished.Contains(id);
+    }
+
+    internal bool ReserveCreated(string id)
+    {
+        lock (creationGate) return HasRoom && !Contains(id) && unpublished.Add(id);
+    }
+
+    internal bool PublishCreated(string id)
+    {
+        lock (creationGate)
+        {
+            if (!unpublished.Remove(id)) return false;
+            roots = [.. roots, id];
+            return true;
+        }
+    }
 
     // Share cold directory walks on one connection. Release before resume,
     // including the first tab, which can immediately occupy the adapter.

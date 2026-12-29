@@ -26,6 +26,23 @@ The response carries the ID assigned by the adapter. A missing reply
 never triggers an automatic resend. A root, an entity kind and an ID
 identify one visible message. Its text or ID alone cannot do so.
 
+## Creating a tab
+
+An empty selection supports starting from scratch. A successful
+`session/new` adds an editable root alongside the selected tabs. The
+limit is eight roots including viewers and creations. An unanswered
+creation reserves space until the service exits. A ninth creation is
+refused before dispatch. A returned ID already used by another tab
+cannot grant access, including an unopened viewer.
+
+The creator can submit as soon as its answer has reached the wire.
+Other clients discover the new root through an `added` notification
+or a later list. The service publishes only after writing the answer
+and activating that reader. Existing tabs remain usable while creation
+is pending. Concurrent creation requests can be refused. The profile
+accepts one absolute workspace and an empty MCP server list for each
+new tab. It never gives a new tab ownership of idempotency keys.
+
 The [process tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessPilot.cs)
 use both adapter names with a [scripted ACP agent](../tests/Gorynych.FakeClaude/NativeProcessPilot.cs).
 Two editable roots and a viewer have the same starting question and

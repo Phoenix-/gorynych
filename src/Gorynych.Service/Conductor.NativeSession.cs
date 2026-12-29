@@ -8,12 +8,13 @@ namespace Gorynych.Service;
 
 public sealed partial class Conductor
 {
-    // One opt-in creation in an isolated conductor. Neither a catalog row
-    // nor a later resume grants write access. No key ownership is inferred.
+    // The single-creation profiles never infer key ownership from a resume.
+    // The multi-session pilot has a separate publication per created root.
+    internal bool NativePilot => NativeProcessForTests && options.NativeDiscoveryForTests is { Pilot: true };
     volatile string? nativeNewRoot;
     volatile bool nativeCreationPublished;
     bool NativeCreationHidden =>
-        NativeProcessForTests && options.NativeNewAdapterForTests is not null && !nativeCreationPublished;
+        NativeProcessForTests && !NativePilot && options.NativeNewAdapterForTests is not null && !nativeCreationPublished;
 
     // Apply the same selection to unsolicited list changes and diagnostics.
     // A surviving host may still know roots outside this process's scope.
@@ -26,8 +27,18 @@ public sealed partial class Conductor
     async Task<NewSessionResponse> NewNativeAsync(AgentHost host, ClientConnection client,
         NewSessionRequest request, Action<Func<Task>> afterAnswer, CancellationToken ct)
     {
+        var pilot = NativePilot ? options.NativeDiscoveryForTests : null;
+        if (pilot is not null && (options.NativePromptKeysForTests || !pilot.HasRoom))
+            throw NativeHistoryUnavailable();
         if (Interlocked.Exchange(ref nativeNewStarted, 1) != 0)
-            throw new JsonRpcException(JsonRpcException.InvalidRequest, "This test host allows one creation.");
+            throw new JsonRpcException(JsonRpcException.InvalidRequest, "Another creation owns this test host.");
+        try { return await CreateNativeRootAsync(host, client, request, afterAnswer, pilot, ct); }
+        finally { if (pilot is not null) Volatile.Write(ref nativeNewStarted, 0); }
+    }
+
+    async Task<NewSessionResponse> CreateNativeRootAsync(AgentHost host, ClientConnection client,
+        NewSessionRequest request, Action<Func<Task>> afterAnswer, NativeDiscovery? pilot, CancellationToken ct)
+    {
         // A volatile catalog cannot exclude old service-owned receipts
         // in a reused directory. Refuse delegation without opening a store.
         var keys = options.NativePromptKeysForTests;
@@ -38,7 +49,7 @@ public sealed partial class Conductor
         try
         {
             if (host.Links.FirstOrDefault(l => l.Rpc == rpc) is not { NativeRead: true } link ||
-                !host.IsSoleOpening(link) || !UpstreamV2Projection.ReportsPromptAcceptance(link.Info.Meta))
+                !host.AllowsNativeCreation(link, pilot) || !UpstreamV2Projection.ReportsPromptAcceptance(link.Info.Meta))
                 throw NativeHistoryUnavailable();
 
             openingNative = rpc;
@@ -47,7 +58,7 @@ public sealed partial class Conductor
             reserved = start;
             if (start.KeyOpening is { } opening)
                 (request.Meta ??= new())[NativeHostRead.Key] = NativeHostRead.Creation(opening, start.Connection, start.Position);
-            if (IsStopping(host.Name) || !host.IsSoleOpening(link)) throw NativeHistoryUnavailable();
+            if (IsStopping(host.Name) || !host.AllowsNativeCreation(link, pilot)) throw NativeHistoryUnavailable();
             var response = await rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(
                 AcpMethods.Agent.SessionNew, request, ct);
             if (keys)
@@ -58,7 +69,9 @@ public sealed partial class Conductor
             }
             var id = response.SessionId;
             if (string.IsNullOrWhiteSpace(id) || removed.ContainsKey(id) || feeds.ContainsKey(id) ||
-                store.Get(id) is not null || !host.IsSoleOpening(link)) throw NativeHistoryUnavailable();
+                store.Get(id) is not null || !host.AllowsNativeCreation(link, pilot) ||
+                pilot is not null && (RootOfSubagent(id) is not null || !pilot.ReserveCreated(id)))
+                throw NativeHistoryUnavailable();
 
             // The embedded test needs the ID to select the native feed.
             // In the isolated process every feed is already native.
@@ -79,14 +92,15 @@ public sealed partial class Conductor
                 // The creator may send immediately after the response delimiter.
                 // Its ordered request waits for activation on this connection.
                 // Discovering the root from another client needs the completed write.
-                nativeNewRoot = id;
+                if (pilot is null) nativeNewRoot = id;
                 afterAnswer(() =>
                 {
                     if (feed.HasNativeSubscription(client, link))
                         store.Inspect(id, row =>
                         {
                             if (row is not { Listed: true } || row.Agent != host.Name) return;
-                            nativeCreationPublished = true;
+                            if (pilot is null) nativeCreationPublished = true;
+                            else if (!pilot.PublishCreated(id)) return;
                             AnnounceList(id, host.Name, "added");
                         });
                     return Task.CompletedTask;
@@ -121,11 +135,11 @@ public sealed partial class Conductor
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Expected one plain text block.");
 
         var sender = feed.ActiveNativeReader(client) ?? throw NativeHistoryUnavailable();
-        string? adapter = sender.Created && nativeNewRoot == root ? options.NativeNewAdapterForTests :
-            !sender.Created && options.ReplayNativeWorkForTests &&
+        var continued = options.ReplayNativeWorkForTests &&
             (options.NativeDiscoveryForTests?.CanWrite(root) == true ||
-                options.NativeHistoryRootForTests == root && options.NativeNewAdapterForTests is null)
-                ? options.NativeContinueAdapterForTests : null;
+                options.NativeHistoryRootForTests == root && options.NativeNewAdapterForTests is null);
+        string? adapter = sender.Created && nativeNewRoot == root ? options.NativeNewAdapterForTests :
+            continued ? options.NativeContinueAdapterForTests : null;
         if (adapter is null || feed.NativeViewOnly)
             throw new JsonRpcException(JsonRpcException.InvalidParams, "This native history subscription is read-only.");
 
@@ -154,7 +168,7 @@ public sealed partial class Conductor
         {
             // A resumed reader may have waited behind a different client's
             // turn. Detect a gap in its source before submitting new work.
-            if (!sender.Created && !Withdrawn()) await sender.RefreshAsync(ct);
+            if ((!sender.Created || NativePilot) && !Withdrawn()) await sender.RefreshAsync(ct);
             if (Withdrawn()) throw new JsonRpcException(JsonRpcException.RequestCancelled, "No active submission.");
             parameters["_meta"]![NativeHostRead.Key] = NativeHostRead.PromptCursor(sender.InputCursor());
             var pending = new SessionFeed.AdapterPrompt(attempt, link, insertion) { NativeTurn = ended.Task };
