@@ -16,6 +16,70 @@ public sealed class JsonRpcTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task OrderAtTheResultDelimiterDoesNotProveDelivery(bool fail)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = limit.Token;
+        var link = new DuplexLink();
+        // Keep each write pending until this test consumes the corresponding
+        // bytes. Read the body, then the line terminator, as separate writes.
+        var wire = new System.IO.Pipelines.Pipe(new System.IO.Pipelines.PipeOptions(
+            pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        await using var send = link.ClientEnd.Output;
+        await using var server = new JsonRpcConnection(link.AgentEnd.Input, wire.Writer.AsStream(), "observer");
+        var observed = new TaskCompletionSource<JsonRpcRequest.ResultOrder>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completed = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var applied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var before = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var after = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.RequestHandler = (req, token) =>
+        {
+            observed.TrySetResult(req.ObserveResultOrder());
+            req.ResponseCompleted = (error, _) => completed.TrySetResult(error);
+            req.AfterResult(() => { applied.TrySetResult(); return Task.CompletedTask; });
+            return Task.FromResult<JsonNode?>(new JsonObject());
+        };
+        server.NotificationHandler = (method, _) =>
+        {
+            (method == "before" ? before : after).TrySetResult(server.NotificationSequence);
+            return Task.CompletedTask;
+        };
+        server.Start();
+        await send.WriteAsync("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"open\"}\n"u8.ToArray(), ct);
+        var order = await observed.Task.WaitAsync(ct);
+        var body = await wire.Reader.ReadAsync(ct);
+        Assert.IsTrue(body.Buffer.Length > 1);
+        await send.WriteAsync("{\"jsonrpc\":\"2.0\",\"method\":\"before\"}\n"u8.ToArray(), ct);
+        var first = await before.Task.WaitAsync(ct);
+        Assert.IsFalse(order.MayPrecede(first));
+        wire.Reader.AdvanceTo(body.Buffer.End);
+
+        var delimiter = await wire.Reader.ReadAsync(ct);
+        Assert.AreEqual(1L, delimiter.Buffer.Length);
+        Assert.AreEqual((byte)'\n', delimiter.Buffer.FirstSpan[0]);
+        await send.WriteAsync("{\"jsonrpc\":\"2.0\",\"method\":\"after\"}\n"u8.ToArray(), ct);
+        Assert.IsTrue(order.MayPrecede(await after.Task.WaitAsync(ct)));
+        Assert.IsFalse(order.MayPrecede(first));
+        Assert.IsFalse(completed.Task.IsCompleted);
+        Assert.IsFalse(applied.Task.IsCompleted);
+        if (fail)
+        {
+            await wire.Reader.CompleteAsync(new IOException("response lost"));
+            Assert.IsInstanceOfType<IOException>(await completed.Task.WaitAsync(ct));
+            Assert.IsFalse(applied.Task.IsCompleted);
+        }
+        else
+        {
+            wire.Reader.AdvanceTo(delimiter.Buffer.End);
+            Assert.IsNull(await completed.Task.WaitAsync(ct));
+            await applied.Task.WaitAsync(ct);
+            await wire.Reader.CompleteAsync();
+        }
+    }
+
+    [TestMethod]
     public async Task CancelForwardQueuedBehindAnotherWrite()
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));

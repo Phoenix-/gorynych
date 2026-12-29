@@ -425,7 +425,15 @@ internal sealed class ClientConnection
             GorynychProtocol.MethodCodexProvisionalIdle or GorynychProtocol.MethodHostCodexProvisionalIdle or
             GorynychProtocol.MethodClaudePromptObservation or GorynychProtocol.MethodHostClaudePromptObservation) return;
         if ((string?)@params?["sessionId"] is not { } sid) return;
-        if (conductor.NativeProcessForTests && (!IsV2 || !conductor.SelectedNativeRoot(sid))) return;
+        if (conductor.NativeProcessForTests)
+        {
+            if (!IsV2 || !conductor.SelectedNativeRoot(sid) || method != AcpMethods.Agent.SessionCancel) return;
+            // Keep the relative order even while activation is pending.
+            // A preceding prompt waiting on the same opening must see this
+            // cancellation before it can race to dispatch.
+            cancelledAt[sid] = Rpc.NotificationSequence;
+            if (!await AfterNativeOpenAsync(sid, Rpc.NotificationSequence, CancellationToken.None)) return;
+        }
         if (conductor.RootOfSubagent(sid) is not null || IsV2 &&
             (!held.ContainsKey(sid) || method != AcpMethods.Agent.SessionCancel)) return;
         if (method == AcpMethods.Agent.SessionCancel)
@@ -440,14 +448,51 @@ internal sealed class ClientConnection
             catch (Exception e) when (e is IOException or JsonRpcException) { ServiceLog.Warn($"{method} for {sid}: {e.Message}"); }
     }
 
+    // The isolated process selects one root per connection. Between the
+    // response delimiter and AfterResult the peer can already use its ID.
+    // Keep only the ordering evidence for the latest opening on this RPC.
+    sealed record NativeOpening(string Session, JsonRpcRequest.ResultOrder Order)
+    {
+        internal readonly TaskCompletionSource<bool> Active = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    volatile NativeOpening? nativeOpening;
+
+    void TrackNativeOpening(JsonRpcRequest request, string session)
+    {
+        if (!conductor.NativeProcessForTests) return;
+        var open = new NativeOpening(session, request.ObserveResultOrder());
+        nativeOpening = open;
+        request.ResponseCompleted += (error, _) =>
+        {
+            if (error is not null) open.Active.TrySetResult(false);
+        };
+        // Registered after the exact reader's activation. No response
+        // writer, session or routing lock is held by a waiting caller.
+        request.AfterResult(() =>
+        {
+            open.Active.TrySetResult(held.ContainsKey(session) && !Rpc.IsClosed);
+            return Task.CompletedTask;
+        });
+    }
+
+    async ValueTask<bool> AfterNativeOpenAsync(string session, long sequence, CancellationToken ct)
+    {
+        var open = nativeOpening;
+        return open is not null && open.Session == session && open.Order.MayPrecede(sequence) &&
+            await open.Active.Task.WaitAsync(ct) && ReferenceEquals(nativeOpening, open);
+    }
+
     async Task<JsonNode?> HandleV2SessionAsync(JsonRpcRequest request, CancellationToken ct, SessionOpenTiming? timing)
     {
         switch (request.Method)
         {
             case AcpMethods.Agent.SessionNew:
                 var create = request with { Params = V2ClientProjection.SessionRequest(request.Params) };
-                return V2ClientProjection.SessionResult(AcpJson.ToNode(await conductor.NewSessionAsync(this,
-                    create.ParamsAs<NewSessionRequest>(), request.AfterResult, ct)));
+                var created = await conductor.NewSessionAsync(this, create.ParamsAs<NewSessionRequest>(), request.AfterResult, ct);
+                var result = V2ClientProjection.SessionResult(AcpJson.ToNode(created));
+                TrackNativeOpening(request, created.SessionId);
+                return result;
             case AcpMethods.Agent.SessionList:
                 var list = request with { Params = V2ClientProjection.SessionRequest(request.Params ?? new JsonObject()) };
                 var sessions = await conductor.ListAsync(list.ParamsAs<ListSessionsRequest>(), ct, AgentScope, v2: true);
@@ -455,7 +500,8 @@ internal sealed class ClientConnection
                 return V2ClientProjection.SessionList(AcpJson.ToNode(sessions)!.AsObject());
             case AcpMethods.Agent.SessionPrompt:
                 var sessionId = RequireSession(request);
-                if (!held.ContainsKey(sessionId) || IsClosingV2(sessionId))
+                if (conductor.NativeProcessForTests && !await AfterNativeOpenAsync(sessionId, request.Sequence, ct) ||
+                    !held.ContainsKey(sessionId) || IsClosingV2(sessionId))
                     throw new JsonRpcException(-32002, "Session is not active on this connection.");
                 if (request.Params?["prompt"] is not JsonArray { Count: > 0 })
                     throw new JsonRpcException(JsonRpcException.InvalidParams, "session/prompt needs a nonempty prompt.");
@@ -490,13 +536,17 @@ internal sealed class ClientConnection
                 try
                 {
                     if (!held.ContainsKey(resume.SessionId)) ResetV2Requests(resume.SessionId);
-                    return V2ClientProjection.SessionResult(await conductor.ResumeAsync(this, resume, request.AfterResult, ct, timing!));
+                    var resumed = V2ClientProjection.SessionResult(await conductor.ResumeAsync(this, resume, request.AfterResult, ct, timing!));
+                    TrackNativeOpening(request, resume.SessionId);
+                    return resumed;
                 }
                 finally { resumeGate.Release(); }
             case AcpMethods.Agent.SessionClose:
                 var closing = RequireSession(request);
                 if (conductor.RootOfSubagent(closing) is not null)
                     throw new JsonRpcException(JsonRpcException.InvalidParams, "Close the parent session to stop its subagents.");
+                if (conductor.NativeProcessForTests && !await AfterNativeOpenAsync(closing, request.Sequence, ct))
+                    return new JsonObject();
                 var closeGate = SessionLifecycle(closing);
                 await closeGate.WaitAsync(ct);
                 try

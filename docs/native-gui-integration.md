@@ -100,6 +100,30 @@ still follows the ACP lifecycle.
 The profile omits the service archive capability. Zed can still display its
 own local archive control. The experiment did not exercise archiving.
 
+## First action on a new subscription
+
+In the GUI profile a prompt can arrive as soon as the peer reads the
+complete `session/new` or `session/resume` reply. At that instant the
+service can still be finishing the write or attaching the reader. A
+premature rejection previously happened even with the two processes on
+the same machine. Checking only at handler execution could also admit an
+earlier request whose handler ran late.
+
+On this profile the [connection](../src/Gorynych.Service/ClientConnection.cs)
+tracks the last inbound position just before it writes the result line
+delimiter. A request already read by that point cannot use this opening.
+A later first prompt or close waits for the successful write **and** the
+activation of that opening. The wait is cancellable and precedes session
+locks. A session cancellation received during that wait keeps its position
+relative to the prompt. The position is local to this RPC connection and
+carries no claim that the peer actually received the result.
+
+The [ordering tests](../tests/Gorynych.Tests/JsonRpcTests.cs) pause the body
+and delimiter separately and exercise a failed write. The
+[activation tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeActivation.cs)
+delay handlers on either side of the response, including keyed input,
+withdrawal, session cancellation and close.
+
 ## What survives a restart
 
 Follow the [ACP v2 prompt lifecycle](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)

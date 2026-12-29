@@ -21,6 +21,25 @@ public sealed record JsonRpcRequest(JsonNode Id, string Method, JsonNode? Params
     /// <summary>Observes the completed reply, including failures and the number of bytes flushed.</summary>
     public Action<Exception?, int>? ResponseCompleted { get; set; }
 
+    /// <summary>
+    /// Track which messages on this connection could follow this result.
+    /// The peer can read the complete line before FlushAsync returns. The
+    /// position alone never proves a successful write. Use AfterResult for that.
+    /// </summary>
+    public ResultOrder ObserveResultOrder() => Order ??= new();
+    internal ResultOrder? Order { get; private set; }
+
+    public sealed class ResultOrder
+    {
+        internal long BeforeDelimiter;
+
+        public bool MayPrecede(long sequence)
+        {
+            var before = Volatile.Read(ref BeforeDelimiter);
+            return before > 0 && sequence > before;
+        }
+    }
+
     readonly List<Func<Task>> afterResult = [];
 
     /// <summary>
@@ -321,18 +340,18 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         await WriteCoreAsync(message, null, countBytes).ConfigureAwait(false);
 
     async Task<bool> WriteCoreAsync(JsonObject message, Func<bool>? commit, Action<int>? countBytes = null,
-        CancellationToken admission = default)
+        CancellationToken admission = default, JsonRpcRequest.ResultOrder? order = null)
     {
         var text = message.ToJsonString(WireOptions);
         var bytes = Encoding.UTF8.GetBytes(text);
-        if (!await WriteFramesAsync(bytes, appendNewLine: true, commit, admission).ConfigureAwait(false)) return false;
+        if (!await WriteFramesAsync(bytes, appendNewLine: true, commit, admission, order: order).ConfigureAwait(false)) return false;
         countBytes?.Invoke(bytes.Length + NewLine.Length);
         Trace?.Invoke(">", text);
         return true;
     }
 
     async Task<bool> WriteFramesAsync(ReadOnlyMemory<byte> bytes, bool appendNewLine, Func<bool>? commit,
-        CancellationToken admission, CancellationToken deadline = default)
+        CancellationToken admission, CancellationToken deadline = default, JsonRpcRequest.ResultOrder? order = null)
     {
         // A forwarded request can be withdrawn while queued. Only a transport
         // deadline may interrupt a frame once the write has begun.
@@ -353,7 +372,7 @@ public sealed class JsonRpcConnection : IAsyncDisposable
             try
             {
                 if (commit is not null && !commit()) return false;
-                await WriteOutputAsync(bytes, appendNewLine).WaitAsync(deadline).ConfigureAwait(false);
+                await WriteOutputAsync(bytes, appendNewLine, order).WaitAsync(deadline).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (deadline.IsCancellationRequested && !IsClosed)
             {
@@ -377,10 +396,14 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         return true;
     }
 
-    async Task WriteOutputAsync(ReadOnlyMemory<byte> bytes, bool appendNewLine)
+    async Task WriteOutputAsync(ReadOnlyMemory<byte> bytes, bool appendNewLine, JsonRpcRequest.ResultOrder? order)
     {
         await output.WriteAsync(bytes, stopping).ConfigureAwait(false);
-        if (appendNewLine) await output.WriteAsync(NewLine, stopping).ConfigureAwait(false);
+        if (appendNewLine)
+        {
+            if (order is not null) Volatile.Write(ref order.BeforeDelimiter, Volatile.Read(ref received));
+            await output.WriteAsync(NewLine, stopping).ConfigureAwait(false);
+        }
         await output.FlushAsync(stopping).ConfigureAwait(false);
     }
 
@@ -414,7 +437,7 @@ public sealed class JsonRpcConnection : IAsyncDisposable
     {
         var method = message["method"] is JsonValue m && m.TryGetValue<string>(out var s) ? s : null;
         var id = message["id"];
-        var sequence = ++received;
+        var sequence = Interlocked.Increment(ref received);
         if (method is null)
         {
             CompleteResponse(id, message);
@@ -517,7 +540,11 @@ public sealed class JsonRpcConnection : IAsyncDisposable
         var written = true;
         var observer = request.ResponseCompleted;
         int responseBytes = 0;
-        try { await WriteAsync(response, observer is null ? null : bytes => responseBytes = bytes).ConfigureAwait(false); }
+        try
+        {
+            await WriteCoreAsync(response, null, observer is null ? null : bytes => responseBytes = bytes,
+                order: succeeded ? request.Order : null).ConfigureAwait(false);
+        }
         catch (Exception e) when (e is IOException or OperationCanceledException) { written = false; failure ??= e; }
         if (observer is not null)
             try { observer(failure, responseBytes); }
