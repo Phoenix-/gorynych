@@ -189,7 +189,12 @@ key. With `new`, even the direct creator could send only unkeyed input.
 After a service restart and again on an explicit read of the old root,
 neither mode permitted a key retry. No service receipt was written.
 The adapter host and service share no in-process objects in these tests.
-The process tests for keys use the fixtures.
+The [competing input checks](native-mailbox-input.md) add a separate
+queue client with its own database. They also exercise the bridge with a
+manual copy of the exact letter. A direct client explicitly resubmits a
+retained key on the same authorized opening. That request can insert new
+input if the adapter forgets the key. All key submissions use scripted
+agents.
 
 The process fixture also pauses a call after the adapter has emitted the
 input, on either side of the response. The test requests a graceful service

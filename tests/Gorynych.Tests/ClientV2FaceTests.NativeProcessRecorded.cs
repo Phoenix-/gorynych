@@ -133,14 +133,14 @@ public sealed partial class ClientV2FaceTests
         readonly List<string> order = [];
         readonly HashSet<string> marked = new(StringComparer.Ordinal), declared = new(StringComparer.Ordinal);
 
-        internal RecordedReplay(string variable, string shape, string home)
+        internal RecordedReplay(string variable, string shape, string home, int pass = 1)
         {
             this.shape = shape;
             bool tree = shape == "tree";
             var path = Environment.GetEnvironmentVariable(variable);
             if (string.IsNullOrEmpty(path))
                 Assert.Inconclusive("Requires an offline recording in " + variable);
-            var recording = PathOnDisk = Path.Combine(path, tree ? "wire-1.jsonl" : "resume.jsonl");
+            var recording = PathOnDisk = Path.Combine(path, tree ? $"wire-{pass}.jsonl" : "resume.jsonl");
             var root = Root = tree ? (string)JsonNode.Parse(File.ReadLines(recording).First())!["sessionId"]!
                 : File.ReadAllText(Path.Combine(path, "session-id")).Trim();
             if (tree)
@@ -148,7 +148,7 @@ public sealed partial class ClientV2FaceTests
                 var reply = File.ReadLines(recording).Select(s => JsonNode.Parse(s)!.AsObject()).Single(r => r.ContainsKey("reply"));
                 Assert.IsTrue((string?)reply["reply"] == "session/resume" && (bool)reply["ok"]!);
             }
-            var source = tree ? Path.Combine(path, "source-1.jsonl") : recording;
+            var source = tree ? Path.Combine(path, $"source-{pass}.jsonl") : recording;
             foreach (var line in File.ReadLines(source))
             {
                 var row = JsonNode.Parse(line)!.AsObject();

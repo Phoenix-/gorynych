@@ -6,7 +6,7 @@ internal static partial class NativeProcessAgent
     // Read frozen recordings in place, without duplicating a user's text.
     static IEnumerable<JsonObject?> RecordedFrames(string directory, string recording, string root)
     {
-        bool addressed = Path.GetFileName(recording) == "wire-1.jsonl";
+        bool addressed = Path.GetFileName(recording) is "wire-1.jsonl" or "wire-2.jsonl";
         var control = Path.Combine(directory, "empty-children.txt");
         foreach (var saved in File.ReadLines(recording))
         {
