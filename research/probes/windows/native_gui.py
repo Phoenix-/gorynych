@@ -1,0 +1,111 @@
+"""Manual ACP v2 exercise in a disposable Zed Gorynych profile (Windows)."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import uuid
+
+
+def prepare(adapter, viewer):
+    repo = Path(__file__).resolve().parents[3]
+    build = "bin/Release/net10.0"
+    service = repo / "src/Gorynych.Service" / build / "Gorynych.Service.exe"
+    fake = repo / "tests/Gorynych.FakeClaude" / build / "Gorynych.FakeClaude.exe"
+    if not service.is_file() or not fake.is_file():
+        raise SystemExit("Build tests/Gorynych.Tests in Release first.")
+
+    home = Path(tempfile.mkdtemp(prefix="gorynych-gui-207-")).resolve()
+    root = str(uuid.uuid4())
+    pipe = "gui-test-207-" + uuid.uuid4().hex
+    data = home / "service"
+    profile = home / "zed"
+    workspace = home / "workspace"
+    for folder in (data, profile / "config", workspace):
+        folder.mkdir(parents=True)
+    (home / "root.txt").write_text(root, encoding="utf-8")
+    (home / "work.txt").write_text("interactive", encoding="utf-8")
+    (home / "hold-work").touch()
+    # The upstream launcher checks for a native executable on PATH. The
+    # fixture ignores the path and handles all ACP traffic in its own process.
+    (home / (adapter.split("-")[0] + ".exe")).touch()
+    with (home / "source.jsonl").open("w", encoding="utf-8") as history:
+        for role, text in [("user", "Sample request GYN207"), ("agent", "Verified reply ORANGE-207")]:
+            print(json.dumps({
+                "sessionUpdate": role + "_message", "messageId": str(uuid.uuid4()),
+                "content": [{"type": "text", "text": text}],
+            }), file=history)
+
+    args = [
+        "acp", "--agent", adapter, "--pipe", pipe, "--data", str(data),
+        "--agents", adapter, "--default-agent", adapter, "--hosts", "on",
+        "--no-channel", "--no-peers", "--upstream-acp-v2", adapter,
+        f"--{adapter}-executable", str(fake),
+        "--native-test-mode", "read" if viewer else "continue", "--native-test-root", root,
+    ]
+    settings = {
+        "feature_flags": {"acp-beta": "on"},
+        "auto_update": False, "telemetry": {"diagnostics": False, "metrics": False},
+        "restore_on_startup": "none", "load_direnv": "disabled", "confirm_quit": False,
+        "title_bar": {"show_onboarding_banner": False},
+        "agent": {"threads_sidebar": {"auto_open": True, "position": "left", "default_width": 285},
+                  "default_width": 650, "enabled": True},
+        "agent_servers": {"Gorynych Test 207": {
+            "type": "custom", "command": str(service), "args": args, "auto_import_sessions": True,
+        }},
+    }
+    (profile / "config/settings.json").write_text(json.dumps(settings, indent=2), encoding="utf-8")
+    return home, service, pipe
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--adapter", choices=["claude-acp", "codex-acp"], default="claude-acp")
+    parser.add_argument("--viewer", action="store_true", help="Check the read-only composer.")
+    parser.add_argument("--background-seconds", type=int, default=5, metavar="1..45",
+                        help="Hold the terminal open for a manual service restart (default 5).")
+    parser.add_argument("--open", action="store_true", help="Open the disposable profile in Zed Gorynych.")
+    args = parser.parse_args()
+    if not 1 <= args.background_seconds <= 45:
+        parser.error("--background-seconds must be between 1 and 45")
+    if os.name != "nt":
+        raise SystemExit("This manual probe requires Windows.")
+    zed = Path(os.environ["LOCALAPPDATA"]) / "Programs/Zed Gorynych/Zed.exe"
+    if args.open and not zed.is_file():
+        raise SystemExit(f"Zed Gorynych not found at {zed}")
+
+    home, service, pipe = prepare(args.adapter, args.viewer)
+    print(f"Fixture: {home}\nPipe: {pipe}", flush=True)
+    if not args.open:
+        return
+    # A separate user-data directory alone can still reuse an existing
+    # editor process. Never send this workspace to the user's running editor.
+    env = dict(os.environ, ZED_STATELESS="1", GORYNYCH_TEST_REQUIRE_ISOLATION="1",
+               GORYNYCH_TEST_NATIVE_FIXTURE=str(home), PATH=str(home) + os.pathsep + os.environ["PATH"])
+    env.pop("GORYNYCH_TEST_NATIVE_RECORDING", None)
+    workspace = home / "workspace"
+    print("Stay in Restricted Mode. Open 'same question' in the threads sidebar.", flush=True)
+    if not args.viewer:
+        print(f"Send one test line and choose Reject once. Background output follows in {args.background_seconds}s.",
+              flush=True)
+        print(f'Optional restart in PowerShell: & "{service}" restart --pipe {pipe} --no-wait', flush=True)
+    with subprocess.Popen([zed, "--user-data-dir", home / "zed", "--foreground", workspace],
+                          cwd=workspace, env=env) as editor:
+        while editor.poll() is None:
+            try:
+                editor.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                if (home / "paused").exists() and not (home / "release").exists():
+                    try:
+                        editor.wait(timeout=args.background_seconds)
+                    except subprocess.TimeoutExpired:
+                        (home / "release").touch()
+    # Use only the pipe created above, even if the editor never connected.
+    subprocess.run([service, "shutdown", "--pipe", pipe], cwd=workspace, env=env, timeout=30, check=False)
+    print(f"Fixture and local call log retained under {home}")
+
+
+if __name__ == "__main__":
+    main()

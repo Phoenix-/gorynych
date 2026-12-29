@@ -5,7 +5,9 @@ executable test. A plain [ACP v2 client](https://agentclientprotocol.com/protoco
 starts the stdio bridge. A second client connects directly to the service pipe.
 Both use `session/resume` with `replayFrom: { "type": "start" }`. The service,
 adapter host and upstream adapter run as separate processes. The tests never
-start or stop the installed service.
+start or stop the installed service. The [Zed checks](native-gui-integration.md)
+also use the stdio bridge, including real reader windows and a scripted
+permission request.
 
 ## Activation and ownership
 
@@ -34,15 +36,23 @@ The test profile refuses other roots, v1 session calls, Steer, configuration
 changes and deletion. The bridge never advertises service receipt recovery
 on this route. A request carrying a key cannot fall through to a service
 reservation. The ordinary service outside this profile keeps its own rules.
+The profile omits the archive capability. A viewer gets a read-only reason
+in the session list and on open. An upstream interactivity update cannot
+turn that reader into a sender. The native stream owns foreground and
+background state. The profile suppresses the parallel compatibility
+activity snapshot and its change notifications.
 
 The selected host generation includes `--native-test-ingress`. Only its
 adapter host allocates a bounded `NativeIngress` shared with the upstream
 connection before projection. Both limits use the follow reader's existing
 65,536 row and 64 MiB budgets. The service receives private host pages and
-holds the active opening in memory. A new service must obtain its own replay
-from the adapter even when the host survived. A second concurrent reader can
-share that replay. A successful response to an unkeyed prompt carries the ID
-returned by the adapter. The bridge never resends an ambiguous unkeyed call.
+holds the active opening in memory. An idle session gets a new adapter replay
+after a restart. For a pending turn or active background work, the surviving
+host can return the [original opening and its live updates](native-gui-integration.md#what-survives-a-restart)
+if every row and the accepted reply boundary are still available. Concurrent
+readers share one source. A successful response to an unkeyed prompt carries
+the ID returned by the adapter. The bridge never resends an ambiguous unkeyed
+call.
 
 Discovery uses `session/list` scoped to the test workspace. Stop paging when
 the selected root is found and discard other records before updating SQLite.

@@ -28,6 +28,7 @@ have a dedicated `NativeIngress`. The client connects over ACP v2.
 | That shared existing root and `ReplayNativeWorkForTests` | Replay tools, terminals, compactions, images and declared child sessions. Still read-only. |
 | That work reader and `NativeContinueAdapterForTests` matching the catalog entry | An active direct v2 subscriber can send one unkeyed text block to the root. |
 | `NativeNewAdapterForTests` and `FollowNativeHistoryForTests` | One creation in an isolated conductor. Plain unkeyed text input is allowed on the created opening. |
+| That creation with `ReplayNativeWorkForTests` | Allow the same kinds of work as on an existing root once creation has identified the owner. |
 | That creation with `NativePromptKeysForTests` | [Delegate keys to the adapter](native-session-keys.md) on the same live opening using the dedicated host's private RPC. |
 
 Use a separate conductor for creation. A later opening, even on the same
@@ -38,6 +39,8 @@ No setting is written to a real service or an agent.
 The [isolated process test](native-process-integration.md) exercises the
 bridge, service and adapter host as separate executables. It also checks
 the catalog and the absence of a local transcript after reopening.
+The [Zed checks](native-gui-integration.md) cover the visible state, approval
+cards, independent background output and client reconnection.
 
 ## From opening to live output
 
@@ -145,10 +148,14 @@ supply an absent upstream history, answer or state.
 
 The [background validator](../src/Gorynych.Service/NativeTranscript.Background.cs)
 accepts [background lists](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
-during a running foreground. Check the addresses of terminals, tool calls
-and direct children against earlier declarations in that session. Preserve
-opaque work items. Removal can mean a move into the foreground. It supplies
-no terminal exit or tool result.
+while the foreground runs or waits for user action. The work reader
+accepts `requires_action` on the root. The adapter reports that transition
+independently of a permission request. A pending question alone cannot
+imply a blocked foreground or a state change on reply.
+
+Check terminal, tool and direct child references against earlier declarations
+in that session. Preserve opaque work during an active foreground. Removal
+can mean a move into the foreground. It supplies no exit or tool result.
 
 A live parent can list a child before sending its state mirror. When
 replaying to another reader the current mirror must precede the snapshot
@@ -161,25 +168,28 @@ suffix as live after the response. A missing list following a nonempty one
 cannot establish quiescence.
 
 The root can finish its foreground turn with a nonempty list of direct
-subagents. Keep the listed IDs even if a child's current state is
+subagents, unfinished tools and terminals. Keep the listed IDs even if
+a child's current state is
 `unknown` or a tool named `closeAgent` just finished. In an opening the
 parent must have supplied a current mirror before listing the child.
 A historical state, a removed mirror or a later update cannot justify that
 snapshot. During live output an early list can still precede its mirror.
-An idle list containing a terminal, tool or opaque item, an idle child's
-own nonempty list and interactive requests remain outside this experiment.
+An idle list containing opaque work, an idle child's own nonempty list
+and a child asking for permission remain outside this experiment.
 
-A validated nonempty list holds its route independently of client
-membership. The bounded reader continues to pull when the last connection
-drops, even during its first replay. Another client can join that same
-opening. A shared `session/close` cannot stop the work behind another
-watcher. A successful native close by the last client can retire the route.
-An explicit empty list releases the hold for that source. With no readers
-and no remaining lists the pump stops and normal idle handling resumes.
-Losing the stream while work was listed leaves the route pinned. New
-readers must wait for route invalidation before opening from the beginning.
-Invalidation retires only that route's hold. It proves no child outcome.
-These holds live only in this process.
+A validated nonempty list or an active root foreground holds the route
+once, even when both apply. As long as that work or a question is pending,
+the bounded reader continues to pull when the last connection drops.
+Another client can join the same opening, including a pending approval.
+A shared `session/close` cannot stop background work behind another watcher.
+A successful native close by the last client can retire the route.
+
+An explicit empty list clears only that owner's background hold. Once the
+root is idle with no work, readers or questions left, stop pulling.
+An unreadable interval while work is active keeps the route pinned until
+invalidation. No client can begin a competing replay. Invalidation retires
+only that route's hold. It proves no child outcome. These holds live only in
+this process.
 
 ## New sessions and input
 
@@ -190,6 +200,13 @@ This includes early updates from before the response. A collision, a lost
 interval or another route fails the opening. The first client receives no
 replay marker for creation. Activate only after the successful response.
 A joining reader needs an actual current state before its resume can succeed.
+Reject child traffic before the initial creation has been validated. After
+that point a joining reader gets one replay marker per address, including
+the root. The creator receives the child's live events without those markers.
+
+When the last active reader leaves, retire the grant to send new input
+on the created opening. Neither a pending reader nor work keeping the
+stream alive can renew that grant. This covers keyed and unkeyed input.
 
 An existing session can also accept a plain text prompt when the test
 explicitly selects that root and adapter. The caller must be an active reader
@@ -513,6 +530,6 @@ The live probes cover clean completed turns on short sessions. The experiment do
 establish survival of an abrupt stop, complete coverage of a native archive,
 support for arbitrary content, per-key ownership after migration, or a
 seamless transition across a lost live cursor. The pilot remains off.
-Before a pilot, exercise permissions, detached tools and terminals, and
-recovery of background work after host loss. Verify the owner of every
-submission kind on the chosen route.
+The GUI checks use scripted approvals and terminal output. Before a pilot,
+verify those flows against real upstream work and test recovery after host
+loss. Verify the owner of every submission kind on the chosen route.

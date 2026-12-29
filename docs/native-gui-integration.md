@@ -1,0 +1,132 @@
+# Native sessions in Zed Gorynych (#207)
+
+This is the GUI check for the [isolated process experiment](native-process-integration.md).
+The editor uses ACP v2 over the stdio bridge. A separate service owns a private
+pipe and data directory. Its adapter host owns the upstream connection.
+No editor patch, service setting, account change or conversion of a native
+transcript is required.
+
+## Reproduce the scripted case on Windows
+
+Build the service and the scripted agent together. With Zed Gorynych installed
+in its normal per-user location, run these commands from the repository root.
+
+```powershell
+dotnet build tests/Gorynych.Tests -c Release
+python research/probes/windows/native_gui.py --adapter claude-acp --open
+python research/probes/windows/native_gui.py --adapter codex-acp --viewer --open
+```
+
+Without `--open` the [probe](../research/probes/windows/native_gui.py) only
+prepares the temporary files. Each run creates a new editor profile, workspace,
+pipe and catalog. `ZED_STATELESS=1` keeps the dedicated process separate from a
+running editor. The test server always runs the scripted executable, including
+when its adapter name is `codex-acp`. It never runs a model or a shell command.
+The fixture retains its local inputs and outputs for inspection. Use sample
+text only.
+
+1. Choose **Stay in Restricted Mode**. Open **same question** in the threads
+   sidebar. The two previous messages should appear once.
+2. With `--viewer`, check the lock and the explanation in place of the
+   composer. With a writable profile, send one sample line. Wait for
+   **Review sample report?** and choose **Reject once**.
+3. Check that the tool shows a failure, a separate terminal shows `start`,
+   and the background count is two even after the answer. About five seconds
+   later, check for `finish` and the end of both tasks.
+4. Close the test editor. The launcher requests shutdown on the generated
+   pipe and prints the retained fixture directory. `calls.jsonl` lists the
+   adapter requests. `decision.json` contains the answer it received.
+
+To check both restarts in one run, add `--background-seconds 40` to the
+writable command. Run the exact restart command printed by the launcher
+from a second PowerShell window while the question is open. Leave the card
+unanswered until the new service takes the host back. Choose **Reject once**
+and repeat the same restart command while the terminal shows `start`.
+Use only the printed test pipe. The fixture times out after 60 seconds
+of waiting for background release.
+
+The [process tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessWork.cs)
+use the same scripted agent without a GUI. Its [restart tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessRetake.cs)
+cover both graceful and abrupt service loss. Only the scripted agent runs
+in the abrupt-stop checks.
+
+## Editor observations
+
+Windows, Zed Gorynych 1.33.0-gorynych.2. The test editor ran on a separate
+Windows desktop. Each observation paired the rendered window with JSON-RPC
+traffic at the editor boundary and the corresponding source. A second ACP v2
+client issued the scripted input on the same conversation with requests
+disabled, leaving only Zed eligible to answer. The GUI checks cover actual
+permission clicks and rendering. Typing in the composer remains a manual step.
+
+| Source | What reached Zed | Check after service restart |
+| --- | --- | --- |
+| Installed Claude ACP 0.119.2-gorynych.2 | Four messages, 23 update frames across both deliveries | Both views matched the source by role, ID, order and full text. The two window captures matched byte for byte. |
+| Installed Codex ACP 2.17.0-gorynych.1 | Four messages, 27 update frames across both deliveries | The same checks passed, including the lock on the composer. |
+| Scripted agent, completed work | One question, a rejected tool, a background tool and its terminal | All eleven history rows matched the live delivery and the subsequent replay. The completed window captures matched byte for byte. |
+| Scripted agent, question pending | One question across the original and returning connections | The card stayed visible and the agent received one explicit rejection under its original RPC ID. |
+| Scripted agent, second restart in the same window | Two background entries after the foreground answer | The terminal kept `start` and received `finish` once. The badge cleared only with the final empty list. |
+
+Both installed adapters opened existing test conversations in `read` mode.
+There were no prompt requests. Zed requested a single resume from the start
+on its connection. Its link resumed internally on the replacement service.
+An ID could arrive again as part of that snapshot. In the rendered transcript
+each message appeared once. The bridge exposed one root `replay_complete`.
+After shutdown the isolated service directories contained no transcript
+journal or prompt receipt, and the checked IDs and message text were absent
+in UTF-8 and UTF-16LE. The fixture and test captures are outside those
+directories.
+
+One run combined both restarts in a single window. The same host and
+scripted adapter survived three service processes. Both clients received
+the same eleven source events plus two replayed prefixes of four and eight
+events respectively. All 23 deliveries matched in order and content.
+The adapter saw one resume, one prompt and one decision in total.
+
+The profile omits the service archive capability. Zed can still display its
+own local archive control. The experiment did not exercise archiving.
+
+## What survives a restart
+
+Follow the [ACP v2 prompt lifecycle](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+and the [tool call protocol](https://agentclientprotocol.com/protocol/v2/tool-calls).
+A permission RPC can arrive while the root still reports `running`. The bridge
+keeps the adapter's question and waits for an explicit decision. Only the
+agent's state updates change foreground state. An idle foreground can still
+list a running terminal and tool. An explicit empty list clears that hold.
+
+The [active reader](../src/Gorynych.Service/SessionFeed.NativeFollow.cs)
+continues to pull while a question, a foreground turn or known background
+work remains. Disconnecting the last viewer cannot answer the question.
+A following reader gets the prior events and current state. Only a client
+attached on the correct route can answer. A returning bridge reuses the
+displayed question only when the request key and the full parameters agree.
+
+When the service restarts, the host may need an answer before the adapter
+can process any further calls. A second upstream resume could block behind
+that question. In the isolated existing-root experiment the service can
+use the original opening on the surviving host under these conditions.
+
+* The host has the same upstream connection, the accepted start marker,
+  the original reply boundary and all the intervening native updates.
+  The original follow reader finished paging its opening. The host can
+  keep one open response of at most 512 KiB in memory. All history rows
+  still share the normal ring's budget.
+* For an active unkeyed turn in `continue`, the host verifies its pending
+  attempt, turn number, input position and prior disconnected owner.
+  An already idle root with work needs the background hold reported to
+  the new connection. That signal alone cannot fill in any content.
+* The reader validates the original replay at the exact position of the
+  open reply and then reads the live changes up to a fixed boundary.
+  Only then does it send the joining reader's snapshot. A numbered end on
+  the adopted link releases the corresponding foreground turn. Individual
+  terminal outputs, exit status, tool status and background state still
+  come from the upstream stream.
+
+A missing boundary, incomplete page, new opening, unavailable original
+response or gap fails the retake. A fresh client receives an error before
+history output when the opening cannot be established. The bridge counts
+only restored sessions. The experiment adds no automatic input retry.
+It leaves the owner of existing receipt keys unchanged. A created session
+without an original native resume cannot take this shortcut. These checks
+do not establish durability after the adapter itself exits.
