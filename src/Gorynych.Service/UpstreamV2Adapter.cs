@@ -21,11 +21,13 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
     public void RefreshGenerationIdentity() => adapter.RefreshGenerationIdentity();
 
     public async Task<AgentInstance> StartAsync(CancellationToken ct) =>
-        Project(await adapter.StartAsync(ct), Name, preferV2: preferV2, shadow: Shadow, ingress: Ingress);
+        Project(await adapter.StartAsync(ct), Name, preferV2: preferV2, shadow: Shadow, ingress: Ingress,
+            nativePermissions: Ingress is not null);
 
     internal static AgentInstance Project(AgentInstance native, string name, TimeProvider? time = null,
         bool preferV2 = true, Func<string, bool?>? holder = null, Action<NativeSessionUpdate>? observeNative = null,
-        Action<NativePromptBinding>? observeBinding = null, Hosts.NativeHostShadow? shadow = null, NativeIngress? ingress = null)
+        Action<NativePromptBinding>? observeBinding = null, Hosts.NativeHostShadow? shadow = null, NativeIngress? ingress = null,
+        bool nativePermissions = false)
     {
         var link = new DuplexLink();
         var (input, output) = link.AgentEnd;
@@ -39,6 +41,7 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
         var connection = new UpstreamV2Connection(local, upstream, name, clock, preferV2, holder)
         {
             ObserveNative = observeNative, ObserveBinding = observeBinding, Shadow = shadow, Ingress = ingress,
+            NativePermissions = nativePermissions,
         };
         connection.Start();
 
@@ -102,6 +105,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     // Observe before echo suppression and legacy conversion. This tap carries no authority
     // to commit, submit or acknowledge input. No payload copy on the normal path.
     internal NativeIngress? Ingress { get; init => field = value?.Claim(); }
+    internal bool NativePermissions { get; init; }
     internal Action<NativeSessionUpdate>? ObserveNative { get; init; }
     internal Hosts.NativeHostShadow? Shadow { get; init; }
     internal Action<NativePromptBinding>? ObserveBinding { get; init; }
@@ -163,7 +167,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         };
         upstream.RequestArrived = request =>
         {
-            if (IsV2 && request.Method == AcpMethods.Client.SessionRequestPermission &&
+            if (IsV2 && !NativePermissions && request.Method == AcpMethods.Client.SessionRequestPermission &&
                 request.Params is JsonObject permission && UpdateMetadata.Text(permission["sessionId"]) is { } id &&
                 openSessions.ContainsKey(subagents.RootOf(id) ?? id))
                 Session(id).ProjectPermission(permission);
@@ -626,6 +630,17 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         {
             var sessionId = UpdateMetadata.Text(args?["sessionId"]);
             var root = sessionId is null ? null : subagents.RootOf(sessionId);
+            // This isolated host has only v2 readers. The v1 projection
+            // would conflate the question and tool titles, drop the
+            // explanation and reject command subjects. Never relabel a
+            // child's permission as a question from the root.
+            if (NativePermissions && request.Method == AcpMethods.Client.SessionRequestPermission)
+            {
+                if (sessionId is null || root is not null || !openSessions.ContainsKey(sessionId) ||
+                    args is not JsonObject permission || !NativePermission(permission))
+                    return new JsonObject { ["outcome"] = new JsonObject { ["outcome"] = "cancelled" } };
+                return await local.SendRequestAsync(request.Method, permission, ct);
+            }
             // The v1 client may have only the owning session attached. The native
             // request still receives its answer on the original JSON-RPC ID.
             if (root is not null && args is JsonObject parameters) parameters["sessionId"] = root;
@@ -635,6 +650,28 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 return new JsonObject { ["outcome"] = new JsonObject { ["outcome"] = "cancelled" } };
         }
         return await local.SendRequestAsync(request.Method, args, ct);
+    }
+
+    static bool NativePermission(JsonObject request)
+    {
+        if (request.ContainsKey("toolCall") || string.IsNullOrWhiteSpace(UpdateMetadata.Text(request["title"])) ||
+            request["subject"] is not JsonObject subject || request["options"] is not JsonArray options)
+            return false;
+        // A hidden choice must not share the ID of an offered one. Check
+        // before any session or persistence policy can remove an option.
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in options)
+            if (item is not JsonObject option || UpdateMetadata.Text(option["optionId"]) is not { } id ||
+                string.IsNullOrWhiteSpace(id) || !ids.Add(id) || UpdateMetadata.Text(option["kind"]) is null)
+                return false;
+        return UpdateMetadata.Text(subject["type"]) switch
+        {
+            "tool_call" => subject["toolCall"] is JsonObject call &&
+                !string.IsNullOrWhiteSpace(UpdateMetadata.Text(call["toolCallId"])),
+            "command" => !string.IsNullOrWhiteSpace(UpdateMetadata.Text(subject["command"])) &&
+                UpdateMetadata.Text(subject["cwd"]) is { } cwd && Path.IsPathFullyQualified(cwd),
+            _ => false,
+        };
     }
 
     async Task ClientNotificationAsync(string method, JsonNode? args)

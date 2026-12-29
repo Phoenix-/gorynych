@@ -3,7 +3,7 @@ using System.Text.Json.Nodes;
 
 // An ACP v2 process on the far side of the real adapter host. All evidence is
 // outside the service directory. Nothing here runs in the conductor process.
-internal static class NativeProcessAgent
+internal static partial class NativeProcessAgent
 {
     internal static async Task<int> RunAsync(string directory, string[] args)
     {
@@ -89,6 +89,8 @@ internal static class NativeProcessAgent
                     }
                     foreach (var row in File.ReadLines(history)) Emit(JsonNode.Parse(row)!);
                     if (!File.Exists(Path.Combine(directory, "omit-marker"))) Emit(new JsonObject { ["sessionUpdate"] = "replay_complete" });
+                    if (File.Exists(Path.Combine(directory, "advertise-input")))
+                        Emit(JsonNode.Parse("""{"sessionUpdate":"session_info_update","_meta":{"gorynych/interactivity":"full","fixture/other":"upstream"}}""")!);
                     State("idle");
                     Reply([]);
                     break;
@@ -116,6 +118,11 @@ internal static class NativeProcessAgent
                     await Pause("before-reply");
                     Reply(new JsonObject { ["messageId"] = id });
                     await Pause("after-reply");
+                    if (File.Exists(Path.Combine(directory, "work.txt")))
+                    {
+                        await WorkAsync(directory, root, answer, Emit, Pause);
+                        break;
+                    }
                     File.AppendAllLines(history, [answer.ToJsonString()]);
                     Emit(answer);
                     State("idle", "end_turn");

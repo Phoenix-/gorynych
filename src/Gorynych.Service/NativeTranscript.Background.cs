@@ -5,8 +5,8 @@ namespace Gorynych.Service;
 
 internal sealed partial class NativeTranscript
 {
-    // A foreground idle can still list a direct child, including a child
-    // whose last reported state is unknown. Only the owner can clear a list.
+    // A foreground idle can still list terminals, tool calls and children.
+    // Only the owner can clear a list.
     internal bool HasBackground => background.Count != 0;
 
     readonly HashSet<(string, Entity)> declaredWork = [], finishedWork = [];
@@ -44,8 +44,15 @@ internal sealed partial class NativeTranscript
     {
         var state = UpdateMetadata.Text(row["state"]);
         var key = (session, mirror);
-        if (state != "idle" && !(follow && state == "running") && !(session != root && state == "unknown") ||
-            !BackgroundWorkSnapshot.TryParse(row["background"], out var list) ||
+        bool valid = state switch
+        {
+            "idle" => true,
+            "running" => follow,
+            "requires_action" => includeWork && session == root,
+            "unknown" => session != root,
+            _ => false,
+        };
+        if (!valid || !BackgroundWorkSnapshot.TryParse(row["background"], out var list) ||
             list is null && background.ContainsKey(key))
             throw Conductor.NativeHistoryUnavailable();
         if (list is null or { Count: 0 })
@@ -55,8 +62,8 @@ internal sealed partial class NativeTranscript
         }
 
         var items = list.References;
-        if (!includeWork || state != "running" &&
-            (state != "idle" || session != root || items.Any(item => item.Type != "subagent")))
+        if (!includeWork || state == "unknown" || state == "idle" &&
+            (session != root || items.Any(item => item.Type is not ("subagent" or "terminal" or "tool_call"))))
             throw Conductor.NativeHistoryUnavailable();
         foreach (var item in items)
             if (!Listed(session, item, replay: !opened)) throw Conductor.NativeHistoryUnavailable();

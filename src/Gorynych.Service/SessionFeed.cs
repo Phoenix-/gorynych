@@ -187,12 +187,17 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     }
     internal int UsersOutsideBackground
     {
-        get { lock (nativeActivityGate) return Volatile.Read(ref users) - (backgroundUse ? 1 : 0) - (knownBackgroundUse ? 1 : 0); }
+        get
+        {
+            lock (nativeActivityGate)
+                return Volatile.Read(ref users) - (backgroundUse ? 1 : 0) - (knownBackgroundUse ? 1 : 0)
+                    + (nativeUse is { Foreground: true } ? 1 : 0);
+        }
     }
 
     public bool HasBackgroundWork
     {
-        get { lock (nativeActivityGate) return backgroundUse || knownBackgroundUse || nativeBackground is not null; }
+        get { lock (nativeActivityGate) return backgroundUse || knownBackgroundUse || nativeUse is { Background: true }; }
     }
     public void PinBackground()
     {
@@ -559,10 +564,10 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     /// <summary>
     /// Operations using the session now: loads, resumes, prompts, opinions, forwarded requests, and
-    /// the agent's requests on their way to a client. Background holds
-    /// include the native reader's route even while it has no clients.
+    /// the agent's requests on their way to a client. Native work holds the
+    /// route even while it has no clients.
     /// </summary>
-    public int Users => Volatile.Read(ref users) + (nativeBackground is null ? 0 : 1);
+    public int Users => Volatile.Read(ref users) + (HasNativeWork ? 1 : 0);
 
     public void EnterUse()
     {

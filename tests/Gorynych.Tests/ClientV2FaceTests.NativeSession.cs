@@ -30,7 +30,8 @@ public sealed partial class ClientV2FaceTests
         internal HostLink Route => Host.RouteOf(Session)!;
 
         internal NativeSessionLab(string name = "codex-acp", int ring = 128, Func<string, Task>? answering = null,
-            string? existing = null, bool work = true, bool keys = false, NativeIngress? keySource = null)
+            string? existing = null, bool work = true, bool keys = false, NativeIngress? keySource = null,
+            bool process = false)
         {
             Name = name;
             Ingress = new NativeIngress(ring, 128 * 1024);
@@ -60,7 +61,8 @@ public sealed partial class ClientV2FaceTests
                     default: throw new JsonRpcException(JsonRpcException.MethodNotFound, req.Method);
                 }
             });
-            adapter = new V2Upstream(source, observe: item => Raw.Enqueue(item.Update.DeepClone().AsObject()), ingress: Ingress);
+            adapter = new V2Upstream(source, observe: item => Raw.Enqueue(item.Update.DeepClone().AsObject()),
+                ingress: Ingress, nativePermissions: process);
             Hosts = new InProcessHosts(_ => adapter) { Ingress = keySource ?? Ingress };
             Journal = Path.Combine(Dir, "journal", SessionJournal.FileNameFor(Session));
             Service = new Conductor(new ConductorOptions
@@ -68,7 +70,7 @@ public sealed partial class ClientV2FaceTests
                 DataDirectory = Dir, ServiceId = "native-new", AcpV2 = true, Hosts = Hosts, HostToken = InProcessHosts.Token,
                 NativeNewAdapterForTests = existing is null ? name : null, FollowNativeHistoryForTests = true, Answering = answering,
                 NativeHistoryRootForTests = existing is null ? null : Session, NativeContinueAdapterForTests = existing,
-                ReplayNativeWorkForTests = existing is not null && work,
+                NativeProcessForTests = process, ReplayNativeWorkForTests = (existing is not null || process) && work,
                 NativePromptKeysForTests = keys,
             }, [adapter]);
             Hosts.Service = Service;

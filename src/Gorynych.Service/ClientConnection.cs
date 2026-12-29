@@ -91,13 +91,17 @@ internal sealed class ClientConnection
             (tool?["content"] as JsonArray)?.OfType<JsonObject>()
                 .Where(item => UpdateMetadata.Text(item["type"]) == "terminal")
                 .Select(item => UpdateMetadata.Text(item["terminalId"])).FirstOrDefault();
-        var approval = foregroundCandidate && nativeRoot is null ? await feed.BeginV2ApprovalAsync(toolId, terminalId) : null;
+        var approval = foregroundCandidate && nativeRoot is null && !feed.NativeHistoryOnly
+            ? await feed.BeginV2ApprovalAsync(toolId, terminalId) : null;
         try
         {
             ct.ThrowIfCancellationRequested();
             if (!IsV2) return await Rpc.SendRequestAsync(method, parameters, ct);
             if (method == AcpMethods.Client.SessionRequestPermission && parameters is JsonObject permission)
-                V2ClientProjection.Permission(permission, toolId is null ? null : feed.ToolTitle(toolId));
+            {
+                if (conductor.NativeProcessForTests) V2ClientProjection.CleanMeta(permission);
+                else V2ClientProjection.Permission(permission, toolId is null ? null : feed.ToolTitle(toolId));
+            }
             // A session close withdraws this connection's outstanding permission and form requests.
             var signal = V2RequestLifetime(sessionId);
             using var request = CancellationTokenSource.CreateLinkedTokenSource(ct, signal);

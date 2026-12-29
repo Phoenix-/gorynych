@@ -14,8 +14,11 @@ internal sealed partial class SessionFeed
 
     // Only the native reader consumes these lists. Pin this particular
     // route independently of the compatibility feed's activity snapshots.
-    // An unreadable page must not turn a nonempty list into an idle signal.
-    volatile JsonRpcConnection? nativeBackground; // written under clientsGate
+    // An unreadable page must not turn a busy foreground or a nonempty
+    // background list into an idle signal. Count a route only once.
+    sealed record NativeUse(JsonRpcConnection Source, bool Foreground, bool Background);
+    volatile NativeUse? nativeUse; // written under clientsGate
+    internal bool HasNativeWork => nativeUse is not null;
 
     internal bool HasNativeSubscription(ClientConnection client, HostLink link) =>
         ActiveNativeReader(client)?.Link == link;
@@ -53,7 +56,7 @@ internal sealed partial class SessionFeed
         {
             if (native is { } stream && (source is null || stream.Link.Rpc == source))
                 stream.StopUnderGate(failed: true);
-            if (source is null || nativeBackground == source) nativeBackground = null;
+            if (source is null || nativeUse?.Source == source) nativeUse = null;
         }
     }
 
@@ -61,16 +64,26 @@ internal sealed partial class SessionFeed
     {
         if (native is not { } stream || !stream.Readers.Remove(client, out var reader))
             return Task.CompletedTask;
-        // A disconnected last client cannot terminate a background child.
-        // Leave the bounded pump on this route until its owner clears it.
+        // A disconnect does not finish a turn, answer a permission request
+        // or stop background work. Another reader may join this same pump.
         var drain = reader.Active ? reader.Finished.Task : Task.CompletedTask;
         // A pending replay or an owner with background work may retain
         // the stream. Neither can extend the last active reader's grant.
-        if (stream.KeyOpening is not null && !stream.Readers.Values.Any(r => r.Active && !r.Client.Rpc.IsClosed))
-            drain = Task.WhenAll(drain, stream.RevokeKeysUnderGate());
-        if (stream.Readers.Count == 0 && nativeBackground is null) stream.StopUnderGate(failed: false);
+        if (stream.Created && !stream.Readers.Values.Any(r => r.Active && !r.Client.Rpc.IsClosed))
+        {
+            stream.InputRetired = true;
+            if (stream.KeyOpening is not null) drain = Task.WhenAll(drain, stream.RevokeKeysUnderGate());
+        }
+        if (stream.UnusedUnderGate) stream.StopUnderGate(failed: false);
         else stream.SignalUnderGate();
         return drain;
+    }
+
+    // The host can withdraw a question without changing the ACP state.
+    internal void NativeRequestDone()
+    {
+        lock (clientsGate)
+            if (native is { UnusedUnderGate: true } stream) stream.StopUnderGate(failed: false);
     }
 
     // session/close must follow the actual foreground terminal on this
@@ -100,7 +113,7 @@ internal sealed partial class SessionFeed
             lock (clientsGate)
             {
                 if (!reader.CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
-                if (stream.Running != true && reader.Next == stream.Frames.Count &&
+                if (stream.ForegroundActive != true && reader.Next == stream.Frames.Count &&
                     (stream.KeyWrites is null || stream.KeyWrites.CanClose(SessionId, stream.Frames)))
                 {
                     reader.Paused = true;
@@ -147,12 +160,12 @@ internal sealed partial class SessionFeed
         RegisterNativeAsync(client, new(this, link, epoch, start, result, created: false, work), first: true, ct);
 
     internal async Task AttachNewNativeAsync(ClientConnection client, HostLink link, NativeHostRead.NewStart start,
-        CancellationToken ct, Action<Func<Task>> afterAnswer)
+        CancellationToken ct, Action<Func<Task>> afterAnswer, bool work)
     {
         if (start.Link != link || start.Connection == Guid.Empty || start.Position < 0)
             throw Conductor.NativeHistoryUnavailable();
         var stream = new NativeStream(this, link, RouteEvidenceEpoch,
-            new(start.Connection, SessionId, start.Position), new() { ["sessionId"] = SessionId }, created: true)
+            new(start.Connection, SessionId, start.Position), new() { ["sessionId"] = SessionId }, created: true, work)
             { KeyOpening = start.KeyOpening };
         var reader = await RegisterNativeAsync(client, stream, first: true, ct);
         // No replay marker on session/new. Drain from index zero, including
@@ -178,7 +191,7 @@ internal sealed partial class SessionFeed
             await stream.RefreshAsync(ct, initial: first);
             lock (clientsGate)
             {
-                if (!reader.CurrentUnderGate || !first && (stream.Running is null || !stream.CanSnapshot))
+                if (!reader.CurrentUnderGate || !first && (stream.ForegroundActive is null || !stream.CanSnapshot))
                     throw Conductor.NativeHistoryUnavailable();
                 if (!first || !stream.Created)
                 {
@@ -211,7 +224,7 @@ internal sealed partial class SessionFeed
         readonly NativeTranscript transcript = new(feed.SessionId, follow: true, created, work);
         NativeIngress.Cursor next = start;
         internal NativeIngress.Cursor LastReadUnderGate => next;
-        internal bool AwaitingCreator = created;
+        internal bool AwaitingCreator = created, InputRetired;
         internal bool GuardsInput;
         internal readonly HostLink Link = link;
         internal readonly bool Created = created;
@@ -219,13 +232,16 @@ internal sealed partial class SessionFeed
         internal Task<bool>? KeyActivation;
         internal CancellationToken Lifetime => lifetime.Token;
         internal NativeKeyWrites? KeyWrites;
-        internal bool? Running;
+        internal bool? ForegroundActive;
         internal bool CanSnapshot;
         internal readonly JsonObject Result = result;
         internal readonly List<NativeTranscript.Frame> Frames = [];
         internal readonly Dictionary<ClientConnection, NativeReader> Readers = [];
         internal readonly SemaphoreSlim Wake = new(0, 1);
         internal TaskCompletionSource Changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal bool UnusedUnderGate => Readers.Count == 0 && feed.nativeUse is null &&
+            (!work || feed.Asking == 0 && feed.PendingRequests == 0);
 
         internal bool CurrentUnderGate => feed.native == this && !feed.retired && !Link.Rpc.IsClosed &&
             Volatile.Read(ref feed.routeEvidenceEpoch) == epoch;
@@ -317,9 +333,13 @@ internal sealed partial class SessionFeed
                     Frames.AddRange(rows);
                     CanSnapshot = canSnapshot;
                     if (rows.LastOrDefault(f => f.Session == feed.SessionId && f.Kind == "state_update") is { } state)
-                        Running = UpdateMetadata.Text(state.Value["state"]) == "running";
-                    feed.nativeBackground = transcript.HasBackground ? Link.Rpc : null;
-                    if (Readers.Count == 0 && feed.nativeBackground is null)
+                        ForegroundActive = UpdateMetadata.Text(state.Value["state"]) is "running" or "requires_action";
+                    var busy = work && ForegroundActive == true;
+                    if (!busy && !transcript.HasBackground) feed.nativeUse = null;
+                    else if (feed.nativeUse is not { } held || held.Source != Link.Rpc ||
+                        held.Foreground != busy || held.Background != transcript.HasBackground)
+                        feed.nativeUse = new(Link.Rpc, busy, transcript.HasBackground);
+                    if (UnusedUnderGate)
                     {
                         StopUnderGate(failed: false);
                         released = true;
@@ -387,7 +407,8 @@ internal sealed partial class SessionFeed
         {
             lock (feed.clientsGate)
             {
-                if (!Active || !CurrentUnderGate || !stream.GuardsInput) throw Conductor.NativeHistoryUnavailable();
+                if (!Active || !CurrentUnderGate || !stream.GuardsInput || stream.InputRetired)
+                    throw Conductor.NativeHistoryUnavailable();
                 return stream.LastReadUnderGate;
             }
         }
@@ -418,7 +439,7 @@ internal sealed partial class SessionFeed
         {
             try
             {
-                var history = LiteralReplay ? Prefix : NativeTranscript.Snapshot(feed.SessionId, Prefix);
+                var history = LiteralReplay ? Prefix : NativeTranscript.Snapshot(feed.SessionId, Prefix, stream.Created);
                 foreach (var row in history) await WriteAsync(row, ct);
                 Prefix = [];
                 // Check for a gap during client I/O, then finish a fixed

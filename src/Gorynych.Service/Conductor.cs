@@ -197,7 +197,9 @@ public sealed partial class Conductor : IAsyncDisposable
 
     void ActivityChanged(string sessionId, JsonObject snapshot)
     {
-        if (removed.ContainsKey(sessionId) || store.Get(sessionId) is not { } record) return;
+        // A native reader receives state directly. The compatibility feed
+        // does not see those turns and can report idle during a real turn.
+        if (NativeProcessForTests || removed.ContainsKey(sessionId) || store.Get(sessionId) is not { } record) return;
         machinePeers?.LocalChanged();
         if (options.AcpV2 && feeds.TryGetValue(sessionId, out var feed))
             Track(feed.PublishV2BackgroundAsync());
@@ -1813,6 +1815,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     // selects a root. The entire isolated process must ignore
                     // compatibility frames, including a previous creation.
                     NativeHistoryOnly = NativeProcessForTests || SelectedNativeRoot(id),
+                    NativeViewerByDefault = NativeViewerByDefault,
                     Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
                     LastClientLeft = () => IdleFromNow(id),
                     ReplayClock = options.Time,
@@ -2446,6 +2449,7 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if (!askedIn.TryGetValue(request, out var feed) || !askedIn.Remove(request)) return;
         feed.EndAsking();
+        if (feed.NativeHistoryOnly) feed.NativeRequestDone();
         IdleFromNow(feed.SessionId);
     }
 
@@ -2466,10 +2470,13 @@ public sealed partial class Conductor : IAsyncDisposable
         if (request.Method == AcpMethods.Client.SessionRequestPermission && UpstreamPermissionPolicy.Applies(host.Name) && request.Params is JsonObject permission)
         {
             filteredPermission = UpstreamPermissionPolicy.Filter(host.Name, permission);
-            if (!UpstreamPermissionPolicy.HasReject(filteredPermission))
+            if (!UpstreamPermissionPolicy.HasReject(filteredPermission) ||
+                NativeProcessForTests && (!SelectedNativeRoot(sessionId) || source is null ||
+                    source.IsClosed || host.RouteOf(sessionId)?.Rpc != source))
                 return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
         }
-        if (request.Method == AcpMethods.Client.SessionRequestPermission && PreAllowed(host.Name, filteredPermission ?? request.Params, feed) is { } optionId)
+        if (!NativeProcessForTests && request.Method == AcpMethods.Client.SessionRequestPermission &&
+            PreAllowed(host.Name, filteredPermission ?? request.Params, feed) is { } optionId)
         {
             ServiceLog.Info($"{host.Name} {sessionId}: allowed {(string?)request.Params?["toolCall"]?["title"] ?? (string?)request.Params?["toolCall"]?["toolCallId"]} without asking");
             return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new SelectedPermissionOutcome { OptionId = optionId } });
@@ -2525,7 +2532,9 @@ public sealed partial class Conductor : IAsyncDisposable
                 if (!client.IsV2 && outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject call)
                     SessionFeed.ProjectTerminalOutput(call, client.TakesTerminalOutput);
                 var answer = await client.SendClientRequestAsync(outgoing.Method, parameters, token, foregroundCandidate: root is null);
-                if (filteredPermission is not null && !UpstreamPermissionPolicy.Offered(filteredPermission, answer))
+                if (filteredPermission is not null && (!UpstreamPermissionPolicy.Offered(filteredPermission, answer) ||
+                    NativeProcessForTests && (source is null || host.RouteOf(sessionId)?.Rpc != source ||
+                        feed.ActiveNativeReader(client)?.Link.Rpc != source)))
                     return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
                 return answer;
             }, ct, root is null ? null : sessionId);
@@ -2657,7 +2666,13 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         meta[AttributesKey] = uiMetadata.Get(r.SessionId);
         meta[GorynychProtocol.MetaAgent] = r.Agent;
-        meta[GorynychProtocol.MetaSessionState] = Feed(r.SessionId).Activity.Snapshot();
+        if (NativeProcessForTests)
+        {
+            meta.Remove(GorynychProtocol.MetaSessionState);
+            if (NativeViewerByDefault && (!feeds.TryGetValue(r.SessionId, out var current) || current.NativeViewOnly))
+                DescribeNativeViewer(meta);
+        }
+        else meta[GorynychProtocol.MetaSessionState] = Feed(r.SessionId).Activity.Snapshot();
         if (r.ParentSessionId is not null) meta[GorynychProtocol.MetaParentSessionId] = r.ParentSessionId;
         if (r.CreatedAt != default) meta[GorynychProtocol.MetaCreatedAt] = r.CreatedAt.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
         if (r.Archived) meta[GorynychProtocol.MetaArchived] = true;

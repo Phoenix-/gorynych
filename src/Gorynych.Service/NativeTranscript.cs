@@ -17,7 +17,7 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
         internal static Frame ReplayEnd(string id) =>
             new(id, "replay_complete", new() { ["sessionUpdate"] = "replay_complete" });
     }
-    readonly bool includeWork = work && follow && !created;
+    readonly bool includeWork = work && follow;
     readonly bool isNew = created;
     readonly HashSet<string> marked = new(StringComparer.Ordinal);
     readonly Dictionary<string, string> parents = new(StringComparer.Ordinal);
@@ -70,6 +70,9 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
         {
             if (!follow) throw Conductor.NativeHistoryUnavailable();
             if (kind == "cursor_update") return null;
+            // Before creation answers, the upstream connection may not yet
+            // know the parent of an early child. Its rows could be missing.
+            if (isNew && !opened && kind == "subagent_update") throw Conductor.NativeHistoryUnavailable();
             if (opened && SubagentRouting.Announcement(row) is { } child && !parents.ContainsKey(child))
                 liveChild = child;
             if (kind != "notice") ValidatePatch(session, kind, row, history: false);
@@ -89,12 +92,15 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
     // message patches in order and current session data outside history.
     readonly record struct Control(string Session, string Kind, string? Child);
 
-    internal static IEnumerable<Frame> Snapshot(string root, Frame[] frames)
+    internal static IEnumerable<Frame> Snapshot(string root, Frame[] frames, bool created)
     {
         var current = new Dictionary<Control, (int Order, JsonObject Row)>();
         var clear = new HashSet<Control>();
         var hasContent = new HashSet<(string, Entity)>();
         var markers = new Dictionary<string, Frame>(StringComparer.Ordinal);
+        // A joining reader resumes even when the creator never replayed.
+        // Live child declarations then follow the same rules as on resume.
+        if (created) markers.Add(root, Frame.ReplayEnd(root));
         var announced = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < frames.Length; i++)
         {
@@ -170,9 +176,6 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
                     break;
             }
         }
-        // A newly created root has no upstream replay. Every session
-        // announced during the native resume still requires its own marker.
-        if (markers.Count == 0) yield return Frame.ReplayEnd(root);
         foreach (var marker in markers.Values) yield return marker;
         // A live mirror can follow the snapshot that first lists its child.
         // On replay it must precede the parent's current state.

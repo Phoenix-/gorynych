@@ -140,7 +140,7 @@ public sealed partial class ClientV2FaceTests
                 await LinkHarness.Until(() => !HostNames.IsHeld(Pipe, name, slot, Data), "reattached host exited", 20000);
         }
 
-        internal async Task<ProcessReader> ClientAsync(string mode, bool bridge, CancellationToken ct)
+        internal async Task<ProcessReader> ClientAsync(string mode, bool bridge, CancellationToken ct, bool requests = true)
         {
             var process = bridge ? Process.Start(Command("acp", mode))! : null;
             var pipe = bridge ? null : await ServicePipe.ConnectAsync(Pipe, TimeSpan.FromSeconds(15), ct)
@@ -154,6 +154,7 @@ public sealed partial class ClientV2FaceTests
                     ["protocolVersion"] = 2,
                     ["info"] = new JsonObject { ["name"] = "plain-client", ["version"] = "1" },
                     ["capabilities"] = new JsonObject(),
+                    ["_meta"] = requests ? null : new JsonObject { [GorynychProtocol.MetaRequests] = false },
                 }, ct);
                 Assert.AreEqual(2, (int?)response?["protocolVersion"]);
                 Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.CapPromptReceipt]);

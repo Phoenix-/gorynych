@@ -11,6 +11,16 @@ public sealed partial class Conductor
     internal static JsonRpcException NativeHistoryUnavailable() => new(JsonRpcException.InternalError,
         "A current, complete replay from the adapter is unavailable for this reader.");
 
+    bool NativeViewerByDefault => NativeProcessForTests && options.NativeContinueAdapterForTests is null;
+
+    // An adapter willing to take input cannot grant the viewer that right.
+    // Keep an upstream refusal and its reason when already present.
+    internal static void DescribeNativeViewer(JsonObject meta)
+    {
+        if (ReadOnlyOf(meta) is null)
+            PutInteractivity(meta, new("This connection is for viewing native history only.", null));
+    }
+
     // The test root can be read once or followed. Readers following the
     // same opening share its source, never their downstream writes.
     async Task<JsonObject> OpenNativeHistoryAsync(ClientConnection client, SessionUse use,
@@ -23,7 +33,7 @@ public sealed partial class Conductor
         // its reader. Do not start a competing upstream resume in that gap.
         if (openingNative is not null && root == nativeNewRoot) throw NativeHistoryUnavailable();
         var host = HostOf(record);
-        bool Ready() => !feed.Retired && !feed.AgentTurnRunning && !feed.HasBackgroundWork &&
+        bool Ready() => !feed.Retired && !feed.AgentTurnRunning && !feed.HasBackgroundWork && !feed.HasNativeWork &&
             feed.Asking == 0 && feed.PendingRequests == 0 && feed.Clients().Length == 0 &&
             store.Get(root) is { Listed: true, ParentSessionId: null, SwitchedOpenPending: false,
                 HostPrompts: null or { Count: 0 } } current && current.Agent == record.Agent;
@@ -52,7 +62,12 @@ public sealed partial class Conductor
 
         // Do not hold an open, turn or routing lock across downstream I/O.
         timing.FirstHistory = "native replay from start";
-        if (reader is not null) return await reader.ReplayAsync(afterAnswer, ct);
+        if (reader is not null)
+        {
+            var result = await reader.ReplayAsync(afterAnswer, ct);
+            if (feed.NativeViewOnly) DescribeNativeViewer((result["_meta"] ??= new JsonObject()).AsObject());
+            return result;
+        }
         var snapshot = once ?? throw NativeHistoryUnavailable();
         await feed.SendNativeHistoryAsync(client, snapshot.Rows, snapshot.Current, ct);
         return snapshot.Answer;
@@ -125,6 +140,17 @@ public sealed partial class Conductor
 
 internal sealed partial class SessionFeed
 {
+    internal bool NativeViewerByDefault { get; init; }
+
+    internal bool NativeViewOnly
+    {
+        get
+        {
+            if (!NativeViewerByDefault) return false;
+            lock (clientsGate) return native is not { Created: true, AwaitingCreator: false, InputRetired: false };
+        }
+    }
+
     internal async Task SendNativeHistoryAsync(ClientConnection client, List<JsonObject> rows,
         Func<bool> current, CancellationToken ct)
     {
@@ -138,6 +164,9 @@ internal sealed partial class SessionFeed
         string? session = null)
     {
         ct.ThrowIfCancellationRequested();
+        if ((session is null || session == SessionId) && UpdateMetadata.Text(row["sessionUpdate"]) == "session_info_update" &&
+            row["_meta"] is JsonObject meta && meta.ContainsKey(GorynychProtocol.MetaInteractivity) && NativeViewOnly)
+            Conductor.DescribeNativeViewer(meta);
         var write = client.Rpc.SendGuardedNotificationAsync(AcpMethods.Client.SessionUpdate, Notification(row, session),
             () => !ct.IsCancellationRequested && !Retired && current());
         if (await WriteClientAsync(client, write) && await write) return;

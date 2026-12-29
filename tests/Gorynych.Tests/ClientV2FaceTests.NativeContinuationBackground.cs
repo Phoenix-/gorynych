@@ -353,7 +353,7 @@ public sealed partial class ClientV2FaceTests
     [DataRow("wrong-kind")]
     [DataRow("idle-opaque")]
     [DataRow("idle-unannounced")]
-    [DataRow("idle-mixed")]
+    [DataRow("idle-mixed-unknown-terminal")]
     [DataRow("missing")]
     [DataRow("null")]
     [DataRow("no-mirror")]
@@ -382,9 +382,9 @@ public sealed partial class ClientV2FaceTests
                 list["state"] = "idle";
                 list["background"]![0]!["sessionId"] = "other-child";
                 break;
-            case "idle-mixed":
+            case "idle-mixed-unknown-terminal":
                 list["state"] = "idle";
-                Project(FollowRow("""{"sessionUpdate":"terminal_update","terminalId":"shell"}"""));
+                Project(FollowRow("""{"sessionUpdate":"terminal_update","terminalId":"other-shell"}"""));
                 list["background"]!.AsArray().Add(new JsonObject { ["type"] = "terminal", ["terminalId"] = "shell" });
                 break;
             case "missing": Project(BusyChild()); list.Remove("background"); break;

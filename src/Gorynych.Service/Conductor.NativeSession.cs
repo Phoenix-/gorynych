@@ -56,7 +56,7 @@ public sealed partial class Conductor
             if (store.Update(id, host.Name, r => { r.Cwd = FolderPath.Normalize(request.Cwd); r.Draft = false; },
                     durable: true) is not { Deleted: false } record || record.Agent != host.Name)
                 throw NativeHistoryUnavailable();
-            await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer);
+            await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer, options.ReplayNativeWorkForTests);
             if (options.Answering is { } hold) await hold(id);
             return response;
         }
@@ -90,7 +90,7 @@ public sealed partial class Conductor
         string? adapter = sender.Created && nativeNewRoot == root ? options.NativeNewAdapterForTests :
             !sender.Created && options.NativeHistoryRootForTests == root && options.ReplayNativeWorkForTests &&
             options.NativeNewAdapterForTests is null ? options.NativeContinueAdapterForTests : null;
-        if (adapter is null)
+        if (adapter is null || feed.NativeViewOnly)
             throw new JsonRpcException(JsonRpcException.InvalidParams, "This native history subscription is read-only.");
 
         var cancelled = client.PromptCancellation(root, request.Sequence);
