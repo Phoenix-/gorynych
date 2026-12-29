@@ -47,16 +47,34 @@ manifest lock before the mailbox lock. The report is pending while the
 mailbox admits a stable request ID derived from the report ID. The
 coordinator reserves the `report-` request namespace for these notices.
 A pending notice cannot be approved as ordinary mail. Once queue admission
-succeeds, the report owner records that the result is retained for reading.
-Only then may the queue sender approve the corresponding notice.
+succeeds, the report owner saves its exact queue sequence. Only then can
+the queue sender approve the corresponding notice. If this second commit
+fails, recovery reuses the pending entry by ID and checks the reverse route,
+original message and body.
 
-If the second commit fails, transfer reuses the pending entry by ID and
-checks the reverse route, original message and body. A recorded transfer
-cannot enqueue another notice, including after mailbox eviction. A missing
-result, source identity or body provides no authority to send. This is a
-fail-closed experiment with bounded retention. The fixture keeps both
-participants and stores available for the test. It does not implement a
-general retention or orphan cleanup policy.
+## Retention and notification
+
+The report stays pending and pinned while its notice awaits a final queue
+decision. A one-record capacity test reproduced two failures with early
+release. Allocating another report could remove the body of a queued notice.
+After eviction, another publication for the same attempt could obtain a
+second report ID.
+
+After delivery or an uncertain interruption, the coordinator reconciles
+the exact sequence again. First the mailbox records the report ID on the
+original assignment attempt. Then the report owner marks the result
+`retained`, which allows ordinary eviction. A crash between these writes
+leaves the body pinned. Reconciliation can finish using the recorded ID.
+A later request for an evicted result cannot create another reservation.
+The check runs under the manifest lock and requires a current mailbox
+snapshot. Existing producers keep the original reservation path.
+
+[Store cases](../tests/Gorynych.Tests/NativeAssignmentClientTests.cs) force
+eviction with both a fresh and a stale writer and interrupt the final
+writes independently. A missing result, source identity or body provides
+no authority to send. If evidence disappears before reconciliation, the
+probe can leave a pinned report for investigation. It has no automated
+orphan cleanup policy.
 
 ## Checks
 

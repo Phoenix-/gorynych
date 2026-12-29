@@ -40,7 +40,7 @@ internal static class NativeAssignmentInterrupt
         var id = (string)queue.Find("work")!["acpSubmission"]!["messageId"]!;
         var report = worker.Publish(pair.Target, attempt, id, "explicit fixture result");
         if (cut == "transfer") queue.SqliteForTests.AfterCommitForTests = () => Environment.Exit(73);
-        worker.QueueNotice(attempt, report);
+        worker.ReconcileNotice(attempt, report);
 
         var notice = queue.Read(pair.Sender.Participant, 0, 1, true).Single();
         var back = new NativeMailRoute(pair.Target, pair.Sender);

@@ -85,6 +85,47 @@ internal sealed partial class MailboxStore
                 (claim.Assignment is null || AcpAssignmentCurrentForTests(claim.Assignment, claim.Sequence, started: true));
     }
 
+    // The report manifest lock is held by the caller. A terminal notice
+    // releases the body to ordinary retention only after the source attempt
+    // remembers the exact report. Evicting that body cannot renew publication.
+    internal bool CanPublishAcpReportForTests(AcpClaim attempt)
+    {
+        lock (gate)
+            return sqlite.IsCurrent() && AcpReportSource(attempt) is { } source &&
+                source["acpSubmission"]!["reportId"] is null;
+    }
+
+    JsonObject? AcpReportSource(AcpClaim attempt) =>
+        attempt.Assignment is not null && SqliteEntry(attempt.Id, attempt.Recipient) is { } source &&
+        AcpClaimOf(source) == attempt && (bool?)source["delivered"] == true &&
+        source["error"] is null && source["handoffUncertain"] is null &&
+        (string?)source["acpSubmission"]?["messageId"] is { Length: > 0 } ? source : null;
+
+    internal bool SettleAcpNoticeForTests(AcpClaim attempt, string report, long sequence, string agent)
+    {
+        lock (gate)
+        {
+            if (!sqlite.IsCurrent() || AcpReportSource(attempt) is not { } source)
+                throw new InvalidOperationException("Missing current delegation.");
+            if ((string?)source["acpSubmission"]!["reportId"] is { } bound)
+            {
+                if (bound != report) throw new InvalidOperationException("Conflicting report.");
+                return true;
+            }
+
+            var notice = SqliteEntry("report-" + report, attempt.Assignment!.Parent);
+            if (notice is null || (long?)notice["sequence"] != sequence ||
+                (string?)notice["sender"] != attempt.Recipient || (string?)notice["replyTo"] != attempt.Id ||
+                (bool?)notice["delivered"] != true || AcpClaimOf(notice) is not { Assignment: null } sent ||
+                sent.Agent != agent) return false;
+
+            var changes = PrepareEntryChanges();
+            changes.Edit(source)["acpSubmission"]!["reportId"] = report;
+            SaveSqliteChanges(changes, next, trimmedThrough);
+            return sqlite.IsCurrent() && (string?)AcpReportSource(attempt)?["acpSubmission"]?["reportId"] == report;
+        }
+    }
+
     // Called only after the previous writer has stopped. A missing reply
     // cannot justify a resend, even when the question appears in replay.
     internal bool InterruptAcpClaimForTests(AcpClaim claim)

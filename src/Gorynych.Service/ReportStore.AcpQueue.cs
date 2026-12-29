@@ -5,9 +5,14 @@ namespace Gorynych.Service;
 // As in WithAssignmentReport, take the manifest lock before the mailbox.
 internal sealed partial class ReportStore
 {
-    internal const string AcpNoticeForTests = "Result retained for retrieval. The separate mailbox owns the notice.";
+    // Both disposition changes run under the manifest lock. A transferred
+    // notice stays pinned until its own exact queue sequence is settled.
+    internal const string AcpNoticeForTests = "The separate mailbox owns the report notice.";
 
-    internal void TransferAcpNoticeForTests(string id, ReportIdentity expected, Action admit)
+    internal ReportReceipt ReserveAcpReportForTests(ReportIdentity identity, Func<bool> allowNew) =>
+        ReserveCore(identity, null, allowNew);
+
+    internal void TransferAcpNoticeForTests(string id, ReportIdentity expected, Func<long> admit, Func<long, bool> settled)
     {
         ValidateId(id);
         using (AcquireManifest())
@@ -21,13 +26,32 @@ internal sealed partial class ReportStore
             if (info.Status == "retained" && info.DispositionReason == AcpNoticeForTests) return;
             if (info.Status != "pending") throw new InvalidOperationException("Report already has a disposition.");
 
-            // This call has a stable request ID. If our own commit fails,
-            // the unstarted mailbox entry is still pinned and cannot be sent.
-            admit();
-            item["status"] = "retained";
-            item["reason"] = AcpNoticeForTests;
-            item["terminalAt"] = Now().ToUnixTimeMilliseconds();
+            if ((long?)item["acpNoticeSequence"] is { } sequence)
+            {
+                if (!settled(sequence)) return;
+                item["status"] = "retained";
+                item["terminalAt"] = Now().ToUnixTimeMilliseconds();
+            }
+            else
+            {
+                // A failed commit leaves an unstarted, ineligible mailbox
+                // entry. Admission uses a stable request ID on recovery.
+                item["acpNoticeSequence"] = admit();
+                item["reason"] = AcpNoticeForTests;
+            }
             Save(entries);
+        }
+    }
+
+    internal bool OwnsAcpNoticeForTests(string id, ReportIdentity expected, long sequence)
+    {
+        ValidateId(id);
+        using (AcquireManifest())
+        {
+            var item = Find(Load(), id);
+            return (long?)item["acpNoticeSequence"] == sequence &&
+                Info(item) is { Status: "pending", ProducerAck: true, DispositionReason: AcpNoticeForTests } info &&
+                info.Identity == expected;
         }
     }
 }

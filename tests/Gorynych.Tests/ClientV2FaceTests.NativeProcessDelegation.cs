@@ -81,7 +81,7 @@ public sealed partial class ClientV2FaceTests
         Assert.AreEqual("open", Outcome());
         // Fault after accepting the notice, before the report owner records transfer.
         stores.Reports.SqliteForTests.BeforeCommitForTests = () => throw new IOException("lost transfer");
-        Assert.ThrowsExactly<IOException>(() => stores.Client.QueueNotice(attempt, report));
+        Assert.ThrowsExactly<IOException>(() => stores.Client.ReconcileNotice(attempt, report));
         stores = Reopen();
         Assert.AreEqual("pending", stores.Reports.GetReport(report).Status);
         var notice = stores.Box.Read(relation.Sender.Participant, 0, 5, true).Single();
@@ -98,9 +98,9 @@ public sealed partial class ClientV2FaceTests
             Assert.IsFalse(sender.ApproveNotice(stores.Client, report, replySequence));
             Assert.IsNull(await sender.SubmitHeadAsync(ct));
             Assert.IsEmpty(a.Calls("session/prompt"));
-            stores.Client.QueueNotice(attempt, report);
-            stores.Client.QueueNotice(attempt, report);
-            Assert.AreEqual("retained", stores.Reports.GetReport(report).Status);
+            stores.Client.ReconcileNotice(attempt, report);
+            stores.Client.ReconcileNotice(attempt, report);
+            Assert.AreEqual("pending", stores.Reports.GetReport(report).Status);
             Assert.AreEqual("open", Outcome());
             Assert.HasCount(1, stores.Box.Read(relation.Sender.Participant, 0, 5, true));
             Assert.IsTrue(sender.ApproveNotice(stores.Client, report, replySequence));
@@ -141,7 +141,8 @@ public sealed partial class ClientV2FaceTests
         stores.Client.Complete(relation.Target, attempt, report, "finish", "fixture inspected");
         stores = Reopen();
         stores.Client.Complete(relation.Target, attempt, report, "finish", "fixture inspected");
-        stores.Client.QueueNotice(attempt, report);
+        stores.Client.ReconcileNotice(attempt, report);
+        Assert.AreEqual("retained", stores.Reports.GetReport(report).Status);
         Assert.AreEqual("completed", Outcome());
         Assert.AreEqual(2L, stores.Client.Current("work").Revision);
         Assert.AreEqual(report, (string?)Assignment()["outcomeReportId"]);

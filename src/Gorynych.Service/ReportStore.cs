@@ -349,7 +349,10 @@ internal sealed partial class ReportStore
     string AllocateId() => sqlite.AllocateId();
 
     internal const string UnstartedSpawnReason = "The spawned session's initial native prompt was not started";
-    internal ReportReceipt Reserve(ReportIdentity identity, string? unstartedError = null)
+    internal ReportReceipt Reserve(ReportIdentity identity, string? unstartedError = null) =>
+        ReserveCore(identity, unstartedError, null);
+
+    ReportReceipt ReserveCore(ReportIdentity identity, string? unstartedError, Func<bool>? allowNew)
     {
         ValidateIdentity(identity);
         if (unstartedError is not null && (identity.Cause != ReportCause.Spawn || Utf8.GetByteCount(unstartedError) > ReportCapture.ErrorBytes))
@@ -368,6 +371,10 @@ internal sealed partial class ReportStore
                     throw new InvalidOperationException("Unstarted spawn evidence conflicts with an existing report");
                 return new((string)prior["id"]!, (string)prior["status"]!);
             }
+            // Check the caller's retained authority under the same lock as
+            // lookup and eviction. Reopening an existing reservation needs no allocation.
+            if (allowNew is not null && !allowNew())
+                throw new InvalidOperationException("No authority for a new report reservation.");
             var removed = new List<string>();
             long reclaimable = 0;
             var expiredBefore = Now().AddDays(-30).ToUnixTimeMilliseconds();

@@ -59,7 +59,8 @@ public sealed partial class ClientV2FaceTests
         Assert.IsTrue((bool)task["delivered"]!);
         Assert.AreEqual("input-2", (string?)task["acpSubmission"]!["messageId"]);
         var report = reports.List(pair.Sender.Participant).Items.Single();
-        Assert.AreEqual(cut == "transfer" ? "pending" : "retained", report.Status);
+        Assert.AreEqual("pending", report.Status);
+        Assert.AreEqual(cut != "transfer", report.DispositionReason == ReportStore.AcpNoticeForTests);
         Assert.AreEqual("explicit fixture result", reports.Read(report.ReportId, pair.Sender.Participant).Text);
 
         var notice = queue.Read(pair.Sender.Participant, 0, 5).Single();
@@ -68,7 +69,7 @@ public sealed partial class ClientV2FaceTests
         Assert.AreEqual(cut != "transfer", (bool?)notice["started"] == true);
         Assert.AreEqual(recorded ? "input-2" : null, (string?)notice["acpSubmission"]?["messageId"]);
         Assert.AreEqual(cut == "done", (bool)notice["delivered"]!);
-        resumed.QueueNotice(attempt, report.ReportId);
+        resumed.ReconcileNotice(attempt, report.ReportId);
         Assert.AreEqual(seq, (long)queue.Read(pair.Sender.Participant, 0, 5).Single()["sequence"]!);
         await lab.StartAsync(PilotMode, ct);
         await using (var reader = await NativeMailboxOpening.OpenAsync(queue, back, MailMachine, lab.Pipe, ct))
@@ -91,6 +92,8 @@ public sealed partial class ClientV2FaceTests
             }
         }
         await lab.StopAsync(false);
+        resumed.ReconcileNotice(attempt, report.ReportId);
+        Assert.AreEqual("retained", reports.GetReport(report.ReportId).Status);
         var final = new MailboxStore(db);
         Assert.IsEmpty(final.Read(pair.Sender.Participant, 0, 5, true));
         Assert.AreEqual(unknown, (bool?)final.Find(id)!["handoffUncertain"] == true);
