@@ -69,6 +69,27 @@ internal static class SessionStorage
 
     internal static IOException Deferred(string domain, string reason) => new($"{domain}: SQLite migration deferred because {reason}");
 
+    // A session/new result can collide with an orphaned journal. In the
+    // isolated delegation test, veto that opening without taking a lease,
+    // creating a file, parsing a receipt or extending its lifetime.
+    internal static bool HasLegacyInputFilesForTests(string journal) =>
+        Present(journal) || Present(SessionJournal.TrimmedPathFor(journal)) ||
+        Present(SessionJournal.PromptReceiptPathFor(journal));
+
+    internal static bool HasLegacyCatalogForTests(string directory)
+    {
+        var db = Path.Combine(directory, "gorynych.db");
+        return Present(Path.Combine(directory, "sessions.json")) || Present(db) ||
+            Present(db + "-wal") || Present(db + "-shm") || Present(db + "-journal");
+    }
+
+    // Only absence passes. Never treat an access failure as an empty directory.
+    static bool Present(string file)
+    {
+        try { File.GetAttributes(file); return true; }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return false; }
+    }
+
     internal static bool HasCleanMarker(string directory)
     {
         var path = Path.Combine(directory, "sessions.clean");

@@ -158,7 +158,8 @@ public sealed partial class SessionJournal
         }
     }
 
-    string TrimmedPath => path + ".trimmed";
+    internal static string TrimmedPathFor(string journal) => journal + ".trimmed";
+    string TrimmedPath => TrimmedPathFor(path);
 
     /// <summary>True when the journal holds any part of a native turn: a message, a thought, a tool call or a plan, except local-command updates.</summary>
     public bool HasTurns

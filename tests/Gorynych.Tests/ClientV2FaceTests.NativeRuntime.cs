@@ -1,0 +1,168 @@
+using System.Diagnostics;
+using System.Text.Json.Nodes;
+using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
+using Gorynych.Service;
+
+namespace Gorynych.Tests;
+
+public sealed partial class ClientV2FaceTests
+{
+    // The scripted adapter cannot service a second request while
+    // waiting for an answer or held in the middle of background work.
+    static async Task AssertBusyListAsync(ProcessLab lab, ProcessReader reader, CancellationToken ct)
+    {
+        var request = new JsonObject { ["cwd"] = lab.Workspace };
+        var list = await reader.Rpc.SendRequestAsync("session/list", request, ct).WaitAsync(TimeSpan.FromSeconds(8), ct);
+        var item = list!["sessions"]!.AsArray().Single()!;
+        Assert.AreEqual(lab.Root, (string?)item["sessionId"]);
+        Assert.AreEqual(lab.Workspace, (string?)item["cwd"]);
+        Assert.IsNull(item["_meta"]?[GorynychProtocol.MetaHost]);
+        Assert.HasCount(1, lab.Calls("session/list"));
+    }
+
+    [TestMethod]
+    public async Task NativeProcessRejectsDurableWorkBeforeChangingTheCatalog()
+    {
+        await using var lab = new NativeSessionLab(existing: "codex-acp", process: true);
+        var runtime = lab.Service;
+        Assert.ThrowsExactly<InvalidOperationException>(() => _ = runtime.ReplyMailbox);
+        Assert.ThrowsExactly<InvalidOperationException>(() => _ = runtime.ReportStorage);
+        Assert.ThrowsExactly<InvalidOperationException>(() => _ = runtime.Outside);
+        Assert.ThrowsExactly<InvalidOperationException>(() => _ = runtime.UiMetadata);
+        Assert.ThrowsExactly<InvalidOperationException>(() => _ = runtime.Feed(Session).Journal);
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            runtime.Store.Update(Session, lab.Name, r => r.Title = "should not stick", durable: true));
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            runtime.Store.CommitSpawnAssignment(Session, "unknown-assignment"));
+        Assert.ThrowsExactly<InvalidOperationException>(runtime.Store.FlushDurable);
+        Assert.IsNull(runtime.Store.Get(Session)!.SpawnAssignment);
+        Assert.AreNotEqual("should not stick", runtime.Store.Get(Session)!.Title);
+        Assert.IsFalse(File.Exists(Path.Combine(lab.Dir, "gorynych.db")));
+    }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", "gorynych.db")]
+    [DataRow("claude-acp", "sessions.json")]
+    [DataRow("codex-acp", "gorynych.db-wal")]
+    [DataRow("claude-acp", "gorynych.db-shm")]
+    [DataRow("claude-acp", "gorynych.db-journal")]
+    public async Task NativeProcessDoesNotDelegateKeysFromALegacyCatalog(string name, string catalog)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        var ct = limit.Token;
+        var home = TestDirs.New();
+        var root = Guid.NewGuid().ToString();
+        File.WriteAllText(Path.Combine(home, "root.txt"), root);
+        File.WriteAllText(Path.Combine(home, "source.jsonl"), "");
+        await using var lab = new ProcessLab(name, home, root);
+        DataFolder.Claim(lab.Data);
+        var legacy = Path.Combine(lab.Data, catalog);
+        File.WriteAllText(legacy, "unreadable legacy catalog");
+        await lab.StartAsync("new-keys", ct);
+        await using (var creator = await lab.ClientAsync("new-keys", false, ct))
+        {
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => creator.Rpc.SendRequestAsync("session/new",
+                new JsonObject { ["cwd"] = lab.Workspace, ["mcpServers"] = new JsonArray() }, ct));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => creator.Rpc.SendRequestAsync("session/prompt",
+                Keyed(root, "legacy", "never send"), ct));
+        }
+        await lab.StopAsync(false);
+        Assert.AreEqual("unreadable legacy catalog", File.ReadAllText(legacy));
+        Assert.IsFalse(File.Exists(Path.Combine(home, "calls.jsonl")));
+    }
+
+    [TestMethod, DoNotParallelize]
+    public async Task NativeProcessNoPeersAloneStillRequiresServiceStorage()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+        var home = TestDirs.New();
+        await using var lab = new ProcessLab("codex-acp", home, Guid.NewGuid().ToString());
+        DataFolder.Claim(lab.Data);
+        var db = Path.Combine(lab.Data, "gorynych.db");
+        File.WriteAllText(db, "invalid SQLite database for the isolated startup test");
+        var command = lab.Command("serve", "new");
+        Assert.IsTrue(command.ArgumentList.Remove("--native-test-mode") && command.ArgumentList.Remove("new"));
+        Assert.Contains("--no-peers", command.ArgumentList);
+        using var attempt = Process.Start(command)!;
+        var error = attempt.StandardError.ReadToEndAsync();
+        try { await attempt.WaitForExitAsync(limit.Token); }
+        finally { if (!attempt.HasExited) attempt.Kill(); }
+        Assert.AreEqual(2, attempt.ExitCode, await error);
+        StringAssert.Contains(await error, "SQLite");
+        Assert.IsFalse(File.Exists(Path.Combine(lab.Data, "sessions.clean")));
+        Assert.IsFalse(File.Exists(Path.Combine(home, "calls.jsonl")));
+    }
+
+    // All sentinels are in the fixture's private directory. Opening a domain,
+    // trying to migrate it or even creating a journal directory must fail.
+    [TestMethod, DoNotParallelize]
+    [DataRow("claude-acp", "continue")]
+    [DataRow("codex-acp", "continue")]
+    [DataRow("claude-acp", "read")]
+    [DataRow("codex-acp", "read")]
+    public async Task NativeProcessNeedsNoCoordinationStorage(string name, string mode)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(75));
+        var ct = limit.Token;
+        var home = TestDirs.New();
+        var root = Guid.NewGuid().ToString();
+        File.WriteAllText(Path.Combine(home, "root.txt"), root);
+        var source = Path.Combine(home, "source.jsonl");
+        File.WriteAllLines(source, [
+            """{"sessionUpdate":"user_message","messageId":"u-0","content":[{"type":"text","text":"same question"}]}""",
+            """{"sessionUpdate":"agent_message","messageId":"a-0","content":[{"type":"text","text":"earlier answer"}]}""",
+        ]);
+        await using var lab = new ProcessLab(name, home, root);
+        DataFolder.Claim(lab.Data);
+        string[] blocked = mode == "continue"
+            ? ["gorynych.db", "sessions.json", "sessions.clean", "reports", "mailbox.json", "journal"]
+            : ["peers.json", "journal", "service-options.json"];
+        foreach (var file in blocked) File.WriteAllText(Path.Combine(lab.Data, file), "unavailable:" + file);
+        Console.WriteLine($"{name} {mode} evidence={home}");
+
+        for (var pass = 0; pass < 3; pass++)
+        {
+            await lab.StartAsync(mode, ct);
+            await using (var ordinary = await lab.ClientAsync(mode, true, ct))
+            await using (var direct = await lab.ClientAsync(mode, false, ct))
+            {
+                if (pass == 0) await lab.ListAsync(ordinary, ct);
+                await Task.WhenAll(ordinary.Resume(root, ct), direct.Resume(root, ct));
+                await lab.CheckHostAsync(direct, pass == 2 ? 2 : 1, ct);
+                var status = await direct.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+                Assert.IsNull(status?["_meta"]?["gorynych/reportRecovery"]);
+                Assert.IsNull(status?["_meta"]?["gorynych/reportDelivery"]);
+                Assert.IsNull(status?["machinePeers"]);
+                var expected = NativeMessages(File.ReadLines(source).Select(l => JsonNode.Parse(l)!.AsObject()));
+                foreach (var reader in new[] { ordinary, direct })
+                {
+                    Assert.AreEqual(1, reader.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete"));
+                    CollectionAssert.AreEqual(expected, NativeMessages(reader.Rows));
+                    var keyed = Prompt("wrong", root);
+                    keyed["idempotencyKey"] = "unowned-key";
+                    await Assert.ThrowsExactlyAsync<JsonRpcException>(() => reader.Rpc.SendRequestAsync("session/prompt", keyed, ct));
+                }
+                if (pass == 0 && mode == "continue")
+                {
+                    var reply = await ordinary.Rpc.SendRequestAsync("session/prompt", Prompt("same question", root), ct);
+                    await Task.WhenAll(ordinary.WaitForTurn(ct), direct.WaitForTurn(ct));
+                    var messages = NativeMessages(direct.Rows);
+                    Assert.HasCount(4, messages);
+                    Assert.AreNotEqual(messages[0].Id, messages[2].Id);
+                    Assert.AreEqual((string?)reply?["messageId"], messages[2].Id);
+                    CollectionAssert.AreEqual(messages, NativeMessages(ordinary.Rows));
+                }
+            }
+            await lab.StopAsync(restart: pass == 0);
+            foreach (var file in blocked)
+                CollectionAssert.AreEqual(System.Text.Encoding.UTF8.GetBytes("unavailable:" + file),
+                    File.ReadAllBytes(Path.Combine(lab.Data, file)), file);
+            Assert.HasCount(mode == "continue" ? 1 : 0, lab.Calls("session/prompt"));
+            Assert.HasCount(pass + 1, lab.Calls("session/list"));
+            Assert.HasCount(pass + 1, lab.Calls("session/resume"));
+            Assert.IsEmpty(lab.Calls("session/new"));
+            Assert.IsEmpty(lab.Calls("_session/steering"));
+        }
+    }
+}

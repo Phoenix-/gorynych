@@ -178,7 +178,7 @@ SessionDefaults sessionDefaults;
 try
 {
     sessionDefaults = SessionDefaults.Load(dataDirectory);
-    _ = PeerConfiguration.Read(PeerConfiguration.PathIn(dataDirectory));
+    if (experiment is null) _ = PeerConfiguration.Read(PeerConfiguration.PathIn(dataDirectory));
 }
 catch (Exception e) when (e is InvalidDataException or FormatException or IOException or UnauthorizedAccessException)
 {
@@ -257,35 +257,40 @@ if (!OperatingSystem.IsWindows())
 var adapters = Adapters(options, dataDirectory);
 if (experiment is not null) adapters.RemoveAll(a => a.Name != experiment.Adapter);
 foreach (var identity in adapters.OfType<IGenerationIdentity>()) { identity.RefreshGenerationIdentity(); identity.RefreshGenerationIdentity(); }
-SessionStore sessions;
-ReportStore reports;
-MailboxStore mailbox;
-UiMetadataStore uiMetadata;
-try
+// A native-only process has no custody of service deliveries. Do not
+// import their stores or consume the previous owner's clean marker.
+SessionStore? sessions = null;
+ReportStore? reports = null;
+MailboxStore? mailbox = null;
+UiMetadataStore? uiMetadata = null;
+if (experiment is null)
 {
-    var previousClean = SessionStorage.HasCleanMarker(dataDirectory);
-    IReadOnlyList<SessionRecord>? migrationSessions = null;
-    IReadOnlyList<SessionRecord> ReadMigrationSessions() => migrationSessions ??= SessionStorage.ReadForMigration(dataDirectory);
-    bool HostIsAlive(string adapter, string slot) => Gorynych.Service.Hosts.HostNames.IsHeldForMigration(pipeName, adapter, slot, dataDirectory);
-    string? CurrentSlot(string adapter) => Generation(options, adapter, serviceBuild, adapters)?.Key;
+    try
+    {
+        var previousClean = SessionStorage.HasCleanMarker(dataDirectory);
+        IReadOnlyList<SessionRecord>? migrationSessions = null;
+        IReadOnlyList<SessionRecord> ReadMigrationSessions() => migrationSessions ??= SessionStorage.ReadForMigration(dataDirectory);
+        bool HostIsAlive(string adapter, string slot) => Gorynych.Service.Hosts.HostNames.IsHeldForMigration(pipeName, adapter, slot, dataDirectory);
+        string? CurrentSlot(string adapter) => Generation(options, adapter, serviceBuild, adapters)?.Key;
 
-    // Check the host gate for this data folder and acquire report producer leases before any domain writes.
-    reports = ReportStorage.Open(dataDirectory, ReadMigrationSessions, CommandLine.AdapterNames, HostIsAlive, CurrentSlot, previousClean);
-    sessions = SessionStorage.Import(dataDirectory);
-    mailbox = MailboxStorage.Open(dataDirectory);
-    uiMetadata = UiMetadataStorage.Open(dataDirectory);
-    SessionStorage.ConsumeCleanMarker(dataDirectory);
-}
-catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException or
-    Microsoft.Data.Sqlite.SqliteException or InvalidOperationException or ArgumentException or FormatException)
-{
-    ServiceLog.Error($"service storage: {error.Message}");
-    Console.Error.WriteLine($"gorynych: {error.Message}");
-    return 2;
+        // Check the host gate for this data folder and acquire report producer leases before any domain writes.
+        reports = ReportStorage.Open(dataDirectory, ReadMigrationSessions, CommandLine.AdapterNames, HostIsAlive, CurrentSlot, previousClean);
+        sessions = SessionStorage.Import(dataDirectory);
+        mailbox = MailboxStorage.Open(dataDirectory);
+        uiMetadata = UiMetadataStorage.Open(dataDirectory);
+        SessionStorage.ConsumeCleanMarker(dataDirectory);
+    }
+    catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException or
+        Microsoft.Data.Sqlite.SqliteException or InvalidOperationException or ArgumentException or FormatException)
+    {
+        ServiceLog.Error($"service storage: {error.Message}");
+        Console.Error.WriteLine($"gorynych: {error.Message}");
+        return 2;
+    }
 }
 
 // Only the owner may record its arguments; a losing competing start must not replace them.
-RememberedServiceOptions.Write(dataDirectory, options.PersistentServiceArguments());
+if (experiment is null) RememberedServiceOptions.Write(dataDirectory, options.PersistentServiceArguments());
 
 var state = LoadState(Path.Combine(dataDirectory, "service.json"));
 ServiceLog.Info($"service {state.ServiceId} starting, pid {Environment.ProcessId}, pipe {pipeName}, data {dataDirectory}, build {serviceBuild} (read in {buildTook.TotalMilliseconds:0} ms)");
@@ -311,11 +316,11 @@ await using var conductor = new Conductor(new ConductorOptions
 {
     ServiceSettings = settingsSnapshot,
     DataDirectory = dataDirectory,
-    SessionStoreFactory = () => sessions,
-    MailboxStoreFactory = () => mailbox,
-    UiMetadataStoreFactory = () => uiMetadata,
-    ReportStoreFactory = () => reports,
-    SessionCleanExit = () => SessionStorage.WriteCleanMarker(dataDirectory),
+    SessionStoreFactory = sessions is null ? null : () => sessions,
+    MailboxStoreFactory = mailbox is null ? null : () => mailbox,
+    UiMetadataStoreFactory = uiMetadata is null ? null : () => uiMetadata,
+    ReportStoreFactory = reports is null ? null : () => reports,
+    SessionCleanExit = experiment is null ? () => SessionStorage.WriteCleanMarker(dataDirectory) : null,
     ServiceId = state.ServiceId,
     DefaultAgent = experiment?.Adapter ?? options.DefaultAgent,
     NativeProcessForTests = experiment is not null,
@@ -348,7 +353,7 @@ await using var ahp = await AhpFaceStart(options, dataDirectory, conductor);
 
 // Drafts a client left behind in an earlier run (Zed quits without closing them), once the bridges
 // that come back after a restart had the time to resume theirs.
-_ = Task.Run(() => conductor.SweepDraftsAsync(ConductorOptions.DefaultComeBackGrace));
+if (experiment is null) _ = Task.Run(() => conductor.SweepDraftsAsync(ConductorOptions.DefaultComeBackGrace));
 
 using var stop = CancellationTokenSource.CreateLinkedTokenSource(conductor.ShutdownRequested);
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; Stop(stop); };
@@ -516,7 +521,10 @@ static async Task<int> HostCommand(CommandLine line)
         return 1;
     }
     var database = Path.Combine(data, "gorynych.db");
-    if (!SqliteSessionBackend.HasImportMarker(database) || !DomainImport.HasMarker(database, "reports"))
+    // Only the ordinary host is a report producer. The private ingress
+    // host starts without a database and gets neither producer callback.
+    var nativeOnly = options.NativeIngressAdapterForTests == adapterName;
+    if (!nativeOnly && (!SqliteSessionBackend.HasImportMarker(database) || !DomainImport.HasMarker(database, "reports")))
     {
         ServiceLog.Error($"host {adapterName}: storage migration is incomplete. Start the service before adapter hosts");
         return 2;
@@ -539,9 +547,9 @@ static async Task<int> HostCommand(CommandLine line)
     }, new Gorynych.Service.Hosts.AdapterHostOptions { Adapter = adapterName, Token = token, Slot = slot, Generation = generation, Log = ServiceLog.Info,
         Shadow = (adapter as UpstreamV2Adapter)?.Shadow,
         Ingress = (adapter as UpstreamV2Adapter)?.Ingress,
-        ReportStore = ReportStore.ForDataDirectory(data),
-        NativeReportSession = id => SessionStorage.ReadForHost(data, id),
-        PeerTerminal = options.PeerTurnReplies,
+        ReportStore = nativeOnly ? null : ReportStore.ForDataDirectory(data),
+        NativeReportSession = nativeOnly ? null : id => SessionStorage.ReadForHost(data, id),
+        PeerTerminal = !nativeOnly && options.PeerTurnReplies,
         });
     ServiceLog.Info($"host {adapterName} {host.HostId} starting, pid {Environment.ProcessId}, pipe {pipe}, data {data}, slot {(slot.Length == 0 ? "(none)" : slot)}, " +
         $"build {build} (read in {buildTook.TotalMilliseconds:0} ms)");

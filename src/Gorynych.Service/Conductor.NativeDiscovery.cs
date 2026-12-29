@@ -38,7 +38,10 @@ public sealed partial class Conductor
         string? cwd, string? cursor, CancellationToken ct)
     {
         bool Current() => !rpc.IsClosed && host.OptionsLink is { NativeRead: true } link && link.Rpc == rpc;
-        if (!Current() || !host.CanList) throw NativeHistoryUnavailable();
+        // One upstream handles all selected roots. Never queue a list
+        // behind live work or manufacture a partial page of busy tabs.
+        if (!Current() || !host.CanList || selection.Roots.Any(root => TryRestoreNativeWorkspace(host, rpc, root)))
+            throw NativeHistoryUnavailable();
         var query = new ListSessionsRequest { Cwd = cwd, Cursor = cursor };
         var result = await rpc.SendRequestAsync(AcpMethods.Agent.SessionList, AcpJson.ToNode(query), ct);
         if (!Current() || result is not JsonObject obj || obj["sessions"] is not JsonArray sessions)
@@ -92,6 +95,8 @@ public sealed partial class Conductor
         {
             using var operation = RegisterAgentOperation(host.Name);
             var rpc = await host.GetAsync(ct);
+            if (TryRestoreNativeWorkspace(host, rpc, root))
+                return Existing() ?? throw NativeHistoryUnavailable();
             string? cursor = null;
             var seen = new HashSet<string>(StringComparer.Ordinal);
             for (var index = 0; index < 256; index++)

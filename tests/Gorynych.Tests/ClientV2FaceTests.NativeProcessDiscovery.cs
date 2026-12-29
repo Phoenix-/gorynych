@@ -164,6 +164,7 @@ public sealed partial class ClientV2FaceTests
             Assert.IsEmpty(reader.Rows);
         }
         await lab.StopAsync(restart: false);
+        lab.CheckDisk("shared question", sample.Answer(sample.First), sample.Answer(sample.Second), "viewer cannot reserve");
         foreach (string method in new[] { "session/resume", "session/new", "session/prompt", "session/cancel" })
             Assert.IsEmpty(lab.Calls(method), method);
     }
@@ -227,6 +228,7 @@ public sealed partial class ClientV2FaceTests
             Assert.IsEmpty(reader.ListChanges, "Opening and closing an existing dialog did not change the native list.");
         }
         await lab.StopAsync(restart: false);
+        lab.CheckDisk("shared question", sample.Answer(sample.First), sample.Answer(sample.Second), "viewer cannot reserve");
         CollectionAssert.AreEqual(new[] { sample.Second, sample.First, sample.Second },
             lab.Calls("session/close").Select(c => (string)c["params"]!["sessionId"]!).ToArray());
         Assert.IsEmpty(lab.Calls("session/prompt"));
@@ -257,6 +259,7 @@ public sealed partial class ClientV2FaceTests
             await lab.CheckHostAsync(first, 1, ct);
         }
         await lab.StopAsync(restart: false);
+        lab.CheckDisk("shared question", sample.Answer(sample.First), sample.Answer(sample.Second), "viewer cannot reserve");
         Assert.HasCount(4, lab.Calls("session/list")); // one page for the first root, three for the other
         Assert.HasCount(2, lab.Calls("session/resume"));
         Assert.HasCount(1, lab.Calls("session/resume").Select(c => (int)c["pid"]!).Distinct().ToArray());
@@ -305,6 +308,7 @@ public sealed partial class ClientV2FaceTests
             foreach (var root in roots) await DiscoveryClose(ordinary, root, ct);
         }
         await lab.StopReattachedAsync();
+        lab.CheckDisk("shared question", sample.Answer(sample.First), sample.Answer(sample.Second), "viewer cannot reserve");
         var opens = lab.Calls("session/resume");
         Assert.HasCount(4, opens);
         foreach (var root in roots) Assert.AreEqual(2, opens.Count(c => (string?)c["params"]?["sessionId"] == root));
@@ -353,6 +357,7 @@ public sealed partial class ClientV2FaceTests
             CheckDiscoveryReader(reader, sample, sample.First);
         }
         await lab.StopAsync(restart: false);
+        lab.CheckDisk("shared question", sample.Answer(sample.First), sample.Answer(sample.Second), "viewer cannot reserve");
         Assert.IsEmpty(lab.Calls("session/prompt"));
     }
 
@@ -388,6 +393,7 @@ public sealed partial class ClientV2FaceTests
             if (crash) await lab.CrashServiceAsync();
             else await lab.StopAsync(restart: true);
             await LinkHarness.Until(() => roots.All(root => Held(root) >= 2), "both background holds", 25000).WaitAsync(ct);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => DiscoveryList(reader, null, ct));
             Assert.HasCount(initialLists, lab.Calls("session/list"));
             await lab.CheckHostAsync(reader, 1, ct);
             Assert.HasCount(2, lab.Calls("session/resume"));
@@ -412,6 +418,7 @@ public sealed partial class ClientV2FaceTests
             }
         }
         await lab.StopReattachedAsync();
+        lab.CheckDisk("shared question", sample.Answer(sample.First), sample.Answer(sample.Second), "viewer cannot reserve");
         Assert.HasCount(2, lab.Calls("session/resume"));
         CollectionAssert.AreEqual(roots, lab.Calls("session/close").Select(c => (string)c["params"]!["sessionId"]!).ToArray());
         Assert.IsEmpty(lab.Calls("session/cancel"));

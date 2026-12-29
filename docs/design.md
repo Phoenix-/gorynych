@@ -14,6 +14,9 @@ Status words used below: **done** (in the code and tested), **in progress** (on 
 
 The [ideal architecture draft](ideal-architecture.md) explores who owns delivery,
 what survives a restart and when transcript history could become an evictable cache.
+The [standalone runtime experiment](native-process-integration.md#storage-and-reconnection)
+exercises ACP sessions across processes with the coordination services absent. The
+ordinary service still owns peer delivery and its durable records.
 
 ## Contents
 

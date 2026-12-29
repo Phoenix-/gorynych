@@ -190,12 +190,13 @@ public sealed partial class ClientV2FaceTests
         internal void CheckDisk(params string[] sentinels)
         {
             Assert.IsFalse(File.Exists(Path.Combine(Data, "settings.json")));
-            var database = Path.Combine(Data, "gorynych.db");
-            Assert.IsTrue(File.Exists(database));
+            Assert.IsFalse(File.Exists(RememberedServiceOptions.PathIn(Data)));
+            foreach (var name in new[] { "gorynych.db", "gorynych.db-wal", "gorynych.db-shm", "sessions.clean", "mailbox.json" })
+                Assert.IsFalse(File.Exists(Path.Combine(Data, name)), name);
+            Assert.IsFalse(Directory.Exists(Path.Combine(Data, "reports")));
+            Assert.IsFalse(Directory.Exists(Path.Combine(Data, "journal")));
             var remembered = RememberedServiceOptions.Read(Data);
             Assert.IsFalse(remembered.Any(a => a.StartsWith("--native-test-", StringComparison.Ordinal) || a == Root));
-            using (var db = StorageDatabase.OpenReadOnly(database))
-                Assert.AreEqual(1L, StorageDatabase.Scalar(db, "SELECT count(*) FROM sessions"));
             var patterns = sentinels.SelectMany(text =>
                 new[] { Encoding.UTF8.GetBytes(text), Encoding.Unicode.GetBytes(text) }).ToArray();
             foreach (var file in Directory.EnumerateFiles(Data, "*", SearchOption.AllDirectories))
@@ -327,7 +328,8 @@ public sealed partial class ClientV2FaceTests
                 }
             }
             await lab.StopAsync(restart: pass == 0);
-            Assert.HasCount(1, lab.Calls("session/list"));
+            // One fresh discovery per service, even with simultaneous readers.
+            Assert.HasCount(pass + 1, lab.Calls("session/list"));
             var calls = lab.Calls("session/prompt");
             Assert.HasCount(1, calls);
             Assert.IsNull(calls[0]["params"]!["_meta"]);

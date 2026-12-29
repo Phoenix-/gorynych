@@ -56,13 +56,52 @@ readers share one source. A successful response to an unkeyed prompt carries
 the ID returned by the adapter. The bridge never resends an ambiguous unkeyed
 call.
 
-Discovery uses `session/list` scoped to the test workspace. Stop paging when
-the selected root is found and discard other records before updating SQLite.
-The catalog keeps the location of that root. Return the native title from
-the page without caching it. Claude can use the entire first prompt as the
-title. A trace from before this change had the text in `sessions.record_json`
-under `title` even with no journal. The test leaves old journals and receipts
-as they are. Changing readers requires no conversion of native transcripts.
+## Storage and reconnection
+
+In this profile the service and adapter host can start with no SQLite
+database. The service builds a volatile session catalog and does not create
+a journal or UI overlay. It skips draft recovery, peer configuration,
+machine connections, mailboxes, spawn assignments, report producers and
+delivery recovery. The host supplies no report callbacks. Access to a
+missing store or an attempted durable catalog update fails immediately.
+A normal launch with just `--no-peers` still checks its service storage.
+
+The data directory still holds process identity, the host token, locks and
+service logs. The test selector leaves remembered service arguments and
+the clean shutdown marker alone. The operator must still reserve a separate
+directory and pipe for the experiment. No transcript or key is migrated.
+A pre-existing service catalog, even an orphaned SQLite sidecar, vetoes
+`new-keys` before creation. For a returned ID the service also checks for
+a legacy journal, trim marker or prompt receipt by name. Absence of these
+files cannot authorize a retry. The exact creation and active reader on
+the same link are still required.
+
+For idle sessions, discovery uses `session/list` scoped to the requested
+workspace. The service stops paging on the selected root, discards other
+records and keeps the root's location in memory. Concurrent readers with
+no catalog entry share the first successful lookup. A failed search can
+be attempted again. Native titles stay on the response page. In Claude a
+title can contain the entire first prompt.
+
+An adapter waiting for the user's permission or running a background job
+may be unable to answer another `session/list`. On this route the single-root
+profile can list the known workspace without calling the busy adapter. A
+surviving host remembers the absolute `cwd` from the last successful follow
+request until close. It includes these paths in the private host report's
+[`_meta` extension](https://agentclientprotocol.com/protocol/v2/extensibility)
+in the `nativeWorkspaces` field of `gorynych/host`. Only a selected root with work on
+that exact live connection may use the returned location. It conveys no
+title, transcript, permission decision or right to send. The service must
+still retake the original opening. Missing rows or missing opening evidence
+refuse the resume without starting a competing load.
+
+[Process tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeRuntime.cs)
+leave deliberately unusable service stores in the isolated directory. Both
+clients recover the same IDs after a service restart and a fresh host.
+The tests count actual adapter calls and check the old files byte for byte.
+[Active restart tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessRetake.cs)
+also list while a question or job is outstanding and count exactly one
+initial upstream list and resume across the restarts.
 
 ## Evidence
 
@@ -135,8 +174,9 @@ trace also recorded 20 list pages before the targeted early stop was added.
 A second, read-only test starts from an empty directory, runs the installed
 entry directly without the observer and keeps the stdio client connected
 during a service restart. Both adapters restored the four IDs and texts
-to the reconnected bridge and a new direct client. With the title change,
-the service database contained one catalog entry. A search for the two
+to the reconnected bridge and a new direct client. In this earlier test,
+before the switch to a volatile catalog, the service database contained one
+catalog entry. A search for the two
 test words and four message IDs in UTF-8 and UTF-16LE found no matches in
 the service directory, including logs and database files. No journal or
 prompt receipt was created. This check covers the selected strings on disk
@@ -186,14 +226,20 @@ child histories. The service never adds these four markers.
 
 ### Service storage after shutdown
 
-Each recording started with an empty service directory. On Windows x64,
+The original baseline used a persistent service catalog. Each recording
+started with an empty service directory. On Windows x64,
 all five databases ended at 217,088 bytes each with one catalog row. The
 sum of file lengths per directory, including logs, was about 249 KiB.
 These are measurements of one fresh service per case. They exclude the
 adapter's own files and the test recordings. They say nothing about peak
 memory or disk growth across many sessions.
 
-The process test scans every service file for message and tool call IDs
+The standalone runtime repeats all five cases with no service database,
+journal, mailbox, report directory or stored launch arguments. In the
+Windows x64 Release repeat on 2026-12-29 each service directory contained
+six files after shutdown. Their lengths summed to 4,561–4,606 bytes per
+directory, including logs, under the same exclusions. The process test
+scans every service file for message and tool call IDs
 longer than ten characters in UTF-8 and UTF-16LE. It also checks for
 journals and their sidecars at any address. A separate check on the five
 recordings included shorter IDs and the first and last 64 characters of

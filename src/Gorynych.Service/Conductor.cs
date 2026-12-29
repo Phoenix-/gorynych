@@ -169,7 +169,9 @@ public sealed partial class Conductor : IAsyncDisposable
     internal bool WantsNativeShadow => nativeReceiver is not null;
     readonly Dictionary<string, AgentHost> agents = new(StringComparer.Ordinal);
     readonly SessionStore store;
-    readonly UiMetadataStore uiMetadata;
+    readonly SemaphoreSlim nativeDiscoveryGate = new(1, 1);
+    readonly UiMetadataStore? metadataStore;
+    UiMetadataStore uiMetadata => metadataStore ?? throw new InvalidOperationException("No UI overlay in the native runtime.");
     internal UiMetadataStore UiMetadata => uiMetadata;
     readonly SemaphoreSlim uiMetadataGate = new(1, 1);
     const string AttributesKey = GorynychProtocol.MetaAttributes;
@@ -188,7 +190,13 @@ public sealed partial class Conductor : IAsyncDisposable
         if (feeds.TryGetValue(sessionId, out var feed) && !feed.NativeHistoryOnly) feed.CancelV2Prompts();
     }
     readonly ConcurrentDictionary<ClientConnection, byte> clients = new();
-    readonly MachinePeers machinePeers;
+    // The isolated native profile has no peer tools, recovery workers or
+    // storage for accepted work. An accidental call into any of these
+    // services must fail rather than opening a store on first use.
+    sealed record CoordinationServices(ReportStore Reports, MailboxStore Mailbox, OutsideService Outside, MachinePeers Machines);
+    readonly CoordinationServices? coordination;
+    CoordinationServices Coordination => coordination ?? throw new InvalidOperationException("Agent coordination is disabled.");
+    MachinePeers machinePeers => Coordination.Machines;
     internal string MachineName => options.MachineName;
     internal string? AddMachinePeer(string name, ClientConnection connection) => machinePeers.Accept(name, connection);
     internal void RemoveMachinePeer(string name, ClientConnection connection) => machinePeers.Disconnected(name, connection);
@@ -201,7 +209,7 @@ public sealed partial class Conductor : IAsyncDisposable
         // A native reader receives state directly. The compatibility feed
         // does not see those turns and can report idle during a real turn.
         if (NativeProcessForTests || removed.ContainsKey(sessionId) || store.Get(sessionId) is not { } record) return;
-        machinePeers?.LocalChanged();
+        coordination?.Machines.LocalChanged();
         if (options.AcpV2 && feeds.TryGetValue(sessionId, out var feed))
             Track(feed.PublishV2BackgroundAsync());
         foreach (var client in clients.Keys)
@@ -269,13 +277,21 @@ public sealed partial class Conductor : IAsyncDisposable
         if (options.ObserveNative is { } observe) nativeReceiver = new(observe);
         Directory.CreateDirectory(options.DataDirectory);
         journalDirectory = Path.Combine(options.DataDirectory, "journal");
-        Directory.CreateDirectory(journalDirectory);
-        store = options.SessionStoreFactory?.Invoke() ?? new SessionStore(Path.Combine(options.DataDirectory, "gorynych.db"));
-        store.ReconcileSpawnAssignments();
-        foreach (var r in store.All().Where(r => (r.Hold is not null || (bool?)r.SpawnAssignment?["heldBeforeClaim"] == true) && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue))
-            recoveredHeldSpawns.TryAdd(r.SessionId, 0);
-        uiMetadata = options.UiMetadataStoreFactory?.Invoke() ?? new UiMetadataStore(Path.Combine(options.DataDirectory, "gorynych.db"));
-        startupDrafts = store.All().Where(r => r.Draft).Select(r => r.SessionId).ToList();
+        if (NativeProcessForTests)
+        {
+            store = SessionStore.NativeCatalog();
+            startupDrafts = [];
+        }
+        else
+        {
+            Directory.CreateDirectory(journalDirectory);
+            store = options.SessionStoreFactory?.Invoke() ?? new SessionStore(Path.Combine(options.DataDirectory, "gorynych.db"));
+            store.ReconcileSpawnAssignments();
+            foreach (var r in store.All().Where(r => (r.Hold is not null || (bool?)r.SpawnAssignment?["heldBeforeClaim"] == true) && (string?)r.SpawnAssignment?["delivery"] == "queued" && r.SpawnAssignment?["initialPrompt"] is JsonValue))
+                recoveredHeldSpawns.TryAdd(r.SessionId, 0);
+            metadataStore = options.UiMetadataStoreFactory?.Invoke() ?? new UiMetadataStore(Path.Combine(options.DataDirectory, "gorynych.db"));
+            startupDrafts = store.All().Where(r => r.Draft).Select(r => r.SessionId).ToList();
+        }
         foreach (var a in adapters) agents[a.Name] = new AgentHost(a, this);
         // Embedded conductors can supply a reduced adapter set; retain a native family
         // when its ACP member is absent.
@@ -293,8 +309,13 @@ public sealed partial class Conductor : IAsyncDisposable
         store.Changed = OnRecordChanged;
         store.Removed = r => { if (r.Listed) AnnounceList(r.SessionId, r.Agent, "removed"); };
         store.Active = AnnounceActivity;
-        Outside = new OutsideService(this);
         stoppedAgents = new HashSet<string>(options.StoppedAgents.Where(agents.ContainsKey), StringComparer.Ordinal);
+        if (NativeProcessForTests)
+        {
+            StartupReportRecovery = Task.CompletedTask;
+            return;
+        }
+
         // A session's peer token outlives this run: the agent's peers server (in a host) keeps it.
         foreach (var r in store.All())
             if (r.PeerToken is { Length: > 0 } token && !r.Deleted)
@@ -302,9 +323,13 @@ public sealed partial class Conductor : IAsyncDisposable
                 peerTokens[token] = r.SessionId;
                 sessionTokens[r.SessionId] = token;
             }
-        reports = options.ReportStoreFactory?.Invoke() ?? ReportStore.ForDataDirectory(options.DataDirectory);
+        coordination = new(
+            options.ReportStoreFactory?.Invoke() ?? ReportStore.ForDataDirectory(options.DataDirectory),
+            options.MailboxStoreFactory?.Invoke() ?? new MailboxStore(Path.Combine(options.DataDirectory, "gorynych.db"), clock: options.Time),
+            new OutsideService(this),
+            new MachinePeers(options.MachineName, PeerConfiguration.Read(PeerConfiguration.PathIn(options.DataDirectory)),
+                PeerSessions, ReceiveMachineMessageAsync));
         InitializeMailbox();
-        machinePeers = new MachinePeers(options.MachineName, PeerConfiguration.Read(PeerConfiguration.PathIn(options.DataDirectory)), PeerSessions, ReceiveMachineMessageAsync);
         machinePeers.Start();
         ReconcileSpawnParentNotices();
         StartupReportRecovery = Task.Run(() => { QueueReportDeliveries(); return ReconcileReportInventoryAsync(); });
@@ -410,7 +435,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// </summary>
     internal async Task AdoptAsync(AgentHost host, HostLink link, JsonObject report, CancellationToken ct)
     {
-        if ((string?)report["_meta"]?[GorynychProtocol.CapHostReportNote]?["failure"] is { } receiptFailure)
+        if (coordination is not null && (string?)report["_meta"]?[GorynychProtocol.CapHostReportNote]?["failure"] is { } receiptFailure)
             Volatile.Write(ref reportRecoveryFailure, receiptFailure);
         foreach (var turn in (report["turns"] as JsonArray ?? []).OfType<JsonObject>())
         {
@@ -428,7 +453,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             var kind = (string?)turn["_meta"]?[GorynychProtocol.MetaHostTurnKind] ?? "unknown";
             var reportId = (string?)turn["_meta"]?[GorynychProtocol.MetaReportId];
-            if (kind == "unknown" && promptId is not null)
+            if (coordination is not null && kind == "unknown" && promptId is not null)
             {
                 try
                 {
@@ -651,7 +676,8 @@ public sealed partial class Conductor : IAsyncDisposable
     /// Codex keeps nothing of a thread before its first turn (<c>gorynych/draftsNotDurable</c>): its
     /// draft can be had only in the app-server that made it.
     /// </summary>
-    static bool OpensElsewhere(HostLink on, SessionFeed feed) => !on.DraftsNotDurable || feed.Journal.HasTurns;
+    static bool OpensElsewhere(HostLink on, SessionFeed feed) =>
+        !on.DraftsNotDurable || !feed.NativeHistoryOnly && feed.Journal.HasTurns;
 
     /// <summary>
     /// Moves a session open in a host of an earlier generation to one of the current, if it is idle
@@ -937,6 +963,13 @@ public sealed partial class Conductor : IAsyncDisposable
         JsonObject? unloaded = null)
     {
         var after = new JsonObject();
+        if (NativeProcessForTests)
+        {
+            // The surviving host can still close an adopted turn. No
+            // persisted cursor or report inventory can acknowledge it.
+            foreach (var session in sessions) after[session] = 0L;
+            return after;
+        }
         HashSet<string>? replayParents = null;
         try
         {
@@ -1153,7 +1186,7 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>The service's side of the gorynych-outside MCP server, for agents outside Gorynych.</summary>
-    internal OutsideService Outside { get; }
+    internal OutsideService Outside => Coordination.Outside;
     public string ServiceId => options.ServiceId;
     public IReadOnlyDictionary<string, AgentHost> Agents => agents;
     public SessionStore Store => store;
@@ -1334,6 +1367,7 @@ public sealed partial class Conductor : IAsyncDisposable
             restart = null;
         }
         foreach (var c in clients.Keys) c.Notify(GorynychProtocol.MethodRestartAborted, new JsonObject { ["restart"] = number });
+        if (coordination is null) return;
         foreach (var recipient in mailbox.PendingRecipients()) QueueMailbox(recipient);
         QueueReportDeliveries();
     }
@@ -1816,13 +1850,14 @@ public sealed partial class Conductor : IAsyncDisposable
         if (!removed.ContainsKey(sessionId))
             return feeds.GetOrAdd(sessionId, id =>
             {
-                var journal = NewJournal(id);
-                journal.TurnPresenceChanged = () =>
-                {
-                    // Either transition proves a turn existed, even a Replace that drops the last one.
-                    RememberTurn(id);
-                    machinePeers?.LocalChanged();
-                };
+                var journal = NativeProcessForTests ? null : NewJournal(id);
+                if (journal is not null)
+                    journal.TurnPresenceChanged = () =>
+                    {
+                        // Either transition proves a turn existed, even a Replace that drops the last one.
+                        RememberTurn(id);
+                        coordination?.Machines.LocalChanged();
+                    };
                 var feed = new SessionFeed(id, journal)
                 {
                     // During restart the host can replay before any client
@@ -1841,7 +1876,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 feed.CleanupActivity(options.Time.GetUtcNow());
                 return feed;
             });
-        var retired = new SessionFeed(sessionId, NewJournal(sessionId));
+        var retired = new SessionFeed(sessionId, NativeProcessForTests ? null : NewJournal(sessionId));
         retired.Retire();
         return retired;
     }
@@ -1857,6 +1892,7 @@ public sealed partial class Conductor : IAsyncDisposable
 
     SessionJournal NewJournal(string sessionId)
     {
+        if (NativeProcessForTests) throw NativeHistoryUnavailable();
         // Preserve the v1 control across upgrades while paired capture is enabled.
         var journal = new SessionJournal(JournalPath(sessionId), options.JournalMaxEntries,
             writeV2Records: options.WriteV2JournalRecords && !options.JournalShadow, maxJournalBytes: options.JournalMaxBytes);
@@ -1917,6 +1953,17 @@ public sealed partial class Conductor : IAsyncDisposable
                     nativeReceiver.Offer(decoded);
                 return;
             }
+            if (NativeProcessForTests)
+            {
+                // A returning host may report a background hold before the
+                // first list rebuilds the catalog. Retake still checks the
+                // original opening and RPC. The hold alone grants no rights.
+                if (source is not null && @params?["sessionActivities"] is JsonObject running)
+                    foreach (var (id, value) in running)
+                        if (SelectedNativeRoot(id) && value is JsonObject activity && NativeHostRead.HasBackground(activity))
+                            Feed(id).ExpectNativeBackground(source);
+                return;
+            }
             if ((string?)@params?["_meta"]?[GorynychProtocol.CapHostReportNote]?["failure"] is { } receiptFailure)
                 Volatile.Write(ref reportRecoveryFailure, receiptFailure);
             if ((string?)@params?["_meta"]?[GorynychProtocol.CapHostReportNote]?["reportId"] is { } noteReport &&
@@ -1942,12 +1989,6 @@ public sealed partial class Conductor : IAsyncDisposable
                     if (!removed.ContainsKey(id) && store.Get(id) is { } record && record.Agent == host.Name && activity is JsonObject snapshot)
                     {
                         var restoredFeed = Feed(id);
-                        if (NativeProcessForTests && restoredFeed.NativeHistoryOnly)
-                        {
-                            if (source is not null && NativeHostRead.HasBackground(snapshot))
-                                restoredFeed.ExpectNativeBackground(source);
-                            continue;
-                        }
                         if (host.Name == "claude-acp")
                         {
                             if ((string?)snapshot["lastUpdate"] is { } lastUpdate && DateTimeOffset.TryParse(lastUpdate, out var observed))
@@ -2605,6 +2646,8 @@ public sealed partial class Conductor : IAsyncDisposable
                 using var operation = RegisterAgentOperation(host.Name);
                 var rpc = agentScope is null && !OfferedAgents.Contains(host.Name) ? host.Running : await host.GetAsync(ct);
                 if (rpc is null) continue;
+                if (NativeProcessForTests && (options.NativeHistoryRootForTests ?? nativeNewRoot) is { } root &&
+                    TryRestoreNativeWorkspace(host, rpc, root)) continue;
                 if (!host.CanList) continue;
                 string? cursor = null;
                 for (var page = 0; page < 20; page++)
@@ -2697,7 +2740,8 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             else PutInteractivity(meta, state);
         }
-        meta[AttributesKey] = uiMetadata.Get(r.SessionId);
+        if (metadataStore is not null) meta[AttributesKey] = metadataStore.Get(r.SessionId);
+        else meta.Remove(AttributesKey);
         meta[GorynychProtocol.MetaAgent] = r.Agent;
         if (NativeProcessForTests)
         {
@@ -2730,6 +2774,7 @@ public sealed partial class Conductor : IAsyncDisposable
         JsonObject? initialAttributes = null;
         if (request.Meta?.ContainsKey(AttributesKey) == true)
         {
+            if (NativeProcessForTests) throw NativeHistoryUnavailable();
             initialAttributes = request.Meta[AttributesKey] as JsonObject ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "gorynych/attributes must be an object");
             initialAttributes = initialAttributes.DeepClone().AsObject();
             if (!client.ServiceGroups) ResolveLegacyAttributes(initialAttributes);
@@ -2746,7 +2791,7 @@ public sealed partial class Conductor : IAsyncDisposable
             if (!client.IsV2 || client.IsV2Bridge || initialAttributes is not null ||
                 request.Meta?[GorynychProtocol.MetaConfigOptions] is not null || options.NativeHistoryRootForTests is not null)
                 throw NativeHistoryUnavailable();
-            request.Meta = PeerMetaFor(host, request.Meta);
+            if (!NativeProcessForTests) request.Meta = PeerMetaFor(host, request.Meta);
             return await NewNativeAsync(host, client, request, afterAnswer, ct);
         }
         // A client's explicit choices, then the service's defaults for what it did not choose. They
@@ -3164,7 +3209,7 @@ public sealed partial class Conductor : IAsyncDisposable
 
     void SaveUpstreamConfig(string agent, string sessionId, JsonNode? state, bool duringOpen = false, JsonRpcConnection? source = null)
     {
-        if (agent is not ("claude-acp" or "codex-acp") || state is not JsonObject obj || obj["configOptions"] is not JsonArray) return;
+        if (NativeProcessForTests || agent is not ("claude-acp" or "codex-acp") || state is not JsonObject obj || obj["configOptions"] is not JsonArray) return;
         var choices = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var option in ConfigOptions(obj))
             if (TextOf(option["type"]) == "select" && SessionConfigOptions.AllowedCategories.Contains(TextOf(option["category"]) ?? "") &&
@@ -3349,7 +3394,23 @@ public sealed partial class Conductor : IAsyncDisposable
         if (options.NativeDiscoveryForTests is { } discovery)
             return await FindNativeRootAsync(discovery, sessionId, ct);
         var known = store.Get(sessionId);
-        if (known is null)
+        if (known is null && NativeProcessForTests)
+        {
+            // No catalog survives a native process restart. Simultaneous
+            // readers share the first successful discovery. A cancelled
+            // or unsuccessful lookup leaves later callers free to try.
+            await nativeDiscoveryGate.WaitAsync(ct);
+            try
+            {
+                if ((known = store.Get(sessionId)) is null)
+                {
+                    await ListAsync(new ListSessionsRequest(), ct, v2: true);
+                    known = store.Get(sessionId);
+                }
+            }
+            finally { nativeDiscoveryGate.Release(); }
+        }
+        else if (known is null)
         {
             await ListAsync(new ListSessionsRequest(), ct);
             known = store.Get(sessionId);
@@ -5691,7 +5752,7 @@ public sealed partial class Conductor : IAsyncDisposable
             {
                 using var both = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline);
                 var request = new JsonObject { ["sessionId"] = sessionId };
-                if (idle is not null && on.HostId is { } hostId &&
+                if (idle is { NativeHistoryOnly: false } && on.HostId is { } hostId &&
                     on.Info.Meta?[GorynychProtocol.MetaHost]?["unloadDigest"] is JsonValue cap &&
                     cap.TryGetValue<bool>(out var enabled) && enabled &&
                     SessionJournal.TryParseHostSeq(idle.LastTakenFromHost, out var owner, out var through) &&
@@ -7056,7 +7117,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <param name="activity">Counts for <see cref="AnnounceActivity"/>'s interval; a change that is not about the session's work does not.</param>
     void AnnounceList(string sessionId, string agent, string change, bool activity = true)
     {
-        machinePeers?.LocalChanged();
+        coordination?.Machines.LocalChanged();
         if (change == "removed") lastUpdateNotice.TryRemove(sessionId, out _);
         else if (activity) lastUpdateNotice[sessionId] = options.Time.GetTimestamp(); // "added" is news enough for the interval
         foreach (var client in clients.Keys)
@@ -7497,6 +7558,17 @@ public sealed partial class Conductor : IAsyncDisposable
         ["build"] = HostGeneration.ThisBuild,
     };
 
+    JsonObject StatusMetadata()
+    {
+        JsonObject meta = new() { ["gorynych/serviceSettings"] = options.ServiceSettings?.DeepClone() };
+        if (coordination is not null)
+        {
+            meta["gorynych/reportRecovery"] = ReportRecoveryStatus();
+            meta["gorynych/reportDelivery"] = ReportDeliveryStatus();
+        }
+        return meta;
+    }
+
     internal JsonObject Status() => new()
     {
         ["serviceId"] = options.ServiceId,
@@ -7513,11 +7585,11 @@ public sealed partial class Conductor : IAsyncDisposable
         ["hosts"] = options.Hosts is not null,
         ["build"] = HostGeneration.ThisBuild,
         ["maintenance"] = MaintenanceStatus(),
-        ["_meta"] = new JsonObject { ["gorynych/serviceSettings"] = options.ServiceSettings?.DeepClone(), ["gorynych/reportRecovery"] = ReportRecoveryStatus(), ["gorynych/reportDelivery"] = ReportDeliveryStatus() },
+        ["_meta"] = StatusMetadata(),
         ["agents"] = new JsonArray(agents.Values.Select(a => (JsonNode)a.Describe(s => !removed.ContainsKey(s) && Feed(s).TurnRunning, WhyNotMoved)).ToArray()),
         ["sessionDetails"] = SessionStatus(),
         ["ahp"] = AhpStatus?.Invoke(),
-        ["machinePeers"] = machinePeers.Status(),
+        ["machinePeers"] = coordination?.Machines.Status(),
     };
 
     /// <summary>
@@ -7623,7 +7695,7 @@ public sealed partial class Conductor : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-        await machinePeers.DisposeAsync();
+        if (coordination is not null) await machinePeers.DisposeAsync();
         lock (restartGate) cleanupStop.Cancel();
         try { await Task.WhenAll(autoTitleTasks.Keys).WaitAsync(TimeSpan.FromSeconds(2)); }
         catch (Exception e) { ServiceLog.Warn($"generated titles at exit: {e.Message}"); }
@@ -7650,7 +7722,7 @@ public sealed partial class Conductor : IAsyncDisposable
         // connections are closed, so nothing more comes (SessionFeed.HostCursor).
         // For a restart, the turns that go on in the hosts too, so the next one can end those that no
         // host brings back (SettleHostPromptsAsync).
-        if (options.Hosts is not null)
+        if (options.Hosts is not null && !NativeProcessForTests)
             foreach (var feed in feeds.Values)
             {
                 if (feed.Retired || store.Get(feed.SessionId) is not { } record) continue;
@@ -7679,14 +7751,14 @@ public sealed partial class Conductor : IAsyncDisposable
                         r.HostSlot = hostSlot;
                     });
             }
-        await StopMailboxAsync();
-        if (options.SessionCleanExit is { } markClean)
+        if (coordination is not null) await StopMailboxAsync();
+        if (!NativeProcessForTests && options.SessionCleanExit is { } markClean)
         {
             try { store.FlushDurable(); markClean(); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             { ServiceLog.Warn($"sessions: could not mark a clean shutdown: {error.Message}"); }
         }
-        else store.Flush();
+        else if (!NativeProcessForTests) store.Flush();
         shutdown.Dispose();
         cleanupStop.Dispose();
     }

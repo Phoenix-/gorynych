@@ -113,6 +113,7 @@ public sealed partial class ClientV2FaceTests
             await lab.CheckHostAsync(direct, 1, ct);
         }
         await lab.StopAsync(false);
+        lab.CheckDisk([.. history.Sentinels(), .. tree.Sentinels()]);
         var opens = lab.Calls("session/resume");
         CollectionAssert.AreEquivalent(new[] { history.Root, tree.Root },
             opens.Select(c => (string)c["params"]!["sessionId"]!).ToArray());

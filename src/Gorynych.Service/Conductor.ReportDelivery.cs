@@ -167,6 +167,7 @@ public sealed partial class Conductor
 
     internal void QueueReportDeliveries(string? parent = null, ReportInventorySnapshot? snapshot = null)
     {
+        if (coordination is null) return;
         try
         {
             snapshot = reports.InventorySnapshot(snapshot);

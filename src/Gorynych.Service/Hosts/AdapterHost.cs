@@ -122,6 +122,9 @@ public sealed class AdapterHost
     readonly Dictionary<string, TaskCompletionSource> airTurnEnds = new(StringComparer.Ordinal);
     readonly Dictionary<string, Asked> asked = new(StringComparer.Ordinal);
     readonly HashSet<string> live = new(StringComparer.Ordinal);
+    // Only the conductor's own successful follow request can supply the
+    // workspace of a busy opening. Never take it from adapter metadata.
+    readonly Dictionary<string, string> nativeWorkspaces = new(StringComparer.Ordinal);
     readonly Dictionary<string, SessionConfiguration> configurations = new(StringComparer.Ordinal);
     readonly Dictionary<string, JsonObject> activities = new(StringComparer.Ordinal);
     readonly UpstreamAirTasks? airTasks;
@@ -505,6 +508,7 @@ public sealed class AdapterHost
             case AcpMethods.Agent.SessionNew when Text(result?["sessionId"]) is { } created:
                 unloaded.Remove(created);
                 live.Add(created);
+                nativeWorkspaces.Remove(created);
                 Configuration(created).Capture(result);
                 break;
             case AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume when result is not null && request.SessionId is { } opened:
@@ -519,6 +523,8 @@ public sealed class AdapterHost
                 }
                 unloaded.Remove(opened);
                 live.Add(opened);
+                if (request.FollowWorkspace is { } cwd) nativeWorkspaces[opened] = cwd;
+                else nativeWorkspaces.Remove(opened);
                 Configuration(opened).Capture(result);
                 break;
             case AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume when result is null && request.SessionId is { } failed && !live.Contains(failed):
@@ -537,6 +543,7 @@ public sealed class AdapterHost
                 break;
             case AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete when request.SessionId is { } closed:
                 unloaded.Remove(closed);
+                nativeWorkspaces.Remove(closed);
                 if (live.Remove(closed) && request.Unload is { } saved && response.ContainsKey("result") &&
                     response["error"] is null) unloaded[closed] = saved;
                 subagents.Forget(closed);
@@ -1579,6 +1586,10 @@ public sealed class AdapterHost
                 Unload = unload,
                 ReceiptOnly = receiptOnly,
                 ViewerClose = viewerClose,
+                FollowWorkspace = options.Ingress is not null &&
+                    method is AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume &&
+                    @params?["_meta"] is JsonObject follow && Text(follow[NativeHostRead.Key]) == "follow" &&
+                    Text(@params["cwd"]) is { } cwd && Path.IsPathFullyQualified(cwd) ? cwd : null,
                 NativeInput = options.Ingress is not null && !receiptOnly && sessionId is not null &&
                     method == AcpMethods.Agent.SessionPrompt && @params?["_meta"] is JsonObject inputOptions
                     ? NativeHostRead.InputCursor(inputOptions[NativeHostRead.Key], sessionId) : null,
@@ -1865,6 +1876,13 @@ public sealed class AdapterHost
             foreach (var (id, saved) in unloaded)
                 if (!buffered.Contains(id) && dropped.GetValueOrDefault(id) == saved.Through)
                     checks[id] = new JsonObject { ["through"] = saved.Through, ["sha256"] = saved.Digest };
+            var host = new JsonObject { ["unloaded"] = checks };
+            if (nativeWorkspaces.Count != 0)
+            {
+                var folders = new JsonObject();
+                foreach (var (id, cwd) in nativeWorkspaces) folders[id] = cwd;
+                host["nativeWorkspaces"] = folders;
+            }
             return new JsonObject
             {
                 ["sessions"] = new JsonArray(live.Select(s => (JsonNode)s).ToArray()),
@@ -1880,7 +1898,7 @@ public sealed class AdapterHost
                 ["_meta"] = new JsonObject
                 {
                     [GorynychProtocol.CapHostReportNote] = new JsonObject { ["failure"] = noteReceiptFailure },
-                    [GorynychProtocol.MetaHost] = new JsonObject { ["unloaded"] = checks },
+                    [GorynychProtocol.MetaHost] = host,
                 },
                 ["seq"] = seq,
             };
@@ -2131,6 +2149,7 @@ public sealed class AdapterHost
         // Its lifetime says nothing about the foreground turn.
         public bool ReceiptOnly { get; init; }
         public bool ViewerClose { get; init; }
+        public string? FollowWorkspace { get; init; }
         public NativeIngress.Cursor? NativeInput { get; init; }
         public bool ExpectsTerminal => Method == AcpMethods.Agent.SessionPrompt && !ReceiptOnly;
         public string? SessionId { get; init; }

@@ -24,6 +24,7 @@ public sealed class HostLink
 
     public JsonRpcConnection Rpc { get; }
     internal bool NativeRead { get; init; }
+    internal JsonObject? ReturningWorkspaces { get; init; }
     internal AgentHost? NativeOwner { get; init; }
 
     /// <summary>Its <c>initialize</c> answer.</summary>
@@ -573,6 +574,9 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         {
             NativeRead = hello.NativeRead && UpstreamV2Projection.IsNegotiated(init.Meta),
             NativeOwner = hello.NativeRead ? this : null,
+            ReturningWorkspaces = conductor.NativeProcessForTests && hello.NativeRead &&
+                report?["_meta"]?[GorynychProtocol.MetaHost]?["nativeWorkspaces"] is JsonObject workspaces
+                ? (JsonObject)workspaces.DeepClone() : null,
             HostId = hello.HostId, Slot = hello.Slot, Generation = hello.Generation, ProcessId = hello.ProcessId,
             ProcessStart = ProcessStartedAt(hello.ProcessId),
             CompletionProcessStart = ProcessIncarnation.Read(hello.ProcessId),
@@ -605,7 +609,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             if (report is not null) await conductor.AdoptAsync(this, link, report, ct);
             stage = "inventory";
             phaseStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-            var inventory = await conductor.ReconcileReportInventoryAsync(hello.HostId);
+            var inventory = conductor.NativeProcessForTests ? null : await conductor.ReconcileReportInventoryAsync(hello.HostId);
             inventoryElapsed = System.Diagnostics.Stopwatch.GetElapsedTime(phaseStarted);
             stage = "replay";
             var unloaded = report?["_meta"] is JsonObject meta && meta[GorynychProtocol.MetaHost] is JsonObject state
@@ -613,7 +617,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             var after = conductor.HostCursors(hello.HostId, sessions.Concat(Strings(report?["buffered"])).Distinct(StringComparer.Ordinal),
                 inventory, unloaded);
             phaseStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-            var pending = reattached ? conductor.ReplyMailbox.BeginSteerReplay(hello.HostId) : null;
+            var pending = reattached && !conductor.NativeProcessForTests ? conductor.ReplyMailbox.BeginSteerReplay(hello.HostId) : null;
             HashSet<string>? coverage = null;
             try
             {

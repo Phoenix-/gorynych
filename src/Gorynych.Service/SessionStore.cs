@@ -179,7 +179,11 @@ public sealed partial class SessionStore
     readonly Lock writeGate = new(); // the file; its retries never hold the records' lock
     readonly Dictionary<string, SessionRecord> records = new(StringComparer.Ordinal);
     readonly HashSet<string> removed = new(StringComparer.Ordinal);
-    readonly SqliteSessionBackend sqlite;
+    // The isolated native runtime can rediscover its catalog after exit.
+    // Only the ordinary, best-effort catalog operations below may use it.
+    // Assignments, origin records, durable mutations and flushes require SQLite.
+    readonly SqliteSessionBackend? persistence;
+    SqliteSessionBackend sqlite => persistence ?? throw new InvalidOperationException("This session catalog has no durable storage.");
     readonly Dictionary<string, long> sqliteDirty = new(StringComparer.Ordinal);
     bool sqliteTouchQueued;
     long changes;     // in-memory changes so far (under gate)
@@ -193,9 +197,12 @@ public sealed partial class SessionStore
 
     public SessionStore(string database) : this(new SqliteSessionBackend(database)) { }
 
+    private SessionStore() { }
+    internal static SessionStore NativeCatalog() => new();
+
     internal SessionStore(SqliteSessionBackend backend)
     {
-        sqlite = backend;
+        persistence = backend ?? throw new ArgumentNullException(nameof(backend));
         foreach (var record in backend.ReadAll()) records.Add(record.SessionId, record);
     }
 
@@ -218,12 +225,12 @@ public sealed partial class SessionStore
 
     public SessionRecord? Get(string sessionId)
     {
-        lock (gate) { sqlite.EnsureCertain(); return records.TryGetValue(sessionId, out var r) ? Clone(r) : null; }
+        lock (gate) { persistence?.EnsureCertain(); return records.TryGetValue(sessionId, out var r) ? Clone(r) : null; }
     }
 
     public List<SessionRecord> All()
     {
-        lock (gate) { sqlite.EnsureCertain(); return records.Values.Select(Clone).ToList(); }
+        lock (gate) { persistence?.EnsureCertain(); return records.Values.Select(Clone).ToList(); }
     }
 
     internal void CompleteHoldNotice(string sessionId, string noticeId)
@@ -248,7 +255,7 @@ public sealed partial class SessionStore
     /// </summary>
     public void Inspect(string sessionId, Action<SessionRecord?> look)
     {
-        lock (gate) { sqlite.EnsureCertain(); look(records.TryGetValue(sessionId, out var r) ? Clone(r) : null); }
+        lock (gate) { persistence?.EnsureCertain(); look(records.TryGetValue(sessionId, out var r) ? Clone(r) : null); }
     }
 
     /// <summary>
@@ -263,7 +270,8 @@ public sealed partial class SessionStore
         SessionSnapshot snapshot;
         lock (gate)
         {
-            sqlite.EnsureCertain();
+            if (durable) sqlite.EnsureCertain();
+            else persistence?.EnsureCertain();
             var before = records.TryGetValue(sessionId, out var existing) ? Clone(existing) : null;
             if (GetOrCreate(sessionId, agent) is not { } r) return null;
             change(r);
@@ -272,6 +280,11 @@ public sealed partial class SessionStore
             // record only when it has already been saved.
             var pendingWrite = sqliteDirty.ContainsKey(sessionId);
             if (!durable && !pendingWrite && before is not null && SameRecord(before, r)) return result;
+            if (persistence is null)
+            {
+                Changed?.Invoke(before, Clone(r));
+                return result;
+            }
             MarkSqliteDirty(sessionId);
             snapshot = Snapshot();
             Changed?.Invoke(before, Clone(r));
@@ -377,9 +390,14 @@ public sealed partial class SessionStore
         SessionSnapshot snapshot;
         lock (gate)
         {
-            sqlite.EnsureCertain();
+            persistence?.EnsureCertain();
             if (!records.TryGetValue(sessionId, out var r) || r.Deleted) return;
             r.UpdatedAt = DateTimeOffset.UtcNow;
+            if (persistence is null)
+            {
+                if (r.Listed) Active?.Invoke(r.SessionId, r.Agent);
+                return;
+            }
             changes++;
             MarkSqliteDirty(sessionId, counted: true);
             if (r.Listed) Active?.Invoke(r.SessionId, r.Agent);

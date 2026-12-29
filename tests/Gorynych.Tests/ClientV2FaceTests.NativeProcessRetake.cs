@@ -50,6 +50,7 @@ public sealed partial class ClientV2FaceTests
                     Assert.AreEqual("review", (string?)request?["subject"]?["toolCall"]?["toolCallId"]);
                     await LinkHarness.Until(() => ordinary.Rows.Any(r => (string?)r["messageId"] == id),
                         "original input", 15000).WaitAsync(ct);
+                    await AssertBusyListAsync(lab, sender, ct);
                     if (crash) await lab.CrashServiceAsync();
                     else await lab.StopAsync(restart: true);
                 }
@@ -63,10 +64,12 @@ public sealed partial class ClientV2FaceTests
                 Assert.IsFalse(File.Exists(decision), "No one answered the question yet.");
                 Assert.AreEqual(1, asked);
                 await using var other = await lab.ClientAsync("continue", false, ct, requests: false);
+                await AssertBusyListAsync(lab, other, ct);
                 await other.Resume(root, ct);
                 Assert.AreEqual(scenario == "permission" ? "requires_action" : "running",
                     (string?)other.Rows.Last(r => r["state"] is not null)["state"]);
                 Assert.AreEqual("pending", (string?)other.Rows.Single(r => (string?)r["toolCallId"] == "review")["status"]);
+                Assert.HasCount(1, lab.Calls("session/list"));
                 Assert.HasCount(1, lab.Calls("session/resume"));
                 Assert.HasCount(1, lab.Calls("session/prompt"));
 
@@ -98,6 +101,7 @@ public sealed partial class ClientV2FaceTests
             }
         }
         await lab.StopReattachedAsync();
+        Assert.HasCount(1, lab.Calls("session/list"));
         Assert.HasCount(1, lab.Calls("session/resume"));
         Assert.HasCount(2, lab.Calls("session/prompt"));
         lab.CheckDisk("first sample", "next sample", "Review sample report");
@@ -157,6 +161,7 @@ public sealed partial class ClientV2FaceTests
                 await LinkHarness.Until(() => bridge.Rows.Count(Held) == 2, "background after restart", 20000).WaitAsync(ct);
                 await lab.CheckHostAsync(bridge, 1, ct);
                 await using var peer = await lab.ClientAsync("continue", false, ct);
+                await AssertBusyListAsync(lab, peer, ct);
                 await peer.Resume(root, ct);
                 Assert.IsTrue(Held(peer.Rows.Last()));
                 Assert.AreEqual("start\n", System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(
@@ -189,6 +194,7 @@ public sealed partial class ClientV2FaceTests
             }
         }
         await lab.StopReattachedAsync();
+        Assert.HasCount(1, lab.Calls("session/list"));
         Assert.HasCount(1, lab.Calls("session/resume"));
         Assert.HasCount(1, lab.Calls("session/prompt"));
         lab.CheckDisk("watch this job", "Monitor sample output", "report-term", "ZmluaXNoCg==");
@@ -228,6 +234,7 @@ public sealed partial class ClientV2FaceTests
                 await Assert.ThrowsExactlyAsync<JsonRpcException>(() => other.Resume(root, ct));
                 Assert.IsEmpty(other.Rows);
                 Assert.AreEqual(count, bridge.Rows.Count());
+                Assert.HasCount(1, lab.Calls("session/list"));
                 Assert.HasCount(1, lab.Calls("session/resume"));
                 Assert.HasCount(1, lab.Calls("session/prompt"));
             }
