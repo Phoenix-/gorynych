@@ -11,6 +11,9 @@ public sealed partial class Conductor
     // One opt-in creation in an isolated conductor. Neither a catalog row
     // nor a later resume grants write access. No key ownership is inferred.
     volatile string? nativeNewRoot;
+    volatile bool nativeCreationPublished;
+    bool NativeCreationHidden =>
+        NativeProcessForTests && options.NativeNewAdapterForTests is not null && !nativeCreationPublished;
     volatile JsonRpcConnection? openingNative;
     int nativeNewStarted;
 
@@ -51,7 +54,9 @@ public sealed partial class Conductor
             if (string.IsNullOrWhiteSpace(id) || removed.ContainsKey(id) || feeds.ContainsKey(id) ||
                 store.Get(id) is not null || !host.IsSoleOpening(link)) throw NativeHistoryUnavailable();
 
-            nativeNewRoot = id;
+            // The embedded test needs the ID to select the native feed.
+            // In the isolated process every feed is already native.
+            if (!NativeProcessForTests) nativeNewRoot = id;
             var feed = Feed(id);
             if (!feed.NativeHistoryOnly || OldCatalog() || keys && SessionStorage.HasLegacyInputFilesForTests(JournalPath(id)) ||
                 !host.MarkLiveFromOpen(id, rpc)) throw NativeHistoryUnavailable();
@@ -63,6 +68,18 @@ public sealed partial class Conductor
             await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer, options.ReplayNativeWorkForTests,
                 ReadOnlyOf(response.Meta));
             if (options.Answering is { } hold) await hold(id);
+            if (NativeProcessForTests)
+            {
+                // The creator may send immediately after the response delimiter.
+                // Its ordered request waits for activation on this connection.
+                // Discovering the root from another client needs the completed write.
+                nativeNewRoot = id;
+                afterAnswer(() =>
+                {
+                    if (feed.HasNativeSubscription(client, link)) nativeCreationPublished = true;
+                    return Task.CompletedTask;
+                });
+            }
             return response;
         }
         catch

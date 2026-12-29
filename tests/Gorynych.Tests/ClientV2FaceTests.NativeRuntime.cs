@@ -94,6 +94,89 @@ public sealed partial class ClientV2FaceTests
         Assert.IsFalse(File.Exists(Path.Combine(home, "calls.jsonl")));
     }
 
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", ".prompt-receipts.json")]
+    [DataRow("claude-acp", ".trimmed")]
+    [DataRow("codex-acp", "")]
+    public async Task NativeProcessRejectedCreationDoesNotSelectAnOldConversation(string name, string suffix)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var ct = limit.Token;
+        var home = TestDirs.New();
+        var root = Guid.NewGuid().ToString();
+        File.WriteAllText(Path.Combine(home, "root.txt"), root);
+        File.WriteAllText(Path.Combine(home, "source.jsonl"), "");
+        await using var lab = new ProcessLab(name, home, root);
+        DataFolder.Claim(lab.Data);
+        var folder = Directory.CreateDirectory(Path.Combine(lab.Data, "journal"));
+        var evidence = Path.Combine(folder.FullName, SessionJournal.FileNameFor(root) + suffix);
+        File.WriteAllText(evidence, "legacy input");
+        await lab.StartAsync("new-keys", ct);
+        await using (var creator = await lab.ClientAsync("new-keys", false, ct))
+        await using (var stranger = await lab.ClientAsync("new-keys", false, ct))
+        {
+            var empty = await stranger.Rpc.SendRequestAsync("session/list", new JsonObject(), ct);
+            Assert.AreEqual(0, empty?["sessions"]?.AsArray().Count);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => creator.Rpc.SendRequestAsync("session/new",
+                new JsonObject { ["cwd"] = lab.Workspace, ["mcpServers"] = new JsonArray() }, ct));
+            var list = await stranger.Rpc.SendRequestAsync("session/list", new JsonObject(), ct);
+            Assert.AreEqual(0, list?["sessions"]?.AsArray().Count, "A rejected creation cannot select a session for discovery.");
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => stranger.Resume(root, ct));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => stranger.Rpc.SendRequestAsync("session/prompt",
+                Keyed(root, "legacy", "never send"), ct));
+            Assert.IsEmpty(stranger.Rows);
+        }
+        await lab.StopAsync(false);
+        Assert.AreEqual("legacy input", File.ReadAllText(evidence));
+        Assert.HasCount(1, lab.Calls("session/new"));
+        Assert.IsEmpty(lab.Calls("session/list"));
+        Assert.IsEmpty(lab.Calls("session/resume"));
+        Assert.IsEmpty(lab.Calls("session/prompt"));
+    }
+
+    [TestMethod]
+    [DataRow(false, "prepared")]
+    [DataRow(true, "prepared")]
+    [DataRow(false, "writing")]
+    [DataRow(true, "writing")]
+    public async Task NativeProcessDiscoveryNeedsTheCreatorsSuccessfulAnswer(bool keys, string phase)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task Hold()
+        {
+            started.TrySetResult();
+            return release.Task.WaitAsync(ct);
+        }
+        await using var lab = new NativeSessionLab(process: true, keys: keys,
+            answering: _ => phase == "prepared" ? Hold() : Task.CompletedTask);
+        var wire = new Wire(lab.Service, "paused creator");
+        await using var creator = await lab.Connect(ct, wire);
+        await using var other = await lab.Connect(ct);
+        if (phase == "writing")
+            wire.AfterWriteToLink(line => line.Contains("\"result\"") && line.Contains(Session) ? Hold() : Task.CompletedTask);
+        var opening = lab.Create(creator, ct);
+        try
+        {
+            await started.Task.WaitAsync(ct);
+            var list = await other.Rpc.SendRequestAsync("session/list", new JsonObject(), ct);
+            Assert.AreEqual(0, list?["sessions"]?.AsArray().Count);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => FollowLab.Open(other, ct));
+        }
+        finally { release.TrySetResult(); }
+        await opening;
+        await lab.Active(1, ct);
+        var visible = await other.Rpc.SendRequestAsync("session/list", new JsonObject(), ct);
+        Assert.AreEqual(Session, (string?)visible?["sessions"]?.AsArray().Single()?["sessionId"]);
+        await FollowLab.Open(other, ct);
+        await lab.Active(2, ct);
+        Assert.AreEqual(0, lab.Resumes);
+        Assert.IsEmpty(lab.Calls);
+        lab.NoJournal();
+    }
+
     // All sentinels are in the fixture's private directory. Opening a domain,
     // trying to migrate it or even creating a journal directory must fail.
     [TestMethod, DoNotParallelize]

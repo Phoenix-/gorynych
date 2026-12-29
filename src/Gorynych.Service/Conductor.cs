@@ -2629,6 +2629,11 @@ public sealed partial class Conductor : IAsyncDisposable
         var includeArchived = request.Meta?[GorynychProtocol.MetaIncludeArchived] is JsonValue all && all.TryGetValue<bool>(out var include) && include;
         if (v2 && request.Cwd is not null && !Path.IsPathFullyQualified(request.Cwd))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "session/list cwd must be absolute.");
+        if (NativeCreationHidden)
+        {
+            _ = DecodeCursor(request.Cursor);
+            return new ListSessionsResponse { Sessions = [] };
+        }
         var found = new Dictionary<string, SessionInfo>(StringComparer.Ordinal);
         var asked = new HashSet<string>(StringComparer.Ordinal);
         foreach (var host in agents.Values)
@@ -3388,6 +3393,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <summary>Resolves a session ID the client names, refreshing from the agents if needed.</summary>
     internal async Task<SessionRecord> FindAsync(string sessionId, CancellationToken ct)
     {
+        if (NativeCreationHidden) throw NativeHistoryUnavailable();
         var known = store.Get(sessionId);
         if (known is null && NativeProcessForTests)
         {
