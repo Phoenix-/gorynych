@@ -63,7 +63,7 @@ public sealed class NativeAssignmentClientTests
         var id = worker.Publish(pair.Target, task, "native-work", "original");
         worker.ReconcileNotice(task, id);
         var notice = box.Read(pair.Sender.Participant, 0, 5, true).Single();
-        var claim = box.ClaimAcpHeadForTests(pair.Sender.Participant, pair.Sender.Agent, (long)notice["sequence"]!)!;
+        var claim = box.ClaimAcpHeadForTests(pair.Sender.Participant, pair.Sender.Agent, (long)notice["sequence"]!, notice: id)!;
         Assert.IsTrue(box.RecordAcpReplyForTests(claim, "returned"));
         Assert.IsTrue(box.ConfirmAcpInsertionForTests(claim, "returned"));
         worker.ReconcileNotice(task, id);
@@ -91,10 +91,12 @@ public sealed class NativeAssignmentClientTests
         worker.ReconcileNotice(task, id);
         var notice = box.Read(pair.Sender.Participant, 0, 5, true).Single();
         var sequence = (long)notice["sequence"]!;
+        Assert.IsNull(box.ClaimAcpHeadForTests(pair.Sender.Participant, pair.Sender.Agent, sequence));
+        Assert.IsNull(box.ClaimAcpHeadForTests(pair.Sender.Participant, pair.Sender.Agent, sequence, notice: "other"));
         var wrong = notice.DeepClone().AsObject();
         wrong["sequence"] = sequence + 1;
         Assert.IsFalse(worker.Ready(new(pair.Target, pair.Sender), id, wrong));
-        var claim = box.ClaimAcpHeadForTests(pair.Sender.Participant, pair.Sender.Agent, sequence)!;
+        var claim = box.ClaimAcpHeadForTests(pair.Sender.Participant, pair.Sender.Agent, sequence, notice: id)!;
         Assert.IsTrue(box.InterruptAcpClaimForTests(claim));
         static void Fail() => throw new IOException("lost commit response");
         switch (cut)
@@ -120,6 +122,130 @@ public sealed class NativeAssignmentClientTests
         Assert.ThrowsExactly<InvalidOperationException>(() => after.Client.Publish(pair.Target, task, "native-work", "changed"));
         Assert.HasCount(1, after.Box.Read(pair.Sender.Participant, 0, 5));
         Assert.HasCount(1, after.Box.Read(pair.Target.Participant, 0, 5, true));
+    }
+
+    [TestMethod]
+    public void NotificationCannotEvictItsSourceWhenOnlyOneLetterFits()
+    {
+        var task = Start("work", confirm: true);
+        var (box, _, worker) = Open();
+        var id = worker.Publish(pair.Target, task, "native-work", "original");
+        box.CapacityForTests = 1;
+        Assert.ThrowsExactly<InvalidOperationException>(() => worker.ReconcileNotice(task, id));
+        var cold = Open();
+        Assert.AreEqual(task, MailboxStore.AcpClaimOf(cold.Box.Find("work")!));
+        Assert.IsEmpty(cold.Box.Read(pair.Sender.Participant, 0, 5));
+        cold.Client.ReconcileNotice(task, id);
+        var notice = cold.Box.Read(pair.Sender.Participant, 0, 5, true).Single();
+        Assert.IsTrue(cold.Client.Ready(new(pair.Target, pair.Sender), id, notice));
+    }
+
+    [TestMethod]
+    [DataRow("pending")]
+    [DataRow("observed")]
+    [DataRow("interrupted")]
+    public void NotificationKeepsTheNecessaryLettersAcrossQueuePressure(string phase)
+    {
+        var task = Start("work", confirm: true);
+        var (box, _, worker) = Open();
+        var id = worker.Publish(pair.Target, task, "native-work", "original");
+        worker.ReconcileNotice(task, id);
+        var notice = box.Read(pair.Sender.Participant, 0, 5, true).Single();
+        var sequence = (long)notice["sequence"]!;
+        if (phase != "pending")
+        {
+            var claim = box.ClaimAcpHeadForTests(pair.Sender.Participant, pair.Sender.Agent, sequence, notice: id)!;
+            if (phase == "interrupted") Assert.IsTrue(box.InterruptAcpClaimForTests(claim));
+            else
+            {
+                Assert.IsTrue(box.RecordAcpReplyForTests(claim, "returned"));
+                Assert.IsTrue(box.ConfirmAcpInsertionForTests(claim, "returned"));
+            }
+        }
+
+        var cold = Open();
+        cold.Box.CapacityForTests = phase == "interrupted" ? 3 : 2;
+        void Accept(string key) => cold.Box.Accept(key, "sender", "recipient", "a different letter");
+        Assert.ThrowsExactly<InvalidOperationException>(() => Accept("other"));
+        if (phase == "pending")
+        {
+            Assert.IsTrue(cold.Client.Ready(new(pair.Target, pair.Sender), id, notice));
+            return;
+        }
+        cold.Client.ReconcileNotice(task, id);
+        Assert.AreEqual("retained", cold.Reports.GetReport(id).Status);
+        Accept("other");
+        Accept("more");
+        Assert.IsNull(cold.Box.Find("work"));
+        Assert.IsNull(cold.Box.Find("report-" + id));
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            cold.Client.Publish(pair.Target, task, "native-work", "original"));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void NotificationRestoresReservationAfterLosingTheFirstPinWrite(bool committed)
+    {
+        var task = Start("work", confirm: true);
+        var (box, _, worker) = Open();
+        static void Fail() => throw new IOException("lost result association");
+        if (committed)
+        {
+            box.SqliteForTests.AfterCommitForTests = Fail;
+            box.SqliteForTests.ReadCommitIdentityForTests = () => throw new IOException("unknown");
+        }
+        else box.SqliteForTests.BeforeCommitForTests = Fail;
+        Assert.ThrowsExactly<IOException>(() => worker.Publish(pair.Target, task, "native-work", "original"));
+
+        var cold = Open();
+        var prior = (string?)cold.Box.Find("work")!["acpSubmission"]!["pendingReport"];
+        Assert.AreEqual(committed, prior is not null);
+        var id = cold.Client.Publish(pair.Target, task, "native-work", "original");
+        if (committed) Assert.AreEqual(prior, id);
+        cold.Client.ReconcileNotice(task, id);
+        Assert.AreEqual(id, (string?)cold.Box.Find("work")!["acpSubmission"]!["pendingReport"]);
+        Assert.HasCount(1, cold.Box.Read(pair.Sender.Participant, 0, 5, true));
+        Assert.HasCount(1, cold.Reports.List(pair.Sender.Participant).Items);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void NotificationReleasesOnlyTheReceiptedSourceAfterAnInterruptedCleanup(bool evicted)
+    {
+        reportLimit = 1;
+        var task = Start("work", confirm: true);
+        var (box, reports, worker) = Open();
+        var id = worker.Publish(pair.Target, task, "native-work", "original");
+        worker.ReconcileNotice(task, id);
+        var notice = box.Read(pair.Sender.Participant, 0, 5, true).Single();
+        var sequence = (long)notice["sequence"]!;
+        var claim = box.ClaimAcpHeadForTests(pair.Sender.Participant, pair.Sender.Agent, sequence, notice: id)!;
+        Assert.IsTrue(box.RecordAcpReplyForTests(claim, "returned"));
+        Assert.IsTrue(box.ConfirmAcpInsertionForTests(claim, "returned"));
+        int writes = 0;
+        box.SqliteForTests.BeforeCommitForTests = () =>
+        {
+            if (++writes == 2) throw new IOException("release failed");
+        };
+        Assert.ThrowsExactly<IOException>(() => worker.ReconcileNotice(task, id));
+        Assert.AreEqual("retained", reports.GetReport(id).Status);
+        if (evicted) ForceEviction(reports);
+
+        var cold = Open();
+        cold.Box.CapacityForTests = 2;
+        cold.Box.Accept("other", "sender", "recipient", "different");
+        Assert.IsNull(cold.Box.Find("report-" + id));
+        Assert.AreEqual(id, (string?)cold.Box.Find("work")!["acpSubmission"]!["pendingReport"]);
+        Assert.IsFalse(cold.Box.ReleaseAcpReportForTests(task, "wrong-report"));
+        cold.Client.ReconcileNotice(task, id);
+        cold.Client.ReconcileNotice(task, id);
+        Assert.IsNull(cold.Box.Find("work")!["acpSubmission"]!["pendingReport"]);
+        Assert.AreEqual(id, (string?)cold.Box.Find("work")!["acpSubmission"]!["reportId"]);
+        Assert.IsEmpty(cold.Box.Read(pair.Sender.Participant, 0, 5));
+        cold.Box.Accept("further", "sender", "recipient", "different");
+        Assert.IsNull(cold.Box.Find("work"));
     }
 
     [TestMethod]

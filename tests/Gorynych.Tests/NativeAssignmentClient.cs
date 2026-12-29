@@ -51,6 +51,7 @@ internal sealed class NativeAssignmentClient(MailboxStore store, ReportStore rep
             throw new InvalidOperationException("Wrong input for this result.");
         var reservation = reports.ReserveAcpReportForTests(identity, () => store.CanPublishAcpReportForTests(attempt));
         var id = reservation.ReportId;
+        store.PinAcpReportForTests(attempt, id);
         if (reservation.Status == "reserved")
         {
             using var capture = reports.OpenCapture(id);
@@ -77,15 +78,27 @@ internal sealed class NativeAssignmentClient(MailboxStore store, ReportStore rep
     internal void ReconcileNotice(MailboxStore.AcpClaim attempt, string report)
     {
         var expected = ResultOf(attempt);
-        if (reports.Read(report, expected.Child).Identity != expected)
-            throw new InvalidOperationException("Report does not belong to this attempt.");
-        reports.TransferAcpNoticeForTests(report, expected, () =>
+        try
+        {
+            if (reports.Read(report, expected.Child).Identity != expected)
+                throw new InvalidOperationException("Report does not belong to this attempt.");
+        }
+        catch (KeyNotFoundException)
+        {
+            // Eviction may have won after the report disposition committed
+            // but before releasing the already settled source.
+            if (!store.ReleaseAcpReportForTests(attempt, report)) throw;
+            return;
+        }
+        var retained = reports.TransferAcpNoticeForTests(report, expected, () =>
         {
             var entry = store.Accept("report-" + report, expected.Child, expected.Parent!, Notice(report), attempt.Id);
             if (entry["started"] is not null || (bool?)entry["delivered"] == true)
                 throw new InvalidOperationException("Notice already dispatched before transfer.");
             return (long)entry["sequence"]!;
         }, sequence => store.SettleAcpNoticeForTests(attempt, report, sequence, pair.Sender.Agent));
+        if (retained && !store.ReleaseAcpReportForTests(attempt, report))
+            throw new InvalidOperationException("Missing settlement receipt.");
     }
 
     internal bool Ready(NativeMailRoute route, string report, JsonObject notice)

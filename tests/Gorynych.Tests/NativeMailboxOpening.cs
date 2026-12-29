@@ -249,7 +249,7 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
         {
             lock (gate) if (!Eligible) return false;
             if (!offer.CanSend(route, entry)) return false;
-            claim = store.ClaimAcpHeadForTests(route.Target.Participant, route.Target.Agent, offer.Sequence, offer.Assignment);
+            claim = store.ClaimAcpHeadForTests(route.Target.Participant, route.Target.Agent, offer.Sequence, offer.Assignment, offer.Report);
             if (claim is null || claim.Id != offer.Id || !store.AcpClaimCurrentForTests(claim)) return false;
             lock (gate)
             {

@@ -60,18 +60,33 @@ release. Allocating another report could remove the body of a queued notice.
 After eviction, another publication for the same attempt could obtain a
 second report ID.
 
+The mailbox must also keep the source. With room for only one entry,
+accepting a notice could previously evict the task that authorized it.
+Reserving a report now pins the original letter with its exact report ID.
+The outgoing notice carries that same pin from claim to settlement. When
+neither can be evicted, admission fails explicitly. A later reconciliation
+can continue after capacity is available.
+
 After delivery or an uncertain interruption, the coordinator reconciles
-the exact sequence again. First the mailbox records the report ID on the
-original assignment attempt. Then the report owner marks the result
-`retained`, which allows ordinary eviction. A crash between these writes
-leaves the body pinned. Reconciliation can finish using the recorded ID.
+the exact sequence again.
+
+1. The mailbox records the report ID on the original assignment attempt
+   and releases the notice together. A lost commit response leaves the
+   report body pinned until the receipt can be checked.
+2. The report owner marks the result `retained`, which allows ordinary
+   eviction. A recorded receipt is sufficient even if the terminal
+   notification has already been evicted.
+3. The coordinator releases the original letter. If interrupted here,
+   the exact receipt can release this last pin even after body eviction.
+   That cleanup cannot send or republish anything.
+
 A later request for an evicted result cannot create another reservation.
 The check runs under the manifest lock and requires a current mailbox
 snapshot. Existing producers keep the original reservation path.
 
 [Store cases](../tests/Gorynych.Tests/NativeAssignmentClientTests.cs) force
-eviction with both a fresh and a stale writer and interrupt the final
-writes independently. A missing result, source identity or body provides
+eviction in both stores with fresh and stale writers and interrupt
+reservation, notification and cleanup independently. A missing result, source identity or body provides
 no authority to send. If evidence disappears before reconciliation, the
 probe can leave a pinned report for investigation. It has no automated
 orphan cleanup policy.

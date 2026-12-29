@@ -12,7 +12,7 @@ internal sealed partial class ReportStore
     internal ReportReceipt ReserveAcpReportForTests(ReportIdentity identity, Func<bool> allowNew) =>
         ReserveCore(identity, null, allowNew);
 
-    internal void TransferAcpNoticeForTests(string id, ReportIdentity expected, Func<long> admit, Func<long, bool> settled)
+    internal bool TransferAcpNoticeForTests(string id, ReportIdentity expected, Func<long> admit, Func<long, bool> settled)
     {
         ValidateId(id);
         using (AcquireManifest())
@@ -23,12 +23,12 @@ internal sealed partial class ReportStore
             if (info.Identity != expected || expected.Cause != ReportCause.Delegation ||
                 !info.ProducerAck || info.Delivery is not null || info.StoredOnly)
                 throw new InvalidOperationException("No published assignment result for this pair.");
-            if (info.Status == "retained" && info.DispositionReason == AcpNoticeForTests) return;
+            if (info.Status == "retained" && info.DispositionReason == AcpNoticeForTests) return true;
             if (info.Status != "pending") throw new InvalidOperationException("Report already has a disposition.");
 
             if ((long?)item["acpNoticeSequence"] is { } sequence)
             {
-                if (!settled(sequence)) return;
+                if (!settled(sequence)) return false;
                 item["status"] = "retained";
                 item["terminalAt"] = Now().ToUnixTimeMilliseconds();
             }
@@ -40,6 +40,7 @@ internal sealed partial class ReportStore
                 item["reason"] = AcpNoticeForTests;
             }
             Save(entries);
+            return (string?)item["status"] == "retained";
         }
     }
 
