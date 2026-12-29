@@ -31,10 +31,11 @@ have a dedicated `NativeIngress`. The client connects over ACP v2.
 | That creation with `ReplayNativeWorkForTests` | Allow the same kinds of work as on an existing root once creation has identified the owner. |
 | That creation with `NativePromptKeysForTests` | [Delegate keys to the adapter](native-session-keys.md) on the same live opening using the dedicated host's private RPC. |
 
-Use a separate conductor for creation. A later opening, even on the same
-RPC, cannot inherit permission from a previous `session/new`. Knowing the
-ID while creation is in progress grants no access. Wait for the creator's
-successful response and activation before joining.
+The single-creation profiles above dedicate one conductor to the new
+root. The [multi-session pilot](native-pilot.md#creating-a-tab) can create
+a tab beside existing dialogs. In every profile, knowing the ID during
+creation grants no access. Wait for the creator's successful response
+and activation before joining.
 No setting is written to a real service or an agent.
 The [isolated process test](native-process-integration.md) exercises the
 bridge, service and adapter host as separate executables. It also checks
@@ -204,9 +205,12 @@ Reject child traffic before the initial creation has been validated. After
 that point a joining reader gets one replay marker per address, including
 the root. The creator receives the child's live events without those markers.
 
-When the last active reader leaves, retire the grant to send new input
-on the created opening. Neither a pending reader nor work keeping the
-stream alive can renew that grant. This covers keyed and unkeyed input.
+In `new` and `new-keys`, the last active reader's departure retires
+the grant for both keyed and unkeyed input. A pending reader or a job
+keeping the stream alive cannot renew it. In `pilot`, a published tab
+belongs to the selection. Its [next active reader](native-pilot.md#replacing-the-last-reader)
+can submit plain text if the adapter permits input. No profile restores
+key authority from a replay.
 
 An existing session can also accept a plain text prompt when the test
 explicitly selects that root and adapter. The caller must be an active reader

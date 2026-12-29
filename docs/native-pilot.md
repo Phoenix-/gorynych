@@ -216,9 +216,12 @@ Run the [transport and mailbox checks](native-mailbox-client.md#reproduction)
 to exercise the pilot first without a runtime SQLite library, then run
 the separate queue cases. A [restarted queue](native-mailbox-recovery.md)
 can use an explicitly authorized pilot tab to send one previously
-unstarted letter. The [delegation test](native-delegation-client.md)
-adds an independent coordinator and retained report. Both use direct
-client connections. The pilot itself never offers peer tools.
+unstarted letter. The same rule applies to a [tab created before the
+restart](native-mailbox-recovery.md#mail-to-a-created-tab). Losing the
+host also requires the user to select that tab again. The
+[delegation test](native-delegation-client.md) adds an independent
+coordinator and retained report. Both use direct client connections.
+The pilot itself never offers peer tools.
 
 For just the pilot on a managed build, run the following command at the
 repository root.

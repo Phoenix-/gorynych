@@ -165,7 +165,9 @@ own local archive control. The experiment did not exercise archiving.
 ## Closing a viewer
 
 A viewer has no turn to cancel. This includes a `read` client and a reader
-returning to a created session after the last original reader left.
+returning to `new` or `new-keys` after the last original reader left.
+The [pilot](native-pilot.md#closing-a-tab) checks access per tab. Its
+published writers can accept a new reader even while work continues.
 An adapter's temporary restriction on new prompts alone does not remove
 the existing writer's ability to cancel its turn.
 
@@ -261,6 +263,8 @@ A missing boundary, incomplete page, new opening, unavailable original
 response or gap fails the retake. A fresh client receives an error before
 history output when the opening cannot be established. The bridge counts
 only restored sessions. The experiment adds no automatic input retry.
-It leaves the owner of existing receipt keys unchanged. A created session
-without an original native resume cannot take this shortcut. These checks
-do not establish durability after the adapter itself exits.
+It leaves the owner of existing receipt keys unchanged. The single-creation
+profiles have no original native resume to use here. For a published
+[pilot tab](native-pilot.md#reconnecting-during-an-approval), the same
+host can instead attest to the creation response and its covered interval.
+These checks do not establish durability after the adapter itself exits.
