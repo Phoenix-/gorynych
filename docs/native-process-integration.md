@@ -107,8 +107,10 @@ the same link are still required.
 
 In either creation profile discovery stays empty until the creator's
 response is written and its reader activates. A list before that point
-does not call the adapter. An upstream creation rejected by the local
-legacy checks leaves no selected conversation. Tests hold the reply both
+does not call the adapter. The service withholds the list notification
+and omits the root from status, including a surviving host's session list.
+An upstream creation rejected by the local legacy checks or an aborted
+response leaves no conversation available for discovery. Tests hold the reply both
 before and during the write and verify that the second client only joins
 after successful activation. The creator can still send immediately
 after the response delimiter under the existing RPC ordering check.

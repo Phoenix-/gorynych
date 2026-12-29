@@ -14,6 +14,12 @@ public sealed partial class Conductor
     volatile bool nativeCreationPublished;
     bool NativeCreationHidden =>
         NativeProcessForTests && options.NativeNewAdapterForTests is not null && !nativeCreationPublished;
+
+    // Apply the same selection to unsolicited list changes and diagnostics.
+    // A surviving host may still know roots outside this process's scope.
+    internal bool VisibleSession(string root) =>
+        !NativeProcessForTests || !NativeCreationHidden && SelectedNativeRoot(root);
+
     volatile JsonRpcConnection? openingNative;
     int nativeNewStarted;
 
@@ -76,7 +82,13 @@ public sealed partial class Conductor
                 nativeNewRoot = id;
                 afterAnswer(() =>
                 {
-                    if (feed.HasNativeSubscription(client, link)) nativeCreationPublished = true;
+                    if (feed.HasNativeSubscription(client, link))
+                        store.Inspect(id, row =>
+                        {
+                            if (row is not { Listed: true } || row.Agent != host.Name) return;
+                            nativeCreationPublished = true;
+                            AnnounceList(id, host.Name, "added");
+                        });
                     return Task.CompletedTask;
                 });
             }

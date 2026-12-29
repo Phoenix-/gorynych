@@ -7122,6 +7122,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <param name="activity">Counts for <see cref="AnnounceActivity"/>'s interval; a change that is not about the session's work does not.</param>
     void AnnounceList(string sessionId, string agent, string change, bool activity = true)
     {
+        if (!VisibleSession(sessionId)) return;
         coordination?.Machines.LocalChanged();
         if (change == "removed") lastUpdateNotice.TryRemove(sessionId, out _);
         else if (activity) lastUpdateNotice[sessionId] = options.Time.GetTimestamp(); // "added" is news enough for the interval
@@ -7584,8 +7585,8 @@ public sealed partial class Conductor : IAsyncDisposable
         ["dataDirectory"] = options.DataDirectory,
         ["dataFolderOpen"] = options.DataFolderOpen,
         ["clients"] = clients.Count,
-        ["sessions"] = store.All().Count,
-        ["pendingRequests"] = feeds.Values.Sum(f => f.PendingRequests),
+        ["sessions"] = NativeProcessForTests ? store.All().Count(r => VisibleSession(r.SessionId)) : store.All().Count,
+        ["pendingRequests"] = feeds.Values.Sum(f => VisibleSession(f.SessionId) ? f.PendingRequests : 0),
         ["restarting"] = draining,
         ["hosts"] = options.Hosts is not null,
         ["build"] = HostGeneration.ThisBuild,
@@ -7607,13 +7608,13 @@ public sealed partial class Conductor : IAsyncDisposable
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var feed in feeds.Values)
         {
-            if (feed.Retired || store.Get(feed.SessionId) is not { Deleted: false } record) continue;
+            if (feed.Retired || !VisibleSession(feed.SessionId) || store.Get(feed.SessionId) is not { Deleted: false } record) continue;
             seen.Add(record.SessionId);
             rows.Add((record.SessionId, SessionRow(record, feed)));
         }
         foreach (var record in store.All())
         {
-            if (record.Deleted || seen.Contains(record.SessionId)) continue;
+            if (record.Deleted || !VisibleSession(record.SessionId) || seen.Contains(record.SessionId)) continue;
             if (record.HostOf is null && record.HostPrompts is not { Count: > 0 }) continue;
             rows.Add((record.SessionId, new JsonObject
             {

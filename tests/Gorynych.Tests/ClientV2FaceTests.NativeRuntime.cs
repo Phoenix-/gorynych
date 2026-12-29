@@ -155,6 +155,14 @@ public sealed partial class ClientV2FaceTests
         var wire = new Wire(lab.Service, "paused creator");
         await using var creator = await lab.Connect(ct, wire);
         await using var other = await lab.Connect(ct);
+        var added = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var notify = other.Rpc.NotificationHandler!;
+        other.Rpc.NotificationHandler = (method, p) =>
+        {
+            if (method == GorynychProtocol.MethodSessionsChanged && (string?)p?["change"] == "added")
+                added.TrySetResult((string?)p?["sessionId"]);
+            return notify(method, p);
+        };
         if (phase == "writing")
             wire.AfterWriteToLink(line => line.Contains("\"result\"") && line.Contains(Session) ? Hold() : Task.CompletedTask);
         var opening = lab.Create(creator, ct);
@@ -164,14 +172,46 @@ public sealed partial class ClientV2FaceTests
             var list = await other.Rpc.SendRequestAsync("session/list", new JsonObject(), ct);
             Assert.AreEqual(0, list?["sessions"]?.AsArray().Count);
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => FollowLab.Open(other, ct));
+            var status = await other.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+            Assert.IsFalse(added.Task.IsCompleted, "List notification revealed the provisional session.");
+            Assert.IsFalse(status!.ToJsonString().Contains(Session, StringComparison.Ordinal), "Status revealed the provisional session.");
+            Assert.AreEqual(0, (int?)status["sessions"]);
         }
         finally { release.TrySetResult(); }
         await opening;
+        Assert.AreEqual(Session, await added.Task.WaitAsync(ct));
         await lab.Active(1, ct);
+        var ready = await other.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+        Assert.AreEqual(Session, (string?)ready?["sessionDetails"]?.AsArray().Single()?["sessionId"]);
         var visible = await other.Rpc.SendRequestAsync("session/list", new JsonObject(), ct);
         Assert.AreEqual(Session, (string?)visible?["sessions"]?.AsArray().Single()?["sessionId"]);
         await FollowLab.Open(other, ct);
         await lab.Active(2, ct);
+        Assert.AreEqual(0, lab.Resumes);
+        Assert.IsEmpty(lab.Calls);
+        lab.NoJournal();
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task NativeProcessDiscoveryDoesNotPublishAfterARejectedOpening(bool keys)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(process: true, keys: keys, answering: _ =>
+            throw new JsonRpcException(JsonRpcException.RequestCancelled, "no creation response"));
+        await using var creator = await lab.Connect(ct);
+        await using var other = await lab.Connect(ct);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => lab.Create(creator, ct));
+        Assert.AreEqual(1, lab.New);
+        var status = await other.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+        Assert.IsFalse(status!.ToJsonString().Contains(Session, StringComparison.Ordinal));
+        Assert.AreEqual(0, (int?)status["sessions"]);
+        Assert.IsFalse(other.Notifications.Contains(GorynychProtocol.MethodSessionsChanged));
+        var list = await other.Rpc.SendRequestAsync("session/list", new JsonObject(), ct);
+        Assert.AreEqual(0, list?["sessions"]?.AsArray().Count);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => FollowLab.Open(other, ct));
         Assert.AreEqual(0, lab.Resumes);
         Assert.IsEmpty(lab.Calls);
         lab.NoJournal();

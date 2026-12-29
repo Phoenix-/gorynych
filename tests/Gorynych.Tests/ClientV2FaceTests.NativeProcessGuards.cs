@@ -344,6 +344,11 @@ public sealed partial class ClientV2FaceTests
             // Let the surviving host attach and replay its compatibility buffer
             // before the client tries to acquire any session.
             await lab.CheckHostAsync(later, 1, ct);
+            var status = await later.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+            Assert.IsFalse(status!.ToJsonString().Contains(root, StringComparison.Ordinal));
+            var list = await later.Rpc.SendRequestAsync("session/list", new JsonObject(), ct);
+            Assert.AreEqual(0, list?["sessions"]?.AsArray().Count);
+            Assert.IsEmpty(lab.Calls("session/list"));
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => later.Resume(root, ct));
             await Rejected(later);
         }
