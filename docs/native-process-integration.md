@@ -29,7 +29,7 @@ directory empty so a corrected launch can use it.
 | --- | --- | --- |
 | `--native-test-mode read --native-test-root ID` | One explicit root | None |
 | `--native-test-mode read-many` with repeated `--native-test-root ID` | [Two to eight selected roots](native-multi-session.md) | None |
-| `--native-test-mode pilot` | [Separate viewer and writer selections](native-pilot.md) | Unkeyed text on selected writable roots |
+| `--native-test-mode pilot` | [Selected tabs and new dialogs](native-pilot.md) | Unkeyed text on explicit writers and successfully created tabs |
 | `--native-test-mode continue --native-test-root ID` | Same as read | One plain text block per unkeyed prompt on an active v2 subscription |
 | `--native-test-mode new` | One direct v2 creation and its readers | Unkeyed text on the created opening |
 | `--native-test-mode new-keys` | Same creation boundary | Also allow [adapter-owned keys](native-session-keys.md) over direct v2 on this opening |
@@ -162,8 +162,8 @@ background work. The SQLite smoke control on that copy failed to load
 the missing library. The normal win-x64 Native AOT build keeps its
 statically linked SQLite for ordinary service use.
 The [offline two-phase check](native-mailbox-client.md#reproduction)
-repeats the library control, the discovery cases and the separate
-mailbox scenarios using one isolated service build.
+repeats the library control, discovery, [pilot](native-pilot.md) and
+separate mailbox scenarios using one isolated service build.
 [Active restart tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessRetake.cs)
 also list while a question or job is outstanding and count exactly one
 initial upstream list and resume across the restarts.

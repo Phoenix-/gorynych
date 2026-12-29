@@ -35,7 +35,24 @@ def write_two_sessions(home, first, second):
                 print(json.dumps({"sessionId": session, "update": update}), file=history)
 
 
-def prepare(adapter, viewer, two_sessions=False):
+def write_pilot(home, amber, blue, locked, excluded):
+    # Both writers, one viewer and a negative control appear on the same
+    # native page. The operator should see only the three selected rows.
+    sessions = []
+    with (home / "pilot-events.jsonl").open("w", encoding="utf-8") as history:
+        for root, title in zip((amber, blue, locked, excluded), ("Amber", "Blue", "Locked", "Outside")):
+            sessions.append({"sessionId": root, "cwd": str(home / "workspace"), "title": title})
+            for role, key, text in [("user", "input-1", "Same sample question."),
+                                    ("agent", "answer-1", title + " reply 1")]:
+                update = {"sessionUpdate": role + "_message", "messageId": key,
+                          "content": [{"type": "text", "text": text}]}
+                print(json.dumps({"sessionId": root, "update": update}), file=history)
+    (home / "pilot.json").write_text(json.dumps(sessions), encoding="utf-8")
+
+
+def prepare(adapter, viewer, two_sessions=False, pilot=False):
+    if pilot and (viewer or two_sessions):
+        raise ValueError("The pilot provides its own access modes.")
     repo = Path(__file__).resolve().parents[3]
     build = "bin/Release/net10.0"
     service = repo / "src/Gorynych.Service" / build / "Gorynych.Service.exe"
@@ -52,13 +69,16 @@ def prepare(adapter, viewer, two_sessions=False):
     for folder in (data, profile / "config", workspace):
         folder.mkdir(parents=True)
     (home / "root.txt").write_text(root, encoding="utf-8")
-    if not two_sessions:
+    if not two_sessions and not pilot:
         (home / "work.txt").write_text("interactive", encoding="utf-8")
         (home / "hold-work").touch()
     # The upstream launcher checks for a native executable on PATH. The
     # fixture ignores the path and handles all ACP traffic in its own process.
     (home / (adapter.split("-")[0] + ".exe")).touch()
-    if two_sessions:
+    if pilot:
+        second, locked, outside = (str(uuid.uuid4()) for _ in range(3))
+        write_pilot(home, root, second, locked, outside)
+    elif two_sessions:
         second = str(uuid.uuid4())
         write_two_sessions(home, root, second)
     else:
@@ -74,9 +94,13 @@ def prepare(adapter, viewer, two_sessions=False):
         "--agents", adapter, "--default-agent", adapter, "--hosts", "on",
         "--no-channel", "--no-peers", "--upstream-acp-v2", adapter,
         f"--{adapter}-executable", str(fake),
-        "--native-test-mode", "read-many" if two_sessions else "read" if viewer else "continue",
-        "--native-test-root", root,
     ]
+    if pilot:
+        args += ["--native-test-mode", "pilot", "--native-test-write-root", root,
+                 "--native-test-write-root", second, "--native-test-root", locked]
+    else:
+        args += ["--native-test-mode", "read-many" if two_sessions else "read" if viewer else "continue",
+                 "--native-test-root", root]
     if two_sessions:
         args += ["--native-test-root", second]
     settings = {
@@ -97,12 +121,15 @@ def prepare(adapter, viewer, two_sessions=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adapter", choices=["claude-acp", "codex-acp"], default="claude-acp")
+    parser.add_argument("--pilot", action="store_true", help="Two writable conversations, one viewer and new tabs.")
     parser.add_argument("--viewer", action="store_true", help="Check the read-only composer.")
     parser.add_argument("--two-sessions", action="store_true", help="List two read-only conversations on one bridge.")
     parser.add_argument("--background-seconds", type=int, default=5, metavar="1..45",
                         help="Hold the terminal open for a manual service restart (default 5).")
     parser.add_argument("--open", action="store_true", help="Open the disposable profile in Zed Gorynych.")
     args = parser.parse_args()
+    if args.pilot and (args.viewer or args.two_sessions):
+        parser.error("--pilot already includes a read-only conversation.")
     if not 1 <= args.background_seconds <= 45:
         parser.error("--background-seconds must be between 1 and 45")
     if os.name != "nt":
@@ -111,7 +138,7 @@ def main():
     if args.open and not zed.is_file():
         raise SystemExit(f"Zed Gorynych not found at {zed}")
 
-    home, service, pipe = prepare(args.adapter, args.viewer, args.two_sessions)
+    home, service, pipe = prepare(args.adapter, args.viewer, args.two_sessions, args.pilot)
     print(f"Fixture: {home}\nPipe: {pipe}", flush=True)
     if not args.open:
         return
@@ -123,8 +150,11 @@ def main():
     env.pop("GORYNYCH_TEST_NATIVE_TREE_RECORDING", None)
     workspace = home / "workspace"
     titles = "'Amber report' and 'Blue report'" if args.two_sessions else "'same question'"
+    if args.pilot:
+        titles = "'Amber', 'Blue' and 'Locked'"
+        print("Use only Gorynych Test 207. Try two identical lines in separate writers and create a tab.", flush=True)
     print(f"Stay in Restricted Mode. Open {titles} in the threads sidebar.", flush=True)
-    if not args.viewer and not args.two_sessions:
+    if not args.viewer and not args.two_sessions and not args.pilot:
         print(f"Send one test line and choose Reject once. Background output follows in {args.background_seconds}s.",
               flush=True)
     print(f'Optional restart in PowerShell: & "{service}" restart --pipe {pipe} --no-wait', flush=True)

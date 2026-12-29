@@ -335,6 +335,8 @@ survive independently of the cache.
 The [isolated process tests](native-process-integration.md) exercise the
 ACP v2 part of the first check. The [multi-session test](native-multi-session.md)
 adds concurrent reads, discovery and service replacement on a shared adapter.
+The [isolated pilot](native-pilot.md) combines those reads with explicit
+writers, new dialogs and recovery while a neighboring tab is busy.
 The [separate mailbox client](native-mailbox-client.md) repeats the queue
 check against a test double and this runtime. It then replaces the service
 directory while keeping the sender's SQLite store. A complementary test

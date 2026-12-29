@@ -69,8 +69,9 @@ The probe makes a pair of disposable service directories under
 and a missing-library failure in the runtime copy. Both test phases use
 the second copy. The queue retains its own SQLite library. The probe
 selects scripted inputs only and leaves the two TRX reports and smoke logs
-in the printed directory. The transport phase has 31 cases. The queue
-phase has 26, including the [round trip between two separate services](native-mailbox-input.md#a-question-and-a-reply-across-two-runtimes).
+in the printed directory. The transport phase covers 31 discovery checks
+and 45 [pilot checks](native-pilot.md) on one hosted adapter at a time.
+The queue phase has 26 cases, including the [round trip between two separate services](native-mailbox-input.md#a-question-and-a-reply-across-two-runtimes).
 Both phases require every selected case to pass. The check compares
 the number of cases per method and rejects duplicate case names, missing
 variants, skips and extra cases. A failed transport run stops before the

@@ -76,6 +76,17 @@ restores the additions. To open a previous creation after losing both
 processes, select its ID explicitly with the required access. No retry
 is sent to reproduce an earlier input.
 
+After the first successful publication the host also checks the original
+selection before accepting another creation. A service can explicitly
+select a previous creation for viewing without gaining permission to
+extend the host's old group of grants. Start a fresh host to change that
+group. Returning the same IDs in a different order leaves it unchanged.
+
+The host bounds each opening response at 512 KiB, including its private
+metadata. An oversized result or a failed response write cannot create
+a visible entry. The adapter may already have created a dialog. The
+service neither deletes it nor repeats the request.
+
 ## Reconnecting during an approval
 
 A surviving host can have an unanswered permission request by the time
@@ -99,10 +110,21 @@ turn, the original connection loss and the idle tab's own retained
 opening at takeover. A gap or a later reopen invalidates the proof.
 After a normal idle restart the service still asks for fresh history.
 
+The host also sends a background snapshot during takeover. This can
+precede confirmation of the pilot selection. The service temporarily
+keeps the busy IDs on the returning connection and applies them only
+to selected tabs. For an idle neighbor, the host requires both retained
+openings and a current background hold on the busy root. A replacement
+host, a later opening or a gap in either interval invalidates that path.
+
 The scripted check holds one original question open across service
 replacement. The two other tabs return without another request to the
 blocked adapter. The bridge delivers one explicit choice. An observer
 sees its result, and subsequent inputs can run on both writable tabs.
+The background check instead leaves a tool and terminal active after
+the turn ends. Both readers see the same terminal finish after graceful
+service replacement or a crash. Neither case sends a new prompt to
+recreate the job.
 
 The [process tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessPilot.cs)
 use both adapter names with a [scripted ACP agent](../tests/Gorynych.FakeClaude/NativeProcessPilot.cs).
@@ -110,3 +132,20 @@ Two editable roots and a viewer have the same starting question and
 message IDs. Two connections take turns sending identical input.
 Closing a tab withdraws that connection's access while the other client
 keeps reading and writing its own active sessions.
+
+## Reproduction and limits
+
+Run the [transport and mailbox checks](native-mailbox-client.md#reproduction)
+to exercise the pilot first without a runtime SQLite library, then run
+the separate queue cases. The mailbox uses its own test profile. The
+pilot itself never offers peer tools. For just this profile on a managed
+build, run the following command at the repository root.
+
+```powershell
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativePilot|FullyQualifiedName~NativeProcessPilot'
+```
+
+The [editor fixture](native-gui-integration.md#pilot-tabs) has two writers,
+a viewer and a fourth, unselected dialog. The tests exercise one adapter
+per service. They make no claim about model execution, native disk
+durability, recovery of lost keys, Steer or a general rollout.

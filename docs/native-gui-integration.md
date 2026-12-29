@@ -16,6 +16,7 @@ dotnet build tests/Gorynych.Tests -c Release
 python research/probes/windows/native_gui.py --adapter claude-acp --open
 python research/probes/windows/native_gui.py --adapter codex-acp --viewer --open
 python research/probes/windows/native_gui.py --adapter codex-acp --two-sessions --open
+python research/probes/windows/native_gui.py --adapter claude-acp --pilot --open
 ```
 
 Without `--open` the [probe](../research/probes/windows/native_gui.py) only
@@ -27,7 +28,8 @@ The fixture retains its local inputs and outputs for inspection. Use sample
 text only.
 
 For `--two-sessions`, follow the [two-tab restart check](native-multi-session.md#reproduction).
-The other profiles use a single dialog.
+For `--pilot`, use the [pilot procedure](#pilot-tabs). The other profiles
+use a single dialog.
 
 1. Choose **Stay in Restricted Mode**. If the threads sidebar is hidden,
    open it with the lower-left button. Select **same question**. The two
@@ -54,6 +56,35 @@ The [process tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessWork.
 use the same scripted agent without a GUI. Its [restart tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessRetake.cs)
 cover both graceful and abrupt service loss. Only the scripted agent runs
 in the abrupt-stop checks.
+
+## Pilot tabs
+
+Use `--pilot` with either adapter name. The fixture supplies the
+[selection](native-pilot.md#access) to the bridge. It includes the IDs
+of two writable dialogs and one viewer.
+
+1. Choose **Stay in Restricted Mode**. Under **Gorynych Test 207**,
+   check for **Amber**, **Blue** and **Locked**. The unselected dialog
+   **Outside** must be absent.
+2. Open all three. Each shows the same question. The answer names
+   the dialog. Only Amber and Blue should allow typing.
+3. Send the same short line in both. Look for `Amber reply 2` and
+   `Blue reply 2` in their respective tabs. Create a fourth dialog
+   with the same test server and send a line. Expect `New sample 5 reply 1`.
+4. Leave the tabs open and run only the restart command printed by this
+   launcher. Check the three previous answers and the viewer restriction.
+   Send a second line in the newly created tab. Expect `New sample 5 reply 2`.
+5. Close the tabs and quit this test window. In the printed fixture,
+   check `calls.jsonl` for one `session/new`, four `session/prompt`
+   calls, no submissions to Locked and no idle cancellations.
+
+The installed Zed Gorynych build completed initialization and listed
+exactly the three selected rows with both scripted adapters. The fresh
+profiles stopped at the editor's trust prompt. A separate stdio check
+used those initialization and list requests, previously recorded Zed
+resume parameters and scripted create, send and close requests. It
+verified the four-tab sequence including restart. Rendering, input
+and tab switching in this pilot still need the manual steps above.
 
 ## Editor observations
 
