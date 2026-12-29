@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Gorynych.Acp.Hosting;
 using Gorynych.Service;
@@ -30,6 +31,7 @@ public sealed partial class ClientV2FaceTests
             await using var lab = new ProcessLab(name, home, root);
             Console.WriteLine($"{name} {mode} evidence={home}");
             await lab.StartAsync(mode, ct);
+            Stopwatch elapsed;
             await using (var direct = await lab.ClientAsync(mode, false, ct))
             {
                 await using (var ordinary = await lab.ClientAsync(mode, true, ct))
@@ -47,8 +49,9 @@ public sealed partial class ClientV2FaceTests
                     Assert.IsEmpty(lab.Calls("session/close"));
                 }
                 Assert.IsEmpty(lab.Calls("session/close"));
+                elapsed = Stopwatch.StartNew();
             }
-            await WaitForNativeIdleCloseAsync(lab, name, root, ct);
+            await WaitForNativeIdleCloseAsync(lab, name, root, elapsed, ct);
             await using (var reopened = await lab.ClientAsync(mode, false, ct))
             {
                 await reopened.Resume(root, ct);
@@ -71,15 +74,21 @@ public sealed partial class ClientV2FaceTests
         }
     }
 
-    static async Task WaitForNativeIdleCloseAsync(ProcessLab lab, string name, string root, CancellationToken ct)
+    // The service can see the pipe close before the test reader finishes
+    // disposal. Measure from just before disconnect so slow client cleanup
+    // cannot make a full idle interval appear shorter than it was.
+    static async Task WaitForNativeIdleCloseAsync(ProcessLab lab, string name, string root,
+        Stopwatch elapsed, CancellationToken ct)
     {
-        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        var cleanup = elapsed.Elapsed;
         var deadline = ConductorOptions.DefaultUnloadAfter;
-        await Task.Delay(deadline - TimeSpan.FromSeconds(5), ct);
+        var delay = deadline - TimeSpan.FromSeconds(5) - cleanup;
+        if (delay > TimeSpan.Zero) await Task.Delay(delay, ct);
         Assert.IsEmpty(lab.Calls("session/close"));
         await LinkHarness.Until(() => lab.Calls("session/close").Length != 0, "automatic session/close", 45000).WaitAsync(ct);
-        Console.WriteLine($"{name} unattended close observed at {elapsed.Elapsed.TotalSeconds:F2}s");
-        Assert.IsTrue(elapsed.Elapsed >= deadline - TimeSpan.FromSeconds(1));
+        var observed = elapsed.Elapsed;
+        Console.WriteLine($"{name} unattended close observed at {observed.TotalSeconds:F2}s (client cleanup {cleanup.TotalSeconds:F2}s)");
+        Assert.IsTrue(observed >= deadline - TimeSpan.FromSeconds(1));
         var close = lab.Calls("session/close").Single();
         Assert.AreEqual(root, (string?)close["params"]?["sessionId"]);
         Assert.IsNull(close["params"]?["_meta"]);
@@ -103,6 +112,7 @@ public sealed partial class ClientV2FaceTests
             await using (var kept = await lab.ClientAsync(PilotMode, true, ct))
             {
                 await kept.Resume(sample.First, ct);
+                Stopwatch elapsed;
                 await using (var leaving = await lab.ClientAsync(PilotMode, false, ct))
                 {
                     created = await PilotNew(leaving, lab.Workspace, ct);
@@ -110,11 +120,12 @@ public sealed partial class ClientV2FaceTests
                     Assert.AreEqual("input-1", await PilotSend(leaving, created, ct));
                     await leaving.WaitForTurn(ct);
                     CollectionAssert.AreEqual(new[] { "New sample 5 reply 1" }, PilotAnswers(leaving, created));
+                    elapsed = Stopwatch.StartNew();
                 }
 
                 // Both tabs can take input. Sending from the live one advances
                 // the shared stream without changing the abandoned tab's state.
-                var closed = WaitForNativeIdleCloseAsync(lab, name, created, ct);
+                var closed = WaitForNativeIdleCloseAsync(lab, name, created, elapsed, ct);
                 Assert.AreEqual("input-2", await PilotSend(kept, sample.First, ct));
                 await kept.WaitForTurn(ct);
                 await closed;
@@ -168,6 +179,7 @@ public sealed partial class ClientV2FaceTests
             await lab.StartAsync(ReadMany, ct);
             await using (var kept = await lab.ClientAsync(ReadMany, true, ct))
             {
+                Stopwatch elapsed;
                 await using (var leaving = await lab.ClientAsync(ReadMany, false, ct))
                 {
                     await Task.WhenAll(kept.Resume(sample.First, ct), leaving.Resume(sample.Second, ct));
@@ -175,11 +187,12 @@ public sealed partial class ClientV2FaceTests
                     CheckDiscoveryReader(kept, sample, sample.First);
                     CheckDiscoveryReader(leaving, sample, sample.Second);
                     Assert.IsTrue(kept.Rows.Any(row => row["background"] is JsonArray { Count: 1 }));
+                    elapsed = Stopwatch.StartNew();
                 }
 
                 // An update in the other tab advances the same ring. The idle
                 // tab can still close, even though its position is older.
-                var closed = WaitForNativeIdleCloseAsync(lab, name, sample.Second, ct);
+                var closed = WaitForNativeIdleCloseAsync(lab, name, sample.Second, elapsed, ct);
                 File.WriteAllText(Path.Combine(sample.Home, "release-first"), "");
                 await LinkHarness.Until(() => kept.Rows.Any(r => r["background"] is JsonArray { Count: 0 }),
                     "other terminal finished", 15000).WaitAsync(ct);

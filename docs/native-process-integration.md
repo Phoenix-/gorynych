@@ -112,7 +112,11 @@ and silent until explicitly reopened. Each tab gets its own `input-2`
 for the same text. The adapter sees three prompts, three
 resumes, one creation, one close and no cancellations in each profile.
 All three tests check the service directory after shutdown and can run
-on a managed test copy without the native SQLite library.
+on a managed test copy without the native SQLite library. The test clock
+starts just before the last reader disconnects. The service can see the
+pipe close while the client is still cleaning up. The test reports that
+cleanup time separately and checks that no close has arrived five seconds
+before the deadline.
 
 ## Storage and reconnection
 
