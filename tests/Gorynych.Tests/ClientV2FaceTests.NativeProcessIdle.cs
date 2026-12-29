@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Gorynych.Acp.Hosting;
 using Gorynych.Service;
 
 namespace Gorynych.Tests;
@@ -82,6 +83,71 @@ public sealed partial class ClientV2FaceTests
         var close = lab.Calls("session/close").Single();
         Assert.AreEqual(root, (string?)close["params"]?["sessionId"]);
         Assert.IsNull(close["params"]?["_meta"]);
+    }
+
+    [TestMethod, DoNotParallelize]
+    public async Task NativeProcessIdleUnloadAtThePilotHost()
+    {
+        if (Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_IDLE") != "1")
+            Assert.Inconclusive("Set GORYNYCH_TEST_NATIVE_IDLE=1 for the ten-minute process test.");
+        using var limit = new CancellationTokenSource(ConductorOptions.DefaultUnloadAfter + TimeSpan.FromMinutes(3));
+        var ct = limit.Token;
+        await Task.WhenAll(RunPilot("codex-acp"), RunPilot("claude-acp"));
+
+        async Task RunPilot(string name)
+        {
+            var sample = new PilotCase();
+            await using var lab = sample.Prepare(name);
+            var service = await lab.StartAsync(PilotMode, ct);
+            string created;
+            await using (var kept = await lab.ClientAsync(PilotMode, true, ct))
+            {
+                await kept.Resume(sample.First, ct);
+                await using (var leaving = await lab.ClientAsync(PilotMode, false, ct))
+                {
+                    created = await PilotNew(leaving, lab.Workspace, ct);
+                    await lab.CheckHostAsync(leaving, 1, ct);
+                    Assert.AreEqual("input-1", await PilotSend(leaving, created, ct));
+                    await leaving.WaitForTurn(ct);
+                    CollectionAssert.AreEqual(new[] { "New sample 5 reply 1" }, PilotAnswers(leaving, created));
+                }
+
+                // Both tabs can take input. Sending from the live one advances
+                // the shared stream without changing the abandoned tab's state.
+                var closed = WaitForNativeIdleCloseAsync(lab, name, created, ct);
+                Assert.AreEqual("input-2", await PilotSend(kept, sample.First, ct));
+                await kept.WaitForTurn(ct);
+                await closed;
+                await lab.CheckHostAsync(kept, 1, ct);
+
+                // The adapter closed the new dialog. The same host can still
+                // attest its publication when a fresh service takes over.
+                await lab.StopAsync(restart: true);
+                await LinkHarness.Until(() => PilotAnswers(kept, sample.First).Length == 4,
+                    "remaining pilot tab restored", 25000).WaitAsync(ct);
+                var status = await kept.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+                Assert.AreNotEqual(service, (int)status!["processId"]!);
+                await lab.CheckHostAsync(kept, 1, ct);
+                var page = await DiscoveryList(kept, null, ct);
+                Assert.IsTrue(page["sessions"]!.AsArray().Any(s => (string?)s!["sessionId"] == created));
+                Assert.IsFalse(kept.Routed.Any(r => r.Address == created));
+                await kept.Resume(created, ct);
+                CollectionAssert.AreEqual(new[] { "New sample 5 reply 1" }, PilotAnswers(kept, created));
+                Assert.AreEqual("input-2", await PilotSend(kept, created, ct));
+                await LinkHarness.Until(() => kept.Routed.Any(r => r.Address == created && TurnEnd(r.Update)),
+                    "reopened pilot turn ended", 15000).WaitAsync(ct);
+                CollectionAssert.AreEqual(new[] { "New sample 5 reply 1", "New sample 5 reply 2" }, PilotAnswers(kept, created));
+            }
+            await lab.StopReattachedAsync();
+            Assert.HasCount(1, lab.Calls("session/new"));
+            Assert.HasCount(1, lab.Calls("session/close"));
+            Assert.IsEmpty(lab.Calls("session/cancel"));
+            CollectionAssert.AreEqual(new[] { created, sample.First, created },
+                lab.Calls("session/prompt").Select(c => (string)c["params"]!["sessionId"]!).ToArray());
+            CollectionAssert.AreEqual(new[] { sample.First, sample.First, created },
+                lab.Calls("session/resume").Select(c => (string)c["params"]!["sessionId"]!).ToArray());
+            lab.CheckDisk(PilotText, "New sample", "Amber reply");
+        }
     }
 
     [TestMethod, DoNotParallelize]

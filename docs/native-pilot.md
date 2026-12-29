@@ -37,6 +37,16 @@ session upstream when the last reader releases it. Closing an active
 writer forwards the cancel and waits for the terminal state. An explicit
 cancel from a writer still reaches the adapter.
 
+To check the [ten-minute idle timer](native-process-integration.md#disconnect-and-idle-unload)
+on a created tab, run the following in a fresh PowerShell session. The
+test keeps another tab active through a bridge, restarts the service
+after the automatic unload, then explicitly reopens the created tab.
+
+```powershell
+$env:GORYNYCH_TEST_NATIVE_IDLE = '1'
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeProcessIdleUnloadAtThePilotHost'
+```
+
 ## Replacing the last reader
 
 A client can leave without closing the session. A pending question or

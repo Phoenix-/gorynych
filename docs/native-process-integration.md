@@ -96,12 +96,21 @@ Set `GORYNYCH_TEST_NATIVE_IDLE=1` and filter on
 [`NativeProcessIdleUnloadAt`](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessIdle.cs)
 to exercise the default ten-minute delay in isolated scripted processes.
 One test disconnects two readers of the same session and reopens it after
-unload. The other disconnects one of two tabs on a shared host and finishes
-a terminal in the remaining tab. Only the unattended tab should close.
-Rejoining both must resume just that tab and preserve each dialog's IDs,
-text and address. The tests count upstream calls and check the service
-directory after shutdown. They also run against a managed test copy
-without the native SQLite library.
+unload. A second test disconnects one of two tabs on a shared host and
+finishes a terminal in the remaining tab. Only the unattended tab should
+close. Rejoining both must resume just that tab and preserve each dialog's
+IDs, text and address.
+
+The [pilot](native-pilot.md) test creates a second tab while the first
+stays open on a bridge. The creator leaves after a completed turn. The
+first tab receives another prompt while the timer runs. After the new
+tab unloads, the test restarts the service with the original host. The
+bridge resumes the first tab automatically. The new tab remains listed
+and silent until explicitly reopened. Each tab gets its own `input-2`
+for the same text. The adapter sees three prompts, three
+resumes, one creation, one close and no cancellations in each profile.
+All three tests check the service directory after shutdown and can run
+on a managed test copy without the native SQLite library.
 
 ## Storage and reconnection
 
