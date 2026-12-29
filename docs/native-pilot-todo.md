@@ -24,10 +24,14 @@ Keep the previous installation and its data available for rollback.
   with the output of an isolated pilot host and two stdio clients.
   Measure ACP updates, bytes and time to first output using read-only
   native snapshots, including commands and a real subagent.
-- [ ] On isolated copies, check the first live update for both roots and
-  repeat after a reconnect with a busy tab whose prefix has left the
-  buffer. A partial opening must never grant input. A native read without
-  a writer cannot verify this transition.
+- [x] On the [scripted test setup](native-streaming.md#measurements-on-windows),
+  check live input on both roots, reconnect to a busy tab after its prefix
+  leaves the buffer and repeat across service restart and crash. Require a
+  fresh open when idle before accepting input. Verify the accepted turn
+  finishes once and the opening includes its reply.
+- [ ] Repeat the busy transition on isolated native writers. Verify that
+  Zed makes the failed reattachment visible and can reopen after idle.
+  A read-only native snapshot cannot verify this transition.
 - [ ] Reopen the same two roots by machine, adapter and native session ID.
   Compare history and replies in Zed. Grant the two peers communication
   explicitly on their current connections. Exercise reconnection with

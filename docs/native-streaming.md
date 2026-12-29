@@ -159,6 +159,15 @@ returns all 642 messages and accepts another explicit prompt. Both readers
 then have exactly 644 messages. On both profiles, under managed and Native AOT,
 there were three adapter resumes, two prompts and no cancellations.
 
+`NativeProcessStreamsAfterFinishingAnUnretainedTurn` restarts or abruptly
+stops the isolated service during that turn while the host stays alive.
+The bridge reconnects without a usable opening. The host finishes the
+turn once. After idle, the old bridge still cannot send until a successful
+explicit open. That open, on the same bridge after restart or a direct
+client after a crash, includes the accepted ID and the final reply.
+A second explicit prompt succeeds. Each of the four cases passed on
+both builds with exactly two resumes, two inputs and no cancellations.
+
 ## Read-only comparison with Codex
 
 The [optional comparison](../research/probes/windows/native_stream_check.js)
