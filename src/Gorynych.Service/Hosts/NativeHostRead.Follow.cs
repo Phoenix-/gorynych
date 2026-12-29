@@ -119,8 +119,8 @@ internal static partial class NativeHostRead
         response is JsonObject obj && obj["_meta"] is JsonObject meta && meta[Key] is JsonObject outcome &&
         outcome["closeRefused"] is JsonValue flag && flag.TryGetValue<bool>(out var refused) && refused;
 
-    internal static async Task<(NativeIngress.Batch Batch, long Through, bool GuardsInput, bool GuardsClose)> PageAsync(HostLink link,
-        NativeIngress.Cursor after, long? through, CancellationToken ct)
+    internal static async Task<(NativeIngress.Batch Batch, long Through, bool GuardsInput, bool GuardsClose, bool Paced)>
+        PageAsync(HostLink link, NativeIngress.Cursor after, long? through, bool paceLive, CancellationToken ct)
     {
         var request = new JsonObject
         {
@@ -128,6 +128,7 @@ internal static partial class NativeHostRead
             ["position"] = after.Position, ["follow"] = true,
         };
         if (through is { } boundary) request["through"] = boundary;
+        if (paceLive) request["paceLive"] = true;
         var result = await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostState, Envelope(request), ct);
         if (link.Rpc.IsClosed || Decode(result, after.Root, after) is not { Gap: false } batch ||
             result?["_meta"]?[Key]?["through"] is not JsonValue value || !value.TryGetValue<long>(out var end) ||
@@ -137,6 +138,8 @@ internal static partial class NativeHostRead
         // Older read-only hosts may still answer pages on this link.
         var guard = result["_meta"]![Key]!["guardPrompt"] is JsonValue flag && flag.TryGetValue<bool>(out var on) && on;
         var close = result["_meta"]![Key]!["guardViewerClose"] is JsonValue cv && cv.TryGetValue<bool>(out var enabled) && enabled;
-        return (batch, end, guard, close);
+        var paced = paceLive && result["_meta"]![Key]!["paceLive"] is JsonValue flow &&
+            flow.TryGetValue<bool>(out var supported) && supported;
+        return (batch, end, guard, close, paced);
     }
 }

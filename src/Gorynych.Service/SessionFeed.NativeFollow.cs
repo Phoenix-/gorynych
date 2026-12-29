@@ -103,6 +103,7 @@ internal sealed partial class SessionFeed
             return Task.CompletedTask;
         // A disconnect does not finish a turn, answer a permission request
         // or stop background work. Another reader may join this same pump.
+        reader.CaughtUp?.TrySetResult();
         var drain = reader.Active ? reader.Finished.Task : Task.CompletedTask;
         // A pending replay, question or background job may retain this stream.
         // Only a published pilot writer lets another active reader continue
@@ -402,6 +403,7 @@ internal sealed partial class SessionFeed
                     : CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 var rows = new List<NativeTranscript.Frame>();
                 bool guarded = true, guardedClose = true;
+                bool pace = feed.NativeSelection is { Pilot: true };
                 var cursor = next;
                 var restriction = Restriction;
                 var openingRestriction = initial ? restriction : null;
@@ -415,7 +417,9 @@ internal sealed partial class SessionFeed
                     do
                     {
                         stop.CancelAfter(SendTimeout);
-                        var (batch, end, supportsGuard, supportsClose) = await NativeHostRead.PageAsync(Link, cursor, through, stop.Token);
+                        var (batch, end, supportsGuard, supportsClose, supportsPacing) =
+                            await NativeHostRead.PageAsync(Link, cursor, through, pace, stop.Token);
+                        pace &= supportsPacing;
                         guarded &= supportsGuard;
                         guardedClose &= supportsClose;
                         through = end;
@@ -451,6 +455,7 @@ internal sealed partial class SessionFeed
                     {
                         if (!CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
                         if (tail) next = cursor;
+                        paced = tail && pace;
                         GuardsInput = tail && guarded;
                         GuardsClose = tail && guardedClose;
                         Restriction = restriction;
@@ -495,6 +500,7 @@ internal sealed partial class SessionFeed
                 while (true)
                 {
                     await Wake.WaitAsync(lifetime.Token);
+                    await YieldToReaderAsync();
                     await RefreshAsync(lifetime.Token);
                 }
             }
@@ -570,6 +576,8 @@ internal sealed partial class SessionFeed
         internal readonly TaskCompletionSource Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal bool Active, LiteralReplay, Paused;
         internal long Next;
+        internal long StalledAt = -1, CatchUpTo;
+        internal TaskCompletionSource? CaughtUp;
         internal JsonObject? Result;
         internal NativeTranscript.Frame[] Prefix = [];
 
@@ -705,6 +713,7 @@ internal sealed partial class SessionFeed
                     lock (feed.clientsGate)
                     {
                         Next++;
+                        if (Next == CatchUpTo) CaughtUp?.TrySetResult();
                         stream.TrimUnderGate();
                         if (Client.IsClosingV2(feed.SessionId)) stream.SignalUnderGate();
                     }

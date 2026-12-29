@@ -151,7 +151,7 @@ internal sealed partial class NativeIngress
             if (relays.GetValueOrDefault(root) is not { Start: not null, End: null } current)
             {
                 Append(update);
-                return ValueTask.FromResult(false);
+                return AfterLiveAppendUnderGate(root);
             }
             relay = current;
             history = update.History || UpdateMetadata.Text(update.Update["sessionUpdate"]) == "replay_complete";

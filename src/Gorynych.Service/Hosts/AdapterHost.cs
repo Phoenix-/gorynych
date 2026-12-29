@@ -1499,7 +1499,7 @@ public sealed partial class AdapterHost
                         }
                         else if (read.ContainsKey("authorizeKey") || read.ContainsKey("activateKeys"))
                             reply = NativeHostRead.KeyControl(ingress, connection.Lost.Token, root!, read);
-                        else reply = NativeHostRead.Reply(ingress, root!, read, out changed);
+                        else reply = NativeHostRead.Reply(ingress, root!, read, out changed, connection.Lost.Token);
                     }
                     await TryWriteAsync(connection, Response(id, reply));
                     if (changed is not null) _ = AnnounceNativeChangeAsync(connection, root!, changed);

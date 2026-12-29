@@ -47,7 +47,14 @@ public sealed partial class ClientV2FaceTests
             var done = Task.WhenAll(a.Turn.Task, b.Turn.Task);
             await Task.WhenAny(done, first.Rpc.Completion, second.Rpc.Completion).WaitAsync(ct);
             Assert.IsTrue(done.IsCompletedSuccessfully, $"Closed with live positions {a.Live}/{b.Live}: {a.Error} {b.Error}");
-            Console.WriteLine($"LIVE {name} rows={count} readers=2 elapsedMs={Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0}");
+            var elapsed = Stopwatch.GetElapsedTime(start);
+            var active = await second.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+            var hostState = active!["agents"]!.AsArray().Single()!["hosts"]!.AsArray().Single()!;
+            using var running = Process.GetProcessById(service);
+            using var producer = Process.GetProcessById((int)hostState["processId"]!);
+            Console.WriteLine($"LIVE {name} rows={count} readers=2 elapsedMs={elapsed.TotalMilliseconds:F0} " +
+                $"servicePeak={running.PeakWorkingSet64} hostPeak={producer.PeakWorkingSet64} " +
+                $"bridgePeak={Math.Max(first.BridgePeak, second.BridgePeak)}");
             foreach (var reader in new[] { a, b })
             {
                 Assert.IsNull(reader.Error);
@@ -128,20 +135,30 @@ public sealed partial class ClientV2FaceTests
     [TestMethod, DoNotParallelize]
     [DataRow("codex-acp")]
     [DataRow("claude-acp")]
-    public async Task NativeProcessStreamsPastAPausedLiveReader(string name)
+    public Task NativeProcessStreamsPastAPausedLiveReader(string name) =>
+        CheckLiveReadersAsync(name, progressing: false);
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public Task NativeProcessStreamsAtDifferentReaderSpeeds(string name) =>
+        CheckLiveReadersAsync(name, progressing: true);
+
+    static async Task CheckLiveReadersAsync(string name, bool progressing)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         var ct = limit.Token;
-        bool overflow = Environment.GetEnvironmentVariable("GORYNYCH_TEST_STREAM_LIVE_LAG") == "1";
-        int count = overflow ? 40960 : 512;
+        bool large = Environment.GetEnvironmentVariable("GORYNYCH_TEST_STREAM_LIVE_LAG") == "1";
+        bool overflow = large && !progressing;
+        int count = progressing ? (large ? 65536 : 2048) : (large ? 40960 : 512);
         var home = TestDirs.New();
         var root = Guid.NewGuid().ToString();
         File.WriteAllText(Path.Combine(home, "root.txt"), root);
         File.WriteAllText(Path.Combine(home, "source.jsonl"), "");
         await using var lab = new ProcessLab(name, home, root) { PilotWriters = [root] };
         await lab.StartAsync(PilotMode, ct);
-        await using (var slow = await lab.ClientAsync(PilotMode, bridge: false, ct))
-        await using (var editor = await lab.ClientAsync(PilotMode, bridge: true, ct))
+        await using (var slow = await lab.ClientAsync(PilotMode, bridge: progressing, ct))
+        await using (var editor = await lab.ClientAsync(PilotMode, bridge: !progressing, ct))
         {
             var a = new StreamCheck(root, 0);
             var b = new StreamCheck(root, 0);
@@ -149,8 +166,13 @@ public sealed partial class ClientV2FaceTests
             var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             slow.Rpc.NotificationHandler = async (method, args) =>
             {
+                var previous = a.Live;
                 await a.Receive(method, args);
-                if (a.Live == 1 && paused.TrySetResult()) await release.Task.WaitAsync(ct);
+                if (progressing)
+                {
+                    if (a.Live > previous && a.Live % 64 == 0) await Task.Delay(35, ct);
+                }
+                else if (a.Live == 1 && paused.TrySetResult()) await release.Task.WaitAsync(ct);
             };
             editor.Rpc.NotificationHandler = b.Receive;
             await slow.Resume(root, ct);
@@ -162,15 +184,27 @@ public sealed partial class ClientV2FaceTests
             try
             {
                 id = await PilotSend(editor, root, ct);
-                await paused.Task.WaitAsync(ct);
+                if (!progressing) await paused.Task.WaitAsync(ct);
                 await Task.WhenAny(b.Turn.Task, editor.Rpc.Completion).WaitAsync(ct);
                 Assert.IsTrue(b.Turn.Task.IsCompletedSuccessfully, $"Writer closed after {b.Live} rows");
-                Assert.AreEqual(1, a.Live);
+                if (!progressing) Assert.AreEqual(1, a.Live);
                 Check(b);
             }
             finally { release.TrySetResult(); }
-            await Task.WhenAny(a.Turn.Task, slow.Rpc.Completion).WaitAsync(ct);
-            Console.WriteLine($"LAG {name} rows={count} elapsedMs={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} " +
+            // A bridge can reconnect with no active subscription. A missing
+            // suffix on an open pipe still has to fail this test.
+            var completed = Task.WhenAny(a.Turn.Task, slow.Rpc.Completion);
+            while (!completed.IsCompleted)
+            {
+                var before = Volatile.Read(ref a.Live);
+                try { await completed.WaitAsync(TimeSpan.FromSeconds(10), ct); }
+                catch (TimeoutException)
+                {
+                    Assert.IsTrue(Volatile.Read(ref a.Live) > before,
+                        $"Observer stopped at {a.Live}/{count} live rows");
+                }
+            }
+            Console.WriteLine($"{(progressing ? "RATE" : "LAG")} {name} rows={count} elapsedMs={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} " +
                 $"observer={a.Live} editor={b.Live} disconnected={slow.Rpc.IsClosed}");
             if (overflow)
             {

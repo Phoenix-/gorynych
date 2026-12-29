@@ -7,7 +7,10 @@ internal sealed partial class NativeIngress
 {
     internal const int FollowMaxRows = 65536, FollowMaxBytes = 64 << 20;
     internal const int PageRows = 256, PageBytes = 512 << 10;
-    internal sealed record Page(Batch Batch, long Through, Task<bool>? Changed);
+    internal sealed record Page(Batch Batch, long Through, Task<bool>? Changed)
+    {
+        internal bool Paced { get; init; }
+    }
 
     sealed class Opening(Cursor start, Entry marker)
     {
@@ -53,6 +56,7 @@ internal sealed partial class NativeIngress
         // A cancelled reader can leave its upstream resume in flight.
         // Keep the write barrier on this opening until the ordered reply.
         internal Relay? Refreshing;
+        internal LiveWindow? Window;
         internal long Floor = start.Position;
     }
 
@@ -62,7 +66,9 @@ internal sealed partial class NativeIngress
 
     void RemoveFollow(string root)
     {
-        if (follows.Remove(root, out var state) && state.Pending is { } pending)
+        if (!follows.Remove(root, out var state)) return;
+        state.Window?.Resume();
+        if (state.Pending is { } pending)
         {
             pendingRows -= pending.Rows.Count;
             pendingBytes -= pending.Bytes;
@@ -147,6 +153,7 @@ internal sealed partial class NativeIngress
         {
             foreach (var active in relays.Values)
                 if (active.Start is not null) active.Fail();
+            foreach (var active in follows.Values) active.Window?.Resume();
             follows.Clear();
             pendingBytes = pendingRows = 0;
             foreach (var signal in watches.Values) signal.TrySetResult(true);
@@ -163,7 +170,9 @@ internal sealed partial class NativeIngress
             RemoveFollow(root);
             return;
         }
-        if (follows.GetValueOrDefault(root)?.Pending is not { Reply: null } pending) return; // Live ring only.
+        if (!follows.TryGetValue(root, out var state)) return;
+        state.Window?.Produced(entry);
+        if (state.Pending is not { Reply: null } pending) return; // Live ring only.
         if (pendingRows == FollowMaxRows || pendingBytes + entry.Bytes > FollowMaxBytes)
         {
             RemoveFollow(root);
@@ -215,8 +224,9 @@ internal sealed partial class NativeIngress
 
     // The watermark is sampled once for a whole paged read. Advances for
     // other roots count towards it and can produce an empty final page.
-    internal Page Follow(Cursor after, long? through = null)
+    internal Page Follow(Cursor after, long? through = null, CancellationToken? consumer = null)
     {
+        bool paced;
         var selected = new List<(long At, Entry Row)>();
         Cursor next;
         long end;
@@ -280,6 +290,7 @@ internal sealed partial class NativeIngress
                 }
             }
 
+            paced = PaceLiveUnderGate(state, consumer, next.Position, selected);
             if (next.Position == end)
             {
                 // Arm within the same critical section as the read. An append
@@ -294,7 +305,10 @@ internal sealed partial class NativeIngress
                 }
             }
         }
-        return new(new(next, false, selected.Select(item => item.Row.Decode() with { Position = item.At }).ToArray()), end, pulse);
+        return new(new(next, false, selected.Select(item => item.Row.Decode() with { Position = item.At }).ToArray()), end, pulse)
+        {
+            Paced = paced,
+        };
     }
 
     internal void Disarm(string root, Task<bool> signal)
