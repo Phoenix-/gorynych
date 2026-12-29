@@ -55,8 +55,31 @@ delivery, policy, reports and peer routing keep their existing behavior.
 
 ## Reproduction
 
+On Windows the [two-phase probe](../research/probes/windows/native_isolation.py)
+runs the standalone transport checks first and the queue checks second.
+Build the managed Release binaries in this checkout, then run the probe.
+
 ```powershell
-dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeMailboxTests|FullyQualifiedName~NativeProcessMailbox'
+dotnet build tests/Gorynych.Tests -c Release
+python research/probes/windows/native_isolation.py
+```
+
+The probe makes a pair of disposable service directories under
+`TestResults`. It expects a successful SQLite smoke test in the control
+and a missing-library failure in the runtime copy. Both test phases use
+the second copy. The queue retains its own SQLite library. The probe
+selects scripted inputs only and leaves the two TRX reports and smoke logs
+in the printed directory. The transport phase has 31 cases. The queue
+phase has 26, including the [round trip between two separate services](native-mailbox-input.md#a-question-and-a-reply-across-two-runtimes).
+Both phases require every selected case to pass. The check compares
+the number of cases per method and rejects duplicate case names, missing
+variants, skips and extra cases. A failed transport run stops before the
+mailbox phase.
+
+For just the queue tests with the normal service build, run
+
+```powershell
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeMailbox|FullyQualifiedName~NativeProcessMailbox|FullyQualifiedName~CoordinationInput'
 ```
 
 [Store tests](../tests/Gorynych.Tests/NativeMailboxTests.cs) use an in-memory
@@ -124,6 +147,16 @@ shared one upstream resume per case and never submitted work.
 On Windows the same eighteen process cases passed with a managed copy of
 the service missing `e_sqlite3.dll`. The control `--internal-sqlite-smoke`
 on this copy failed to load that library before creating a database.
-The unmodified executable passed the WAL control. Only the service copy
+A second directory contained the same 29 executable, library and
+configuration files, verified byte for byte, plus `e_sqlite3.dll`. The
+same command passed the SQLite WAL check there. Only the service copy
 and its host lacked the library. Coordination kept its own working SQLite
 and the replay fixtures used their own synthetic source files.
+
+The [competing input checks](native-mailbox-input.md) use the same
+boundary with three clients. In four races on each build, a person submits
+a copy of the complete letter and the queue submits the original. An
+explicit retry of the queue key exercises the scripted adapter's retained
+response. Each race produced three requests and two user IDs. The new
+reader sent nothing on reconnect. These counts distinguish a deliberate
+probe of a known retained key from the queue's interruption policy.

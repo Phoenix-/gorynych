@@ -1,0 +1,124 @@
+"""Run the offline Session Runtime checks, then attach the mailbox as an ACP client."""
+
+import argparse
+from collections import Counter
+import filecmp
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+
+
+REPO = Path(__file__).resolve().parents[3]
+BUILD = Path("bin/Release/net10.0")
+SERVICE = REPO / "src/Gorynych.Service" / BUILD
+TESTS = REPO / "tests"
+SERVICE_EXE = "Gorynych.Service.exe"
+SQLITE = "e_sqlite3.dll"
+
+# Select only the scripted cases. No installed agent or saved conversation
+# is needed. A missing method or a skipped case must fail the probe.
+TRANSPORT = {
+    "NativeProcessDiscoveryUsesOnlyExplicitReadOnlyRoots": 1,
+    "NativeProcessDiscoveryNeedsTheCreatorsSuccessfulAnswer": 4,
+    "NativeProcessDiscoveryDoesNotPublishAfterARejectedOpening": 2,
+    "NativeProcessDiscoveryPassesTheAdapterPageAndItsExactCursor": 2,
+    "NativeProcessDiscoveryClosesTheEarlierTabOnTheSameConnection": 2,
+    "NativeProcessDiscoveryOverlappingOpensHaveIndependentPages": 2,
+    "NativeProcessDiscoveryRestoresTheTwoTabsOnOneBridge": 4,
+    "NativeProcessDiscoveryLatePageFailureOnlyBlocksTheUnprovenTab": 1,
+    "NativeProcessDiscoveryCannotPromoteAnUnprovenRoot": 4,
+    "NativeProcessDiscoveryCannotPromoteAChildToASelectedRoot": 3,
+    "NativeProcessDiscoveryIdleTabBesideBusyTab": 2,
+    "NativeProcessDiscoveryRestoresEachBackgroundWithoutOpeningAgain": 2,
+    "NativeProcessDiscoveryRestoresEachBackgroundWithoutOpeningAgainStaggered": 2,
+}
+COORDINATION = {
+    "NativeProcessMailboxSurvivesFreshRuntime": 6,
+    "NativeProcessMailboxLosesOnlyTheWriter": 12,
+    "NativeProcessCoordinationInputAndBridgeStaySeparate": 4,
+    "NativeProcessMailboxRoutesAReplyAcrossRuntimes": 4,
+}
+
+
+def sqlite_control(folder, env):
+    probe = folder / "test.db"
+    run = subprocess.run([folder / SERVICE_EXE, "--internal-sqlite-smoke", probe],
+                         cwd=folder, env=env, capture_output=True, timeout=40,
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+    output = run.stdout + run.stderr
+    (folder / "control.log").write_bytes(output)
+    if (folder / SQLITE).is_file():
+        if run.returncode or b"WAL OK" not in output or not probe.is_file():
+            raise SystemExit(f"SQLite control did not pass in {folder}")
+    elif (run.returncode == 0 or b"DllNotFoundException" not in output
+          or b"e_sqlite3" not in output or probe.exists()):
+        raise SystemExit(f"Could not prove SQLite is unavailable in {folder}")
+
+
+def service_pair(home, env):
+    control, isolated = home / "control", home / "runtime"
+    control.mkdir()
+    isolated.mkdir()
+    files = [SERVICE / SERVICE_EXE, SERVICE / "Gorynych.Service.deps.json",
+             SERVICE / "Gorynych.Service.runtimeconfig.json", *SERVICE.glob("*.dll")]
+    for src in files:
+        shutil.copyfile(src, control / src.name)
+        if src.name.lower() != SQLITE:
+            target = isolated / src.name
+            shutil.copyfile(src, target)
+            if not filecmp.cmp(control / src.name, target, shallow=False):
+                raise SystemExit(f"Build changed during copy of {src.name}")
+    sqlite_control(control, env)
+    sqlite_control(isolated, env)
+    print(f"SQLite WAL passed in the control. The runtime lacks {SQLITE}.", flush=True)
+    return isolated / SERVICE_EXE
+
+
+def check(home, env, phase, methods):
+    selection = "|".join(f"FullyQualifiedName~{name}" for name in methods)
+    print(f"Running {phase}", flush=True)
+    report = home / f"{phase}.trx"
+    subprocess.run(["dotnet", "test", "--project", "tests/Gorynych.Tests", "-c", "Release",
+                    "--no-build", "--filter", selection, "--report-trx",
+                    "--report-trx-filename", report.name, "--results-directory", home],
+                   check=True, cwd=REPO, env=env)
+    verify_report(report, methods)
+
+
+def verify_report(report, methods):
+    results = ET.parse(report).findall(".//{*}UnitTestResult")
+    names = {test.get("testName", "") for test in results if test.get("outcome") == "Passed"}
+    passed = Counter(name.partition(" ")[0] for name in names)
+    if len(names) != len(results) or passed != Counter(methods):
+        raise SystemExit(f"Incomplete, duplicate or unexpected test cases in {report}")
+    print(f"Verified {len(names)} distinct cases in {report.name}", flush=True)
+
+
+def main():
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    if os.name != "nt":
+        raise SystemExit("Use the managed Windows Release build.")
+    fake = TESTS / "Gorynych.FakeClaude" / BUILD / "Gorynych.FakeClaude.exe"
+    writer = TESTS / "Gorynych.ReportHostProbe" / BUILD / "Gorynych.ReportHostProbe.exe"
+    tests = TESTS / "Gorynych.Tests" / BUILD / "Gorynych.Tests.dll"
+    for path in (SERVICE / SERVICE_EXE, SERVICE / SQLITE, fake, writer, tests):
+        if not path.is_file():
+            raise SystemExit(f"Missing {path}. Build tests/Gorynych.Tests in Release first.")
+
+    results = REPO / "TestResults"
+    results.mkdir(exist_ok=True)
+    home = Path(tempfile.mkdtemp(prefix="native-isolation-", dir=results))
+    print(f"Copies and reports in {home}", flush=True)
+    env = dict(os.environ, GORYNYCH_TEST_REQUIRE_ISOLATION="1", GORYNYCH_TEST_FAKE_CLAUDE=str(fake),
+               GORYNYCH_TEST_REPORT_HOST_PROBE=str(writer), DOTNET_PROCESSOR_COUNT="2")
+    env.pop("GORYNYCH_LIVE", None)
+    env["GORYNYCH_TEST_NATIVE_EXE"] = str(service_pair(home, env))
+    check(home, env, "transport", TRANSPORT)
+    check(home, env, "coordination", COORDINATION)
+
+
+if __name__ == "__main__":
+    main()

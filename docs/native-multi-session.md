@@ -84,7 +84,15 @@ python research/probes/windows/native_gui.py --adapter claude-acp --two-sessions
 python research/probes/windows/native_gui.py --adapter codex-acp --two-sessions --open
 ```
 
-Stay in Restricted Mode. Open **Amber report** and **Blue report** in the
+For an offline check without the editor, the [two-phase probe](native-mailbox-client.md#reproduction)
+runs 31 scripted discovery cases on a service copy without the native
+SQLite library. Its eight two-tab restart cases used one adapter process
+per case. The four idle pairs resumed both dialogs after the service
+restart. The four pairs with active background tasks rejoined the existing
+streams. Across all eight cases there were 24 resumes, 16 closes and no
+creates, prompts, steering requests or cancellations.
+
+For the editor check, stay in Restricted Mode. Open **Amber report** and **Blue report** in the
 threads sidebar. Both have the same question and the same two message IDs.
 Only Amber shows `Amber sample 207-A` and only Blue shows `Blue sample 207-B`.
 Both composers are locked. The middle page's unselected dialog stays hidden.
@@ -130,6 +138,22 @@ additional list requests after restart. A separate AOT test caught the
 first background task occupying the adapter after page two of its sibling's
 search. The staggered test forces that order on both fixtures. The shared
 search reads the three pages once before opening either busy tab.
+
+A second pair of Zed runs used the managed Codex fixture and the Native
+AOT Claude fixture with the shared search. Each made three list requests
+at startup and three after restart. Each adapter saw four resumes, no
+creates, prompts or cancellations. The host process stayed the same,
+the service process changed and each editor received all 14 updates.
+The two answers remained in their own tabs even though both conversations
+used the same message IDs and question.
+
+The [ten-minute test](native-process-integration.md#disconnect-and-idle-unload)
+ran separately on both fixtures. A managed service without the native
+SQLite library closed the unattended tab after 600.56 seconds on both.
+Native AOT observed the close after 600.02 seconds for Codex and 600.04
+seconds for Claude. In all four runs the active tab kept its original
+opening. Rejoining the unloaded tab required exactly one additional
+resume and no new input.
 
 These checks cover this isolated read-only ACP v2 profile. The adapter
 names in the editor runs select fixtures. They do not measure the latency

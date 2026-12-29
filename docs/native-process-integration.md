@@ -160,6 +160,9 @@ On Windows a separate managed copy without `e_sqlite3.dll` also passed
 background work. The SQLite smoke control on that copy failed to load
 the missing library. The normal win-x64 Native AOT build keeps its
 statically linked SQLite for ordinary service use.
+The [offline two-phase check](native-mailbox-client.md#reproduction)
+repeats the library control, the discovery cases and the separate
+mailbox scenarios using one isolated service build.
 [Active restart tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessRetake.cs)
 also list while a question or job is outstanding and count exactly one
 initial upstream list and resume across the restarts.
