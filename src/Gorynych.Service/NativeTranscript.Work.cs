@@ -125,10 +125,21 @@ internal sealed partial class NativeTranscript
     bool Block(JsonNode? block) => block is JsonObject obj && UpdateMetadata.Text(obj["type"]) switch
     {
         "text" => UpdateMetadata.Text(obj["text"]) is not null,
-        "image" when includeWork => UpdateMetadata.Text(obj["data"]) is not null &&
-            UpdateMetadata.Text(obj["mimeType"]) is { Length: > 0 },
+        "image" when includeWork => Media(obj),
+        "audio" when streaming && includeWork => Media(obj),
+        "resource_link" when streaming && includeWork => UpdateMetadata.Text(obj["uri"]) is { Length: > 0 } &&
+            UpdateMetadata.Text(obj["name"]) is not null,
+        "resource" when streaming && includeWork => obj["resource"] is JsonObject resource &&
+            UpdateMetadata.Text(resource["uri"]) is { Length: > 0 } &&
+            (UpdateMetadata.Text(resource["text"]) is not null || UpdateMetadata.Text(resource["blob"]) is not null),
+        // ACP ContentBlock has an open type. Preserve custom and future
+        // payloads as data. They cannot establish routes or grant access.
+        { Length: > 0 } when streaming && includeWork => true,
         _ => false,
     };
+
+    static bool Media(JsonObject obj) => UpdateMetadata.Text(obj["data"]) is not null &&
+        UpdateMetadata.Text(obj["mimeType"]) is { Length: > 0 };
 
     bool ToolContent(string session, JsonNode? item) => item is JsonObject obj && UpdateMetadata.Text(obj["type"]) switch
     {
