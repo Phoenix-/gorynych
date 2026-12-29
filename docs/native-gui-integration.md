@@ -88,28 +88,24 @@ Use `--pilot` with either adapter name. The fixture supplies the
 [selection](native-pilot.md#access) to the bridge. It includes the IDs
 of two writable dialogs and one viewer.
 
-1. Choose **Stay in Restricted Mode**. Under **Gorynych Test 207**,
-   check for **Amber**, **Blue** and **Locked**. The unselected dialog
-   **Outside** must be absent.
+1. Locate the test window by the printed workspace path and
+   `PILOT-207.txt`. A person handles any trust prompt. Prefer **Stay in
+   Restricted Mode**. Open the threads sidebar at the lower left. Check
+   for **Amber**, **Blue** and **Locked**. **Outside** must be absent.
 2. Open all three. Each shows the same question. The answer names
-   the dialog. Only Amber and Blue should allow typing.
-3. Send the same short line in both. Look for `Amber reply 2` and
-   `Blue reply 2` in their respective tabs. Create a fourth dialog
-   with the same test server and send a line. Expect `New sample 5 reply 1`.
-4. Leave the tabs open and run only the restart command printed by this
-   launcher. Check the three previous answers and the viewer restriction.
-   Send a second line in the newly created tab. Expect `New sample 5 reply 2`.
-5. Close the tabs and quit this test window. In the printed fixture,
-   check `calls.jsonl` for one `session/new`, four `session/prompt`
-   calls, no submissions to Locked and no idle cancellations.
-
-The installed Zed Gorynych build completed initialization and listed
-exactly the three selected rows with both scripted adapters. The fresh
-profiles stopped at the editor's trust prompt. A separate stdio check
-used those initialization and list requests, previously recorded Zed
-resume parameters and scripted create, send and close requests. It
-verified the four-tab sequence including restart. Rendering, input
-and tab switching in this pilot still need the manual steps above.
+   the dialog. Only Amber and Blue should allow typing. Check for the
+   lock and the viewing-only explanation in Locked.
+3. Send the same short line in Amber and Blue. Look for `Amber reply 2`
+   and `Blue reply 2` in the respective tabs. Use the thread panel's
+   **+** and select **Gorynych Test 207**. Send one line in the new
+   dialog and expect `New sample 5 reply 1`.
+4. Leave an unsent second line in that tab and switch to Locked. Keep
+   all four open. Run only the restart command printed by the launcher.
+   Check the viewer restriction and each tab's history. Back in the new
+   dialog, the draft should still be unsent. Send it once and check for
+   `New sample 5 reply 2`.
+5. Quit the test window and wait for the launcher to report shutdown.
+   [Check its fixture](#verify-a-completed-pilot) in mixed mode.
 
 ## Starting with no selected dialogs
 
@@ -117,21 +113,68 @@ Run the launcher with `--pilot empty --open`. The scripted adapter still
 has four existing conversations. The initial selection grants access to
 none of them.
 
-1. Choose **Stay in Restricted Mode**. Under **Gorynych Test 207**, check
-   that no existing dialog is listed.
-2. Create two dialogs with that test server. Submit the same short line in
-   each. Look for `New sample 5 reply 1` and `New sample 6 reply 1` in the
-   corresponding tabs.
+1. Identify the test workspace as above. Open the threads sidebar and
+   check that no existing dialog is listed. If the panel opens with Zed's
+   own agent, use **+** in its header and select **Gorynych Test 207**.
+2. Create two dialogs with that test server. Submit one sample line in
+   each. Try non-ASCII input in the first. Look for `New sample 5 reply 1`
+   and `New sample 6 reply 1` in the corresponding tabs.
 3. Restart the test service using its printed command while both tabs
-   remain open. Only those two dialogs should return. Send a second line
-   in each and check the matching `reply 2` responses.
-4. Close both tabs and quit the test window. The fixture should contain
-   two creations, four prompts and no cancellation. Message IDs repeat
-   across tabs. Check the session ID when comparing those entries.
+   remain open. Only those two dialogs should return. Send the same
+   second line in both. The message IDs will also match. Each tab
+   should show only its own `reply 2`.
+4. Quit the test window and [check the fixture](#verify-a-completed-pilot)
+   with `--empty`.
+
+## Verify a completed pilot
+
+Use the directory printed for the run. Pick the command matching its layout.
+
+```powershell
+python research/probes/windows/native_pilot.py --check "<mixed fixture directory>"
+python research/probes/windows/native_pilot.py --empty --check "<empty fixture directory>"
+```
+
+The [offline checker](../research/probes/windows/native_pilot_check.py)
+reads the scripted catalog, adapter calls, stored messages and service
+logs. It starts no service or editor. It requires two service processes
+on one test pipe, one ACP v2 adapter process, the expected openings, exactly
+four plain prompts and no cancellation. It compares every stored input
+and reply with its expected address, message ID, text and position.
+Extra requests to list sessions are allowed. The editor can disconnect
+without explicitly closing the tabs. The [quick bridge check](#quick-bridge-check)
+also runs this check after each automated scenario.
+
+A passing fixture establishes the adapter and service observations. Check
+the actual editor separately for rendering, input focus, unsent drafts
+and duplicate rows. The checker has no access to the editor's screen.
+
+## Interactive pilot observations
+
+Windows, Zed Gorynych 1.33.0-gorynych.2, service sources at `4e99e20e`.
+Two disposable editor profiles used the real stdio bridge and scripted
+ACP adapters. No model was called. The operator handled workspace trust.
+These results do not establish restricted-mode behavior.
+
+| Profile | Before service restart | After service restart |
+| --- | --- | --- |
+| Managed Release, Codex fixture | Two writers, one viewer and one creation. The fourth original row stayed hidden. | All four open dialogs returned. The viewer retained the lock and the created tab retained its unsent draft. One click sent it once. |
+| Native AOT, Claude fixture | No old threads. Two new dialogs, including a Cyrillic line entered from the keyboard. | Both histories returned. Identical second inputs received `input-2` on different roots. Each reply stayed in its own tab. |
+
+The editor sent eight prompts in total. The response preceded the
+user-message echo four times and followed it four times. Each input
+appeared once in its dialog. On the six returning tabs, all 16 historical
+messages matched the scripted source by address, role, ID, text and
+order. The bridge kept the reconnect replay markers internal. Captured
+history regions matched across restart, including the read-only notice
+and the unsent text in their respective tabs. In this build Zed used
+the first line as the provisional title of a new tab. The scripted agent
+returned its own title in `session/list` and sent no live title update.
+Compare session IDs when matching the two.
 
 ## Editor observations
 
-Windows, Zed Gorynych 1.33.0-gorynych.2. The test editor ran on a separate
+These earlier single-dialog checks used Zed Gorynych 1.33.0-gorynych.2 on a separate
 Windows desktop. Each observation paired the rendered window with JSON-RPC
 traffic at the editor boundary and the corresponding source. A second ACP v2
 client issued the scripted input on the same conversation with requests

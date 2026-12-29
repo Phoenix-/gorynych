@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 
 from native_gui import fixture_environment, prepare
+from native_pilot_check import check as check_fixture
 
 
 def require(condition, detail):
@@ -184,15 +185,26 @@ async def run(adapter, empty):
     targets = [roots[t] for t in (*existing, *created, *created) if t != "Locked"]
     require([p["sessionId"] for p in writes] == targets and all("idempotencyKey" not in p for p in writes),
             "Unexpected prompt routing or retry.")
+    check_fixture(home, empty)
     print(f"{adapter} passed with {len(roots)} tabs, one restart, {len(writes)} prompts and no cancels.")
 
 
 if __name__ == "__main__":
     profiles = ("claude-acp", "codex-acp")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--adapter", choices=profiles, help="Limit the check to one scripted profile.")
-    parser.add_argument("--empty", action="store_true", help="Start without selected dialogs and create two tabs.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", type=Path, metavar="FOLDER",
+                      help="Check a completed pilot fixture offline without starting any process.")
+    mode.add_argument("--adapter", choices=profiles, help="Limit the check to one scripted profile.")
+    parser.add_argument("--empty", action="store_true", help="Use the empty selection and two new tabs.")
     args = parser.parse_args()
+    if args.check is not None:
+        try:
+            check_fixture(args.check, args.empty)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise SystemExit(f"Pilot verification failed. {error}") from None
+        print("Verified one service restart, four addressed prompts, matching stored turns and no cancels.")
+        raise SystemExit(0)
     if os.name != "nt":
         raise SystemExit("This check uses Windows named pipes.")
     for name in (args.adapter,) if args.adapter else profiles:

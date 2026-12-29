@@ -80,6 +80,8 @@ def prepare(adapter, viewer, two_sessions=False, pilot=False, *, empty=False):
     if pilot:
         second, locked, outside = (str(uuid.uuid4()) for _ in range(3))
         write_pilot(home, root, second, locked, outside)
+        (workspace / "PILOT-207.txt").write_text(
+            "Gorynych Test 207. Test workspace only. Use sample text only.\n", encoding="utf-8")
     elif two_sessions:
         second = str(uuid.uuid4())
         write_two_sessions(home, root, second)
@@ -162,18 +164,21 @@ def main():
     env = fixture_environment(home)
     workspace = home / "workspace"
     titles = "'Amber report' and 'Blue report'" if args.two_sessions else "'same question'"
+    if args.pilot:
+        print(f"Test workspace: {workspace} (PILOT-207.txt).", flush=True)
     if args.pilot == "empty":
-        print("Stay in Restricted Mode. Create two tabs with Gorynych Test 207 and send the same line in each.",
-              flush=True)
+        print("Stay in Restricted Mode. Create two tabs with Gorynych Test 207 and send one line in each. "
+              "After restart send the same second line in both.", flush=True)
+    elif args.pilot:
+        print("Stay in Restricted Mode. Open Amber, Blue and Locked. Send the same line in Amber and Blue. "
+              "Create one Gorynych Test 207 tab. Send one line there before and one after restart.", flush=True)
     else:
-        if args.pilot:
-            titles = "'Amber', 'Blue' and 'Locked'"
-            print("Use only Gorynych Test 207. Try two identical lines in separate writers and create a tab.", flush=True)
         print(f"Stay in Restricted Mode. Open {titles} in the threads sidebar.", flush=True)
     if not args.viewer and not args.two_sessions and not args.pilot:
         print(f"Send one test line and choose Reject once. Background output follows in {args.background_seconds}s.",
               flush=True)
-    print(f'Optional restart in PowerShell: & "{service}" restart --pipe {pipe} --no-wait', flush=True)
+    restart = "Pilot restart" if args.pilot else "Optional restart"
+    print(f'{restart} in PowerShell: & "{service}" restart --pipe {pipe} --no-wait', flush=True)
     with subprocess.Popen([zed, "--user-data-dir", home / "zed", "--foreground", workspace],
                           cwd=workspace, env=env) as editor:
         while editor.poll() is None:
@@ -188,6 +193,10 @@ def main():
     # Use only the pipe created above, even if the editor never connected.
     subprocess.run([service, "shutdown", "--pipe", pipe], cwd=workspace, env=env, timeout=30, check=False)
     print(f"Fixture and local call log retained under {home}")
+    if args.pilot:
+        checker = Path(__file__).with_name("native_pilot.py")
+        layout = "--empty " if args.pilot == "empty" else ""
+        print(f'Check after the full exercise: python "{checker}" {layout}--check "{home}"')
 
 
 if __name__ == "__main__":
