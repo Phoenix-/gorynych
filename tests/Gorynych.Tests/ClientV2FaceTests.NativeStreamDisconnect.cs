@@ -7,6 +7,90 @@ namespace Gorynych.Tests;
 public sealed partial class ClientV2FaceTests
 {
     [TestMethod]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task NativeStreamingShowsSlowHistoryBeforeFillingAPageAndKeepsShortReplay(string name)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(name, existing: name, pilot: true, process: true, ring: 8);
+        await using var first = await lab.Connect(ct);
+        await using var second = await lab.Connect(ct);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lab.History = async () =>
+        {
+            await lab.Message("agent_message", "first", "slow history");
+            await release.Task.WaitAsync(ct);
+            await lab.Message("agent_message", "last", "next");
+        };
+        var opening = FollowLab.Open(first, ct);
+        try
+        {
+            await LinkHarness.Until(() => first.Rows.Any(r => (string?)r["messageId"] == "first"),
+                "progress without another adapter update", 5000).WaitAsync(ct);
+            Assert.IsFalse(opening.IsCompleted);
+            Assert.IsFalse(first.Rows.Any(r => (string?)r["sessionUpdate"] == "replay_complete"));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => first.Rpc.SendRequestAsync("session/prompt", Prompt("early"), ct));
+        }
+        finally { release.TrySetResult(); }
+        await opening;
+        await lab.Active(1, ct);
+        var (link, position) = lab.Ingress.Boundary();
+        Assert.IsNotNull(lab.Ingress.RetainedOpening(new(link, Session, position)));
+        await lab.State("running");
+        await LinkHarness.Until(() => lab.Feed.HasNativeWork, "busy root").WaitAsync(ct);
+        await FollowLab.Open(second, ct);
+        await lab.Active(2, ct);
+        await lab.State("idle");
+        Assert.AreEqual(1, lab.Resumes);
+        foreach (var reader in new[] { first, second })
+        {
+            CollectionAssert.AreEqual(new[] { "first", "last" },
+                reader.Rows.Where(r => r["messageId"] is not null).Select(r => (string)r["messageId"]!).ToArray());
+            Assert.AreEqual(1, reader.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete"));
+        }
+        Assert.IsEmpty(lab.Calls);
+        lab.NoJournal();
+    }
+
+    [TestMethod]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task NativeStreamingTimedPagesShareOnlyOneWindow(string name)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var ct = limit.Token;
+        await using var lab = new NativeSessionLab(name, existing: name, pilot: true, process: true, ring: 1024);
+        await using var first = await lab.Connect(ct);
+        await using var second = await lab.Connect(ct);
+        const int group = 90, count = 3 * group;
+        lab.History = async () =>
+        {
+            for (int i = 1; i <= count; i++)
+            {
+                await lab.Message("agent_message", $"answer-{i}", "same");
+                if (lab.Resumes == 1 && i % group == 0)
+                    await LinkHarness.Until(() => first.Rows.Count >= i, "next partial page", 5000).WaitAsync(ct);
+            }
+        };
+        await FollowLab.Open(first, ct);
+        await lab.Active(1, ct);
+        var (link, position) = lab.Ingress.Boundary();
+        Assert.IsNull(lab.Ingress.RetainedOpening(new(link, Session, position)));
+        await FollowLab.Open(second, ct);
+        await lab.Active(2, ct);
+        Assert.AreEqual(2, lab.Resumes);
+        foreach (var reader in new[] { first, second })
+        {
+            CollectionAssert.AreEqual(Enumerable.Range(1, count).Select(i => $"answer-{i}").ToArray(),
+                reader.Rows.Where(r => r["messageId"] is not null).Select(r => (string)r["messageId"]!).ToArray());
+            Assert.AreEqual(1, reader.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete"));
+        }
+        Assert.IsEmpty(lab.Calls);
+        lab.NoJournal();
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public void NativeStreamingOnlyAnOutstandingReadOnThisOpeningCanFenceTheWriter(bool replace)

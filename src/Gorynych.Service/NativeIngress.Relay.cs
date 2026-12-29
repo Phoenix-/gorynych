@@ -11,6 +11,7 @@ internal sealed partial class NativeIngress
     // The adapter reader hands off pages while the request is still in flight.
     // No disk, transcript-length counter, or lock held while waiting for space.
     internal sealed record RelayPage(List<NativeSessionUpdate> Rows, Cursor? End = null);
+    static readonly TimeSpan PartialPageInterval = TimeSpan.FromMilliseconds(250);
 
     internal sealed class Relay(string root, Guid id, CancellationToken owner, bool repeat)
     {
@@ -27,7 +28,17 @@ internal sealed partial class NativeIngress
             new BoundedChannelOptions(2) { SingleReader = true, AllowSynchronousContinuations = false });
         internal List<NativeSessionUpdate> Rows = [];
         internal long Bytes;
-        internal bool Paged;
+        // A time-based flush can split a short replay across pages.
+        // Eligibility for retake depends only on the bounded live window.
+        internal int RowsLeft = PageRows;
+        internal long BytesLeft = PageBytes;
+        internal bool CanRetake => !Repeat && RowsLeft > 0 && BytesLeft > 0;
+
+        internal void BeginPage()
+        {
+            Rows = [];
+            Bytes = 0;
+        }
 
         internal void Fail()
         {
@@ -122,9 +133,9 @@ internal sealed partial class NativeIngress
     // without asking the adapter. This optimization never gates admission.
     internal void RememberRelay(Relay relay, string answer)
     {
-        if (relay.Repeat || !FitsOpening(answer)) return;
+        if (!relay.CanRetake || !FitsOpening(answer)) return;
         lock (gate)
-            if (!relay.Failed && !relay.Paged && relay.Start is { } start && relay.End is { } end &&
+            if (!relay.Failed && relay.Start is { } start && relay.End is { } end &&
                 start.Position > position - retained.Count && follows.TryGetValue(start.Root, out var state))
                 state.Completed = new(start, end.Position, answer);
     }
@@ -155,13 +166,16 @@ internal sealed partial class NativeIngress
             relay.Rows.Add(update with { Update = row });
             // The final indivisible notification may take the page over
             // budget. The optional retake ring cannot limit a replay.
-            bool fits = relay.Rows.Count < PageRows && relay.Bytes < PageBytes && size <= maxBytes;
-            if (history && fits && !relay.Repeat && !relay.Paged) Append(update);
-            if (fits) return ValueTask.FromResult(history);
+            if (relay.CanRetake)
+            {
+                relay.RowsLeft--;
+                relay.BytesLeft = size > maxBytes ? 0 : relay.BytesLeft - size;
+                if (history && relay.CanRetake) Append(update);
+            }
+            if (relay.Rows.Count < PageRows && relay.Bytes < PageBytes && size <= maxBytes)
+                return ValueTask.FromResult(history);
             page = new(relay.Rows);
-            relay.Rows = [];
-            relay.Bytes = 0;
-            relay.Paged = true;
+            relay.BeginPage();
         }
         if (relay.Pages.Writer.TryWrite(page)) return ValueTask.FromResult(history);
         return WaitForSpaceAsync(relay, page, history);
@@ -183,6 +197,19 @@ internal sealed partial class NativeIngress
         return history;
     }
 
+    // A slow source may keep making progress without ever filling a
+    // page during a bridge handshake. Flush only for the waiting pull.
+    // The adapter and this timer exchange the list under the same lock.
+    void FlushPartial(Relay relay, long index)
+    {
+        lock (gate)
+        {
+            if (relay.Failed || relay.Released || relay.End is not null || !relay.Reading ||
+                relay.Page != index || relay.Rows.Count == 0 || !relay.Rows[^1].History) return;
+            if (relay.Pages.Writer.TryWrite(new(relay.Rows))) relay.BeginPage();
+        }
+    }
+
     internal async Task<RelayPage?> NextRelayPageAsync(string root, CancellationToken owner, Guid id, long index)
     {
         Relay relay;
@@ -195,7 +222,10 @@ internal sealed partial class NativeIngress
         }
         try
         {
-            var ready = await relay.Pages.Reader.WaitToReadAsync(owner);
+            var available = relay.Pages.Reader.WaitToReadAsync(owner);
+            using var flush = available.IsCompleted ? null :
+                new Timer(_ => FlushPartial(relay, index), null, PartialPageInterval, PartialPageInterval);
+            var ready = await available;
             lock (gate)
             {
                 if (relay.Failed || relay.Released || relay.Page != index || relay.Start is null) return null;

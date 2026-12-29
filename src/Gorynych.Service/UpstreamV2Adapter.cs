@@ -464,7 +464,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 if (follow && NativePermissions)
                 {
                     if (relay is null) Ingress!.RememberOpening(start, response.ToJsonString());
-                    else if (!relay.Paged && !relay.Repeat && relay.Start is { } origin)
+                    else if (relay.CanRetake && relay.Start is { } origin)
                     {
                         var saved = response.DeepClone();
                         saved["_meta"]![Hosts.NativeHostRead.Key]!["position"] = origin.Position;
