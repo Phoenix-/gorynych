@@ -187,13 +187,18 @@ public sealed partial class ClientV2FaceTests
                 Assert.AreEqual(2, (int?)response?["protocolVersion"]);
                 Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.CapPromptReceipt]);
                 Assert.IsNull(response?["_meta"]?[GorynychProtocol.MetaArchive]);
-                if (mode == PilotMode)
+                if (mode == PilotMode || mode == "new" && steeringIds && !bridge)
                 {
                     Assert.AreEqual(true, (bool?)response?["_meta"]?[GorynychProtocol.MetaSteering]?["supported"]);
                     Assert.AreEqual(true, (bool?)response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaSteeringEcho]);
                     Assert.AreEqual(steeringIds, (bool?)response?["_meta"]?[SteeringId] == true);
                 }
-                else Assert.IsNull(response?["_meta"]?[GorynychProtocol.MetaSteering]);
+                else
+                {
+                    Assert.IsNull(response?["_meta"]?[GorynychProtocol.MetaSteering]);
+                    Assert.IsNull(response?["_meta"]?[SteeringId]);
+                    Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaSteeringEcho]);
+                }
                 Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaArchive]);
                 return reader;
             }

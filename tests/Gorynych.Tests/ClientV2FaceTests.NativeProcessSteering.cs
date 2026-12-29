@@ -130,6 +130,49 @@ public sealed partial class ClientV2FaceTests
         }
     }
 
+    // The adapter and active turn support steering. Requesting the ID
+    // extension still cannot grant it through a bridge joining 'new', on
+    // 'new-keys' or on 'continue'. The creator in 'new' did not opt in.
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", "new")]
+    [DataRow("claude-acp", "new")]
+    [DataRow("codex-acp", "new-keys")]
+    [DataRow("claude-acp", "new-keys")]
+    [DataRow("codex-acp", "continue")]
+    [DataRow("claude-acp", "continue")]
+    public async Task NativeProcessPilotSteerCannotBorrowThePilotGrant(string name, string mode)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        File.WriteAllText(Path.Combine(sample.Home, "steering"), "chunk");
+        await lab.StartAsync(mode, ct);
+        await using (var user = await lab.ClientAsync(mode, false, ct, steeringIds: mode != "new"))
+        await using (var bridge = await lab.ClientAsync(mode, true, ct, steeringIds: true))
+        {
+            var root = mode == "continue" ? sample.First : await PilotNew(user, lab.Workspace, ct);
+            if (mode == "continue") await user.Resume(root, ct);
+            await lab.CheckHostAsync(user, 1, ct);
+            await LinkHarness.Until(() => user.Rows.Any(r => (string?)r["state"] == "idle"), "writable tab").WaitAsync(ct);
+            await bridge.Resume(root, ct);
+            File.WriteAllText(Path.Combine(sample.Home, "await-cancel"), root);
+            await PilotSend(user, root, ct);
+            await LinkHarness.Until(() => PilotRunning(user, root) && PilotRunning(bridge, root), "same running turn").WaitAsync(ct);
+            foreach (var reader in new[] { user, bridge })
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotInject(reader, root, ct));
+            Assert.IsEmpty(lab.Calls(GorynychProtocol.MethodSteering));
+            Assert.IsFalse(user.Rows.Any(TurnEnd));
+            await user.Rpc.SendNotificationAsync("session/cancel", new JsonObject { ["sessionId"] = root });
+            await Task.WhenAll(user.WaitForTurn(ct), bridge.WaitForTurn(ct));
+        }
+        await lab.StopAsync(false);
+        Assert.IsEmpty(lab.Calls(GorynychProtocol.MethodSteering));
+        Assert.HasCount(1, lab.Calls("session/prompt"));
+        Assert.HasCount(1, lab.Calls("session/cancel"));
+        lab.CheckDisk(PilotText, "untrusted");
+    }
+
     [TestMethod, DoNotParallelize]
     [DataRow("codex-acp", "child-only", true)]
     [DataRow("claude-acp", "conflicting-reply", true)]
@@ -236,17 +279,17 @@ public sealed partial class ClientV2FaceTests
         lab.CheckDisk(PilotText);
     }
 
-    static void SeedPagedPilot(PilotCase sample, string root)
+    static void SeedPagedPilot(PilotCase sample, string root, int rows = 520, string? body = null)
     {
         using var history = File.AppendText(Path.Combine(sample.Home, "pilot-events.jsonl"));
-        for (int i = 0; i < 520; i++)
+        for (int i = 0; i < rows; i++)
             history.WriteLine(new JsonObject
             {
                 ["sessionId"] = root,
                 ["update"] = new JsonObject
                 {
                     ["sessionUpdate"] = "agent_message", ["messageId"] = "earlier-" + i,
-                    ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "earlier " + i }),
+                    ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = body ?? "earlier " + i }),
                 },
             }.ToJsonString());
     }

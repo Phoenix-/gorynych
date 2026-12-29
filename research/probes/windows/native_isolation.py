@@ -66,6 +66,7 @@ TRANSPORT = {
     "NativeProcessPilotSteerSpansDiscardedPages": 2,
     "NativeProcessPilotSteerDoesNotReplayAfterServiceLoss": 4,
     "NativeProcessPilotSteerRestoresBothTabs": 4,
+    "NativeProcessPilotSteerCannotBorrowThePilotGrant": 6,
 }
 COORDINATION = {
     "NativeProcessMailboxSurvivesFreshRuntime": 6,

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json.Nodes;
 using Gorynych.Acp.Hosting;
 
@@ -14,12 +15,15 @@ public sealed partial class ClientV2FaceTests
     [DataRow("claude-acp", true)]
     public async Task NativeProcessPilotSteerRestoresBothTabs(string name, bool crash)
     {
-        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var slow = Environment.GetEnvironmentVariable("GORYNYCH_TEST_STREAM_RECONNECT_SLOW") == "1";
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(slow ? 3 : 2));
         var ct = limit.Token;
         var sample = new PilotCase();
         await using var lab = sample.Prepare(name);
         string[] tabs = [sample.First, sample.Second];
-        foreach (var tab in tabs) SeedPagedPilot(sample, tab);
+        var rows = slow ? 2048 : 520;
+        var bodies = tabs.ToDictionary(tab => tab, tab => slow ? new string(tab == sample.First ? 'a' : 'b', 1792) : null);
+        foreach (var tab in tabs) SeedPagedPilot(sample, tab, rows, bodies[tab]);
         File.WriteAllText(Path.Combine(sample.Home, "steering"), name == "codex-acp" ? "chunk" : "ack-first");
         var service = await lab.StartAsync(PilotMode, ct);
         await using (var user = await lab.ClientAsync(PilotMode, true, ct))
@@ -30,10 +34,38 @@ public sealed partial class ClientV2FaceTests
             await LinkHarness.Until(() => tabs.All(tab => Idles(tab) > 0), "both tabs ready").WaitAsync(ct);
             await lab.CheckHostAsync(user, 1, ct);
             var prior = tabs.ToDictionary(tab => tab, Idles);
+            // A slow editor can hold the second tab behind the first one
+            // for longer than a full handshake timeout. Count the delay
+            // only on the replacement connection.
+            long[] first = [-1, -1];
+            if (slow)
+            {
+                var timer = Stopwatch.StartNew();
+                var display = user.Rpc.NotificationHandler!;
+                int delayed = 0;
+                user.Rpc.NotificationHandler = async (method, p) =>
+                {
+                    if (method == "session/update" && p?["update"] is JsonObject row &&
+                        (string?)row["messageId"] is { } id && id.StartsWith("earlier-", StringComparison.Ordinal))
+                    {
+                        int side = Array.IndexOf(tabs, (string?)p["sessionId"]);
+                        if (side >= 0 && id == "earlier-0") first[side] = timer.ElapsedMilliseconds;
+                        if (delayed++ < 600) await Task.Delay(120, ct);
+                    }
+                    await display(method, p);
+                };
+            }
             if (crash) await lab.CrashServiceAsync();
             else await lab.StopAsync(restart: true);
-            await LinkHarness.Until(() => tabs.All(tab => Idles(tab) > prior[tab]),
-                "both tabs restored on the same connection", 25000).WaitAsync(ct);
+            await LinkHarness.Until(() => user.Rpc.Completion.IsCompleted || tabs.All(tab => Idles(tab) > prior[tab]),
+                "both tabs restored on the same connection", slow ? 150000 : 25000).WaitAsync(ct);
+            Assert.IsFalse(user.Rpc.Completion.IsCompleted, "The bridge disconnected during recovery.");
+            if (slow)
+            {
+                Console.WriteLine($"STEER restored tabs at {first[0]}/{first[1]} ms");
+                Assert.IsTrue(first.Min() >= 0 && first.Max() - first.Min() >= 60000,
+                    "The second tab did not queue behind a long replay.");
+            }
             var status = await user.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
             Assert.AreNotEqual(service, (int)status!["processId"]!);
             await lab.CheckHostAsync(user, 1, ct);
@@ -42,7 +74,15 @@ public sealed partial class ClientV2FaceTests
 
             foreach (var tab in tabs)
             {
-                Assert.AreEqual(2, user.Routed.Count(r => r.Address == tab && (string?)r.Update["messageId"] == "earlier-519"));
+                var history = user.Routed.Where(r => r.Address == tab &&
+                    ((string?)r.Update["messageId"])?.StartsWith("earlier-", StringComparison.Ordinal) == true).ToArray();
+                Assert.HasCount(rows * 2, history);
+                for (int i = 0; i < rows; i++)
+                {
+                    Assert.AreEqual("earlier-" + i, (string?)history[i].Update["messageId"]);
+                    Assert.AreEqual(bodies[tab] ?? "earlier " + i, (string?)history[i].Update["content"]?[0]?["text"]);
+                    Assert.IsTrue(JsonNode.DeepEquals(history[i].Update, history[i + rows].Update));
+                }
                 File.WriteAllText(Path.Combine(sample.Home, "await-cancel"), tab);
                 Assert.AreEqual("input-2", await PilotSend(user, tab, ct));
                 await LinkHarness.Until(() => PilotRunning(user, tab), "tab running").WaitAsync(ct);

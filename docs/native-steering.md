@@ -117,6 +117,13 @@ steer. A new host cannot recreate that permission by resuming history.
 In this case the reply wakes the idle sender through one ordinary prompt.
 The two services never share a queue database with their runtimes.
 
+The six `NativeProcessPilotSteerCannotBorrowThePilotGrant` cases hold
+a writable turn open on each adapter profile. Both clients try to
+steer it. On `new`, the creator did not negotiate IDs and the joining
+bridge requested them. On `continue` and `new-keys`, both requested IDs.
+Each trace has one prompt, one explicit cancel and no Steer at the
+adapter.
+
 ## Editor check
 
 Run in a Release checkout with the scripted adapter and service built.
@@ -140,8 +147,20 @@ records independently of what the editor displayed.
 [The recovery test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessSteeringRestore.cs)
 opens Amber and Blue with 520 additional messages per tab. Their old
 message IDs overlap. The bridge restores both selected writers after
-a graceful service restart or a crash. It receives the last historical
-message of each root again. Reopening sends no input.
+a graceful service restart or a crash. The test compares every seeded
+message and ID in each tab with its original replay. Reopening sends
+no input.
+
+Set `GORYNYCH_TEST_STREAM_RECONNECT_SLOW=1` for
+`NativeProcessPilotSteerRestoresBothTabs` to queue a second tab for
+longer than a minute. Each root then has 2,048 additional messages of
+1,792 bytes each, with different bodies on the two roots. The client
+slows down the first 600 updates after reconnection. While the first
+tab is making progress, both tabs share the recovery timeout on that
+bridge. Before this change all four cases timed out before either tab
+could accept an input. On the combined Windows Release build the second
+tab began replay 74.2 to 74.3 seconds after the first in all four cases.
+Each case recovered both histories before sending the two prompts.
 
 The same editor connection then starts both turns with identical text.
 Both adapters in this scripted test assign `input-2` within each root.
