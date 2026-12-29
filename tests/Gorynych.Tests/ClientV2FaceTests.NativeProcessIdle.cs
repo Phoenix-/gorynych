@@ -47,16 +47,7 @@ public sealed partial class ClientV2FaceTests
                 }
                 Assert.IsEmpty(lab.Calls("session/close"));
             }
-            var elapsed = System.Diagnostics.Stopwatch.StartNew();
-            var deadline = ConductorOptions.DefaultUnloadAfter;
-            await Task.Delay(deadline - TimeSpan.FromSeconds(5), ct);
-            Assert.IsEmpty(lab.Calls("session/close"));
-            await LinkHarness.Until(() => lab.Calls("session/close").Length != 0, "automatic session/close", 45000).WaitAsync(ct);
-            Console.WriteLine($"{name} unattended close observed at {elapsed.Elapsed.TotalSeconds:F2}s");
-            Assert.IsTrue(elapsed.Elapsed >= deadline - TimeSpan.FromSeconds(1));
-            var close = lab.Calls("session/close").Single();
-            Assert.AreEqual(root, (string?)close["params"]?["sessionId"]);
-            Assert.IsNull(close["params"]?["_meta"]);
+            await WaitForNativeIdleCloseAsync(lab, name, root, ct);
             await using (var reopened = await lab.ClientAsync(mode, false, ct))
             {
                 await reopened.Resume(root, ct);
@@ -76,6 +67,72 @@ public sealed partial class ClientV2FaceTests
                 CollectionAssert.AreEqual(expected, NativeMessages(reader.Rows));
                 Assert.AreEqual(1, reader.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete"));
             }
+        }
+    }
+
+    static async Task WaitForNativeIdleCloseAsync(ProcessLab lab, string name, string root, CancellationToken ct)
+    {
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        var deadline = ConductorOptions.DefaultUnloadAfter;
+        await Task.Delay(deadline - TimeSpan.FromSeconds(5), ct);
+        Assert.IsEmpty(lab.Calls("session/close"));
+        await LinkHarness.Until(() => lab.Calls("session/close").Length != 0, "automatic session/close", 45000).WaitAsync(ct);
+        Console.WriteLine($"{name} unattended close observed at {elapsed.Elapsed.TotalSeconds:F2}s");
+        Assert.IsTrue(elapsed.Elapsed >= deadline - TimeSpan.FromSeconds(1));
+        var close = lab.Calls("session/close").Single();
+        Assert.AreEqual(root, (string?)close["params"]?["sessionId"]);
+        Assert.IsNull(close["params"]?["_meta"]);
+    }
+
+    [TestMethod, DoNotParallelize]
+    public async Task NativeProcessIdleUnloadAtTheSharedHost()
+    {
+        if (Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_IDLE") != "1")
+            Assert.Inconclusive("Set GORYNYCH_TEST_NATIVE_IDLE=1 for the ten-minute process test.");
+        using var limit = new CancellationTokenSource(ConductorOptions.DefaultUnloadAfter + TimeSpan.FromMinutes(3));
+        var ct = limit.Token;
+        await Task.WhenAll(RunPair("codex-acp"), RunPair("claude-acp"));
+
+        async Task RunPair(string name)
+        {
+            var sample = new DiscoveryCase();
+            await using var lab = sample.Prepare(name);
+            sample.History(active: sample.First);
+            Console.WriteLine($"{name} {ReadMany} evidence={sample.Home}");
+            await lab.StartAsync(ReadMany, ct);
+            await using (var kept = await lab.ClientAsync(ReadMany, true, ct))
+            {
+                await using (var leaving = await lab.ClientAsync(ReadMany, false, ct))
+                {
+                    await Task.WhenAll(kept.Resume(sample.First, ct), leaving.Resume(sample.Second, ct));
+                    await lab.CheckHostAsync(kept, 1, ct);
+                    CheckDiscoveryReader(kept, sample, sample.First);
+                    CheckDiscoveryReader(leaving, sample, sample.Second);
+                    Assert.IsTrue(kept.Rows.Any(row => row["background"] is JsonArray { Count: 1 }));
+                }
+
+                // An update in the other tab advances the same ring. The idle
+                // tab can still close, even though its position is older.
+                var closed = WaitForNativeIdleCloseAsync(lab, name, sample.Second, ct);
+                File.WriteAllText(Path.Combine(sample.Home, "release-first"), "");
+                await LinkHarness.Until(() => kept.Rows.Any(r => r["background"] is JsonArray { Count: 0 }),
+                    "other terminal finished", 15000).WaitAsync(ct);
+                await closed;
+                await lab.CheckHostAsync(kept, 1, ct);
+                await using var joining = await lab.ClientAsync(ReadMany, false, ct);
+                await Task.WhenAll(joining.Resume(sample.First, ct), joining.Resume(sample.Second, ct));
+                CheckDiscoveryReader(joining, sample, sample.First);
+                CheckDiscoveryReader(joining, sample, sample.Second);
+                CheckDiscoveryReader(kept, sample, sample.First);
+            }
+            await lab.StopAsync(false);
+            var opens = lab.Calls("session/resume");
+            Assert.AreEqual(1, opens.Count(c => (string?)c["params"]?["sessionId"] == sample.First));
+            Assert.AreEqual(2, opens.Count(c => (string?)c["params"]?["sessionId"] == sample.Second));
+            Assert.HasCount(1, lab.Calls("session/close"));
+            Assert.IsEmpty(lab.Calls("session/cancel"));
+            Assert.IsEmpty(lab.Calls("session/prompt"));
+            lab.CheckDisk("shared question", sample.Answer(sample.First), sample.Answer(sample.Second));
         }
     }
 }

@@ -30,7 +30,6 @@ internal sealed class NativeMailboxClient(MailboxStore store, string agent, stri
         return claim;
     }
 
-    // Only the simple complete user_message supported by this fixture.
     // The response can arrive on either side of the update. A cold check
     // uses only the requested replay, never a later live suffix.
     internal bool Confirm(string letter, IEnumerable<(string Address, JsonObject Update)> rows, bool replay)
@@ -39,29 +38,7 @@ internal sealed class NativeMailboxClient(MailboxStore store, string agent, stri
             claim.Recipient != recipient || claim.Agent != agent ||
             (string?)entry["acpSubmission"]!["messageId"] is not { Length: > 0 } id)
             return false;
-        static string? Text(JsonNode? value) =>
-            value is JsonValue scalar && scalar.TryGetValue<string>(out var text) ? text : null;
-
-        var seen = false;
-        var complete = false;
-        foreach (var (address, update) in rows)
-        {
-            if (address != recipient) continue;
-            var kind = Text(update["sessionUpdate"]);
-            if (kind == "replay_complete")
-            {
-                if (!replay || complete) return false;
-                complete = true;
-                continue;
-            }
-            if (replay && complete || kind is not ("user_message" or "user_message_chunk") ||
-                Text(update["messageId"]) != id) continue;
-            if (seen || kind != "user_message" || update["content"] is not JsonArray { Count: 1 } content ||
-                content[0] is not JsonObject block || Text(block["type"]) != "text" ||
-                Text(block["text"]) != MailboxLetter.Format(entry))
-                return false;
-            seen = true;
-        }
-        return seen && (!replay || complete) && store.ConfirmAcpInsertionForTests(claim, id);
+        return NativeMailboxEvidence.Matches(rows, recipient, id, MailboxLetter.Format(entry), replay) &&
+            store.ConfirmAcpInsertionForTests(claim, id);
     }
 }

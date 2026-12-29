@@ -31,12 +31,17 @@ or service receipt participates in its decision.
   before or after that reply. A missing reply leaves the attempt uncertain
   even if a matching envelope appears in the transcript.
 * For this probe, successful delivery requires both the reply ID and the
-  corresponding `user_message` on this root. The fixture accepts one
-  complete text block. It checks the body only after matching the address,
-  entity type and ID. A cold check also requires the root replay marker
-  after the entry. An update from a child, a later live update or an
-  assistant message with the same ID cannot complete that check. The
-  stored observation says nothing about a model reading or acting on it.
+  corresponding user input on this root. The [matcher](../tests/Gorynych.Tests/NativeMailboxEvidence.cs)
+  accepts a single text block in a complete `user_message` or consecutive
+  nonempty text pieces in `user_message_chunk` frames, optionally preceded
+  by one empty header. It compares the exact envelope after matching the
+  address, entity type and ID. Interleaved updates for other entities are
+  ignored. A repeated header, replacement or additional text for this
+  input in the same snapshot fails the check. A cold check also requires
+  the root replay marker after the entry. An update from a child, a later
+  live update or an assistant message with the same ID cannot complete
+  that check. The stored observation says nothing about a model reading
+  or acting on it.
 * With the original writer stopped, an interrupted claim with no saved
   reply can be closed as uncertain. The mailbox writes that disposition
   and one failure notice together. Its legacy `delivered` flag closes a
