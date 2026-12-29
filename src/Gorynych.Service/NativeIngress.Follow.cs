@@ -50,6 +50,9 @@ internal sealed partial class NativeIngress
     {
         internal Opening? Pending = marker is null ? null : new(start, marker);
         internal Retake? Completed;
+        // A cancelled reader can leave its upstream resume in flight.
+        // Keep the write barrier on this opening until the ordered reply.
+        internal Relay? Refreshing;
         internal long Floor = start.Position;
     }
 
@@ -200,6 +203,8 @@ internal sealed partial class NativeIngress
         long floor = position - retained.Count;
         if (after.Connection != connection || string.IsNullOrWhiteSpace(after.Root) ||
             after.Position > position || after.Position < floor) return false;
+        if ((forInput || unchanged) && follows.GetValueOrDefault(after.Root)?.Refreshing is not null)
+            return false;
         if (after.Position == position) return true;
         foreach (var row in retained)
             if (++floor > after.Position && (unchanged || row.Json is null || forInput && row.RestrictsInput) &&

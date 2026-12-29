@@ -58,6 +58,15 @@ Opens of the same root serialize. Different roots can replay concurrently.
 A slow reader can apply backpressure to other traffic sharing the same
 ordered adapter connection.
 
+If a second client cancels partway through a new replay, the host keeps
+that replay out of the first client's live stream through the adapter's
+reply. The same opening rejects new input and idle close at the adapter
+writer until that reply arrives. The adapter can return a read-only
+restriction even after the second client has left. The host relays just
+that restriction as a current `session_info_update` to existing readers.
+A subsequent explicit `full` update allows input again for an otherwise
+authorized reader. Another root and a replacement opening are independent.
+
 There are still limits on lag. The host has a bounded live ring. A reader
 that cannot catch up with the live feed can lose its subscription at
 65,536 outstanding rows or 64 MiB of outstanding payload. The service

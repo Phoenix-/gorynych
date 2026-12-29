@@ -427,12 +427,13 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 // a successful but incomplete response into a complete opening.
                 bool marked = false;
                 var pending = await upstream.StartRequestWithResultObserverAsync(V2.AcpMethods.Agent.SessionResume,
-                    parameters, _ =>
+                    parameters, reply =>
                     {
                         marked = replay.IsCompletedSuccessfully;
                         if (relay is not null)
                         {
-                            Ingress!.EndRelay(relay, marked);
+                            Ingress!.EndRelay(relay, marked,
+                                reply is JsonObject answer ? Conductor.ReadOnlyOf(answer["_meta"]) : null);
                             marked &= !relay.Failed;
                             after = relay.End;
                         }

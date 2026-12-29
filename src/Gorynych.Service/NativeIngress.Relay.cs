@@ -79,16 +79,36 @@ internal sealed partial class NativeIngress
                     throw Conductor.NativeHistoryUnavailable();
                 follows[root] = new(new(connection, root, position), null);
             }
+            else
+            {
+                if (!follows.TryGetValue(root, out var state) || state.Refreshing is not null)
+                    throw Conductor.NativeHistoryUnavailable();
+                state.Refreshing = relay;
+            }
             relay.Start = new(connection, root, position);
             return relay;
         }
     }
 
-    internal void EndRelay(Relay relay, bool success)
+    internal void EndRelay(Relay relay, bool success, SessionFeed.ReadOnlyState? restriction = null)
     {
         lock (gate)
         {
             if (relays.GetValueOrDefault(relay.Root) != relay || relay.End is not null) return;
+            if (relay.Repeat && follows.GetValueOrDefault(relay.Root) is { } state && state.Refreshing == relay)
+            {
+                state.Refreshing = null;
+                // The answer belongs to the adapter session, even when
+                // the requesting client left or could not consume a page.
+                // Publish only its input restriction to existing readers.
+                // This also fences old cursors before any subsequent write.
+                if (restriction is not null)
+                {
+                    var meta = new JsonObject();
+                    Conductor.DescribeNativeViewer(meta, restriction);
+                    Append(new(relay.Root, null, new() { ["sessionUpdate"] = "session_info_update", ["_meta"] = meta }));
+                }
+            }
             if (!success || relay.Failed || relay.Owner.IsCancellationRequested || relay.Start is null ||
                 !follows.ContainsKey(relay.Root))
                 relay.Fail();
