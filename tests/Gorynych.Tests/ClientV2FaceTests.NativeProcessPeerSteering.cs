@@ -79,16 +79,25 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod, DoNotParallelize]
-    [DataRow("codex-acp", false)]
-    [DataRow("codex-acp", true)]
-    [DataRow("claude-acp", false)]
-    [DataRow("claude-acp", true)]
-    public async Task NativeProcessPeersSteerTwoExistingRoots(string name, bool replyBySteer)
+    [DataRow("codex-acp", false, false)]
+    [DataRow("codex-acp", true, false)]
+    [DataRow("claude-acp", false, false)]
+    [DataRow("claude-acp", true, false)]
+    [DataRow("codex-acp", true, true)]
+    [DataRow("claude-acp", true, true)]
+    public async Task NativeProcessPeersSteerTwoExistingRoots(string name, bool replyBySteer, bool paged)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var ct = limit.Token;
         var sample = new PilotCase();
         await using var lab = sample.Prepare(name);
+        if (paged)
+        {
+            SeedPagedPilot(sample, sample.First);
+            SeedPagedPilot(sample, sample.Second);
+            File.WriteAllLines(Path.Combine(sample.Home, "past-child"),
+                [sample.Second, name == "codex-acp" ? "unknown" : "idle"]);
+        }
         var db = MailDb();
         var box = new MailboxStore(db);
         var reports = new ReportStore(TestDirs.New(), sqliteDatabase: db);
@@ -133,8 +142,16 @@ public sealed partial class ClientV2FaceTests
             await incoming.CallAsync(false, sample.First, body, true, ct, denied: true);
             Assert.IsNull(coordinator.LetterId);
 
-            await PilotSend(editor, sample.Second, ct);
-            await LinkHarness.Until(() => PilotRunning(right, sample.Second), "target running").WaitAsync(ct);
+            // Once the replay prefix has left the service, late readers
+            // cannot join an active turn. Follow before submitting the prompt.
+            await using var ahead = await Watch(route);
+            if (paged)
+                Assert.IsTrue(editor.Routed.Any(row => row.Address == sample.Second + "-child" &&
+                    (string?)row.Update["messageId"] == "input-2"));
+            var original = await PilotSend(editor, sample.Second, ct);
+            await LinkHarness.Until(() => PilotRunning(right, sample.Second) &&
+                (ahead is null || ahead.Following(original) || ahead.Withdrawn), "target running").WaitAsync(ct);
+            if (paged) Assert.IsTrue(ahead!.Following(original), "An earlier child input is unrelated to the parent turn.");
             var offset = editor.Routed.Count;
             letter = (await outgoing.CallAsync(false, sample.Second, body, true, ct))!;
             Assert.AreEqual(letter, coordinator.LetterId);
@@ -142,25 +159,37 @@ public sealed partial class ClientV2FaceTests
             Assert.IsEmpty(lab.Calls(GorynychProtocol.MethodSteering));
             await outgoing.CallAsync(false, sample.Second, body, true, ct, denied: true);
             await incoming.CallAsync(true, letter, answer, replyBySteer, ct, denied: true);
-            var first = await coordinator.DeliverAsync(false, ct);
+            if (ahead is not null)
+            {
+                long seq = (long)box.Find(letter)!["sequence"]!;
+                Assert.IsFalse(ahead.Approve(letter, seq));
+                Assert.IsFalse(ahead.ApproveTurn(box, back, lab.Pipe, original, letter, seq));
+                Assert.IsFalse(ahead.ApproveTurn(box, route, lab.Pipe, "wrong", letter, seq));
+                Assert.IsFalse(ahead.ApproveTurn(box, route, "wrong", original, letter, seq));
+                Assert.IsNull(box.Find(letter)!["started"]);
+            }
+            var first = await coordinator.DeliverAsync(false, ct, ahead, paged ? original : null);
             Assert.AreEqual(letter, first.Id);
             await right.WaitForTurn(ct);
             await PilotWait(editor, sample.Second, "received " + Message(letter), ct);
             AssertEvidence(editor, offset, route, letter, replay: false);
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => coordinator.DeliverAsync(false, ct));
 
+            await using var returning = await Watch(back);
+            string? replyTurn = null;
             if (replyBySteer)
             {
                 File.WriteAllText(waiting, sample.First);
-                await PilotSend(editor, sample.First, ct);
-                await LinkHarness.Until(() => PilotRunning(left, sample.First), "sender running").WaitAsync(ct);
+                replyTurn = await PilotSend(editor, sample.First, ct);
+                await LinkHarness.Until(() => PilotRunning(left, sample.First) &&
+                    (returning is null || returning.Following(replyTurn)), "sender running").WaitAsync(ct);
             }
             offset = editor.Routed.Count;
             await incoming.CallAsync(true, Message(letter), answer, replyBySteer, ct, denied: true);
             reply = (await incoming.CallAsync(true, letter, answer, replyBySteer, ct))!;
             Assert.AreEqual(reply, coordinator.ReplyId);
             Assert.AreEqual(letter, (string?)box.Find(reply)!["replyTo"]);
-            Assert.AreEqual(reply, (await coordinator.DeliverAsync(true, ct)).Id);
+            Assert.AreEqual(reply, (await coordinator.DeliverAsync(true, ct, returning, paged ? replyTurn : null)).Id);
             await left.WaitForTurn(ct);
             await PilotWait(editor, sample.First, replyBySteer ? "received " + Message(reply) : "Amber reply 2", ct);
             AssertEvidence(editor, offset, back, reply, replay: false);
@@ -181,13 +210,19 @@ public sealed partial class ClientV2FaceTests
             await reader.Resume(sample.Second, ct);
             AssertEvidence(reader, 0, route, letter, replay: true);
             AssertEvidence(reader, 0, back, reply, replay: true);
+            await lab.CheckHostAsync(reader, 2, ct);
         }
         await lab.StopAsync(restart: false);
         Assert.HasCount(replyBySteer ? 2 : 1, lab.Calls(GorynychProtocol.MethodSteering));
         Assert.HasCount(2, lab.Calls("session/prompt"));
-        Assert.HasCount(4, lab.Calls("session/resume"));
+        // Two initial, two editor refetches, two idle observers and
+        // two cold reads. No extra resume while either turn is active.
+        Assert.HasCount(paged ? 8 : 4, lab.Calls("session/resume"));
         Assert.IsEmpty(lab.Calls("session/cancel"));
         lab.CheckDisk(body, answer, letter, reply);
+
+        async Task<NativeMailboxOpening?> Watch(NativeMailRoute target) => !paged ? null :
+            await NativeMailboxOpening.OpenAsync(box, target, target.Target.Machine, lab.Pipe, ct, steer: true, followNext: true);
 
         string Message(string id) => (string)box.Find(id)!["acpSubmission"]!["messageId"]!;
         void AssertEvidence(ProcessReader reader, int skip, NativeMailRoute path, string id, bool replay)

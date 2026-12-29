@@ -59,7 +59,21 @@ internal static partial class NativeProcessAgent
                     ["sessionUpdate"] = "user_message_chunk", ["messageId"] = id,
                     ["content"] = new JsonObject { ["type"] = "text", ["text"] = part },
                 });
-                if (scenario is "split" or "truncated" or "extra")
+                if (scenario is "paged" or "resume-running")
+                {
+                    Part(text[..2]);
+                    // Let two pages pass the original reader while its claim
+                    // is still in flight. Its first chunk leaves the window.
+                    for (int i = 0; i < 520; i++)
+                        message(new JsonObject
+                        {
+                            ["sessionUpdate"] = "agent_message", ["messageId"] = "middle-" + i,
+                            ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "middle " + i }),
+                        });
+                    await pause("hold-last");
+                    Part(text[2..]);
+                }
+                else if (scenario is "split" or "truncated" or "extra")
                 {
                     Part(text[..2]);
                     if (scenario == "split") await pause("hold-last");

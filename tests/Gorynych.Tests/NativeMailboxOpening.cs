@@ -49,7 +49,11 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
     readonly Lock gate = new();
     readonly List<(string Address, JsonObject Update)> evidence = [];
     readonly HashSet<string> previousIds = new(StringComparer.Ordinal);
-    readonly bool steer;
+    readonly HashSet<string> children = new(StringComparer.Ordinal), replayed = new(StringComparer.Ordinal);
+    readonly bool steer, followNext;
+    readonly string endpoint;
+    bool idleSeen;
+    string? startId;
     bool complete, ready, answered, invalid, withdrawn, consumed, dispatched;
     int evidenceBytes, liveStart;
     sealed record Permission(string Id, long Sequence, MailboxStore.AcpAssignment? Assignment,
@@ -61,25 +65,28 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
     }
     Permission? approval;
 
-    NativeMailboxOpening(MailboxStore store, NativeMailRoute route, Stream pipe, bool steer)
+    NativeMailboxOpening(MailboxStore store, NativeMailRoute route, Stream pipe, bool steer, bool followNext, string endpoint)
     {
         this.store = store;
         this.route = route;
         this.steer = steer;
+        this.followNext = followNext;
+        this.endpoint = endpoint;
         rpc = new JsonRpcConnection(pipe, pipe, "isolated mail reader");
         rpc.NotificationHandler = OnNotification;
         rpc.Start();
     }
 
     internal static async Task<NativeMailboxOpening> OpenAsync(MailboxStore store, NativeMailRoute route,
-        string machine, string pipe, CancellationToken ct, bool steer = false)
+        string machine, string pipe, CancellationToken ct, bool steer = false, bool followNext = false)
     {
+        if (followNext && !steer) throw new ArgumentException("Only an explicit Steer can target the next turn.");
         if (!route.LocalTo(machine) || !pipe.StartsWith("gyn207-", StringComparison.Ordinal) ||
             !Guid.TryParseExact(pipe[7..], "N", out _))
             throw new InvalidOperationException("Expected a local test endpoint.");
         var stream = await ServicePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(15), ct)
             ?? throw new IOException("Isolated endpoint unavailable.");
-        var reader = new NativeMailboxOpening(store, route, stream, steer);
+        var reader = new NativeMailboxOpening(store, route, stream, steer, followNext, pipe);
         try
         {
             await reader.ResumeAsync(ct);
@@ -121,7 +128,7 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
         {
             lock (gate)
             {
-                if (!complete || answer is not JsonObject result) invalid = true;
+                if (!complete || answer is not JsonObject result || !replayed.SetEquals(children)) invalid = true;
                 else if (Restricted(result) || steer && (bool?)result["_meta"]?[GorynychProtocol.MetaSessionSteering] != true)
                     withdrawn = true;
                 answered = true;
@@ -147,12 +154,47 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
                 Text(frame["sessionId"]) is not { Length: > 0 } address ||
                 Text(update["sessionUpdate"]) is not { } kind)
                 invalid = true;
-            else if (address != route.Target.Root)
-                withdrawn = true; // delivery into a tree is outside this experiment
-            else
-                Observe(update, kind);
+            else if (followNext && !answered && kind == "subagent_update") ObserveDeclaration(address, update);
+            else if (address == route.Target.Root) Observe(update, kind);
+            else if (followNext && !answered) ObserveChild(address, update, kind);
+            else withdrawn = true; // No grant survives a new child's activity.
         }
         return Task.CompletedTask;
+    }
+
+    // The pilot already validates the tree. Before the root is answered
+    // we check every address and marker independently. Existing children
+    // never contribute user IDs, text, permissions or root activity.
+    void ObserveDeclaration(string address, JsonObject update)
+    {
+        if (address != route.Target.Root && !children.Contains(address) ||
+            SubagentRouting.Announcement(update) is not { Length: > 0 } id ||
+            id == route.Sender.Root || id == route.Target.Root)
+        {
+            invalid = true;
+            return;
+        }
+        bool done = address == route.Target.Root ? complete : replayed.Contains(address);
+        if (!done) children.Add(id);
+        else if (!children.Contains(id) || update["state"] is JsonObject state && !QuietChild(state))
+            withdrawn = true;
+    }
+
+    static bool QuietChild(JsonObject update) =>
+        Text(update["state"]) is "idle" or "unknown" && update["background"] is null or JsonArray { Count: 0 };
+
+    void ObserveChild(string address, JsonObject update, string kind)
+    {
+        if (!children.Contains(address)) invalid = true;
+        else if (kind == "replay_complete")
+        {
+            if (!replayed.Add(address)) invalid = true;
+        }
+        else if (kind == "state_update")
+        {
+            if (!replayed.Contains(address) || !QuietChild(update)) withdrawn = true;
+        }
+        else if (replayed.Contains(address) && kind is not ("session_info_update" or "usage_update")) withdrawn = true;
     }
 
     void Observe(JsonObject update, string kind)
@@ -185,9 +227,24 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
         }
         if (kind == "state_update")
         {
-            ready = Text(update["state"]) == (steer ? "running" : "idle") &&
-                update["background"] is JsonArray { Count: 0 };
+            // A paged history needs an idle resume. This observer watches
+            // exactly one following turn and has no implicit permission to write.
+            var clear = update["background"] is JsonArray { Count: 0 };
+            if (followNext && !ready && startId is null && clear && Text(update["state"]) == "idle")
+            {
+                idleSeen = true;
+                return;
+            }
+            ready = Text(update["state"]) == (steer ? "running" : "idle") && clear &&
+                (!followNext || answered && idleSeen);
             if (!ready) withdrawn = true;
+        }
+        else if (followNext && !dispatched && kind is "user_message" or "user_message_chunk")
+        {
+            var id = Text(update["messageId"]);
+            if (!answered || !idleSeen || string.IsNullOrWhiteSpace(id) || previousIds.Contains(id) ||
+                startId is not null && (id != startId || kind == "user_message")) withdrawn = true;
+            else startId = id;
         }
         else if (kind == "session_info_update")
         {
@@ -210,7 +267,16 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
 
     // Policy can approve exactly this outstanding letter, once, on this
     // opening. Opening a writable user tab supplies no such authorization.
-    internal bool Approve(string id, long sequence) => ApproveHead(new(id, sequence, null));
+    internal bool Approve(string id, long sequence) => !followNext && ApproveHead(new(id, sequence, null));
+
+    internal bool Following(string input)
+    {
+        lock (gate) return followNext && Eligible && startId == input && !string.IsNullOrWhiteSpace(input);
+    }
+
+    internal bool ApproveTurn(MailboxStore mailbox, NativeMailRoute target, string pipe, string input, string id, long sequence) =>
+        store == mailbox && target == route && endpoint == pipe && Following(input) &&
+        ApproveHead(new(id, sequence, null));
 
     internal bool ApproveAssignment(MailboxStore.AcpAssignment task, long sequence) =>
         route.Sender.Participant == task.Parent && route.Target.Participant == task.Child &&

@@ -78,6 +78,24 @@ addressed replay can finish the claim. An attempted letter with no ID
 stays uncertain even if its text appears in history. Never send the
 letter a second time to discover whether the first attempt landed.
 
+After [streaming](native-streaming.md) has released the beginning of a
+long history, a new reader needs an idle replay from the adapter. A
+running turn must not be reloaded for a mail client. Instead the test
+supervisor can attach an observer while the recipient is idle. It must
+see the next foreground turn and a fresh user input. An explicit grant
+binds the letter to that exact input ID, address, store and connection.
+A competing input, cancellation or turn boundary ends the opportunity.
+A later turn requires fresh authorization, even on the same connection.
+
+That observer checks [subagent replay](https://agentclientprotocol.com/protocol/v2/subagents)
+by address. Each announced child needs its own replay marker. A quiet
+child can have an `idle` or `unknown` snapshot without listed work. Neither
+state establishes the root's readiness. Only the root's own idle state,
+new input ID and running turn can authorize the letter. A child can
+have an input with the same ID as the next root message. It neither
+consumes the ID in the root nor confirms delivery there. Later child
+activity revokes the observer's permission.
+
 The scripted cases cover two enrolled existing roots on one pilot host.
 They exercise a linked reply through both active Steer and idle delivery.
 Another case holds the recipient's `list_agents` tool call open until
@@ -133,3 +151,36 @@ Use a separate local build for the test.
 
 These tests exercise model calls on new sessions. Never aim them at an
 existing working conversation.
+
+## Live control on Windows
+
+A separate run used Codex ACP 2.17.0-gorynych.1 and a local build
+of Claude ACP 0.119.2-gorynych.2 with the negotiated input ID patch
+(`276c49c`). No installed package was replaced. These six disposable
+roots used the same user and workspace permissions as the adapters.
+The editor tests here used its stdio bridge command without a GUI.
+
+| Check | Input at the adapter | Evidence |
+| --- | --- | --- |
+| User to Codex | 1 prompt, 1 Steer | Both inputs before the first answer, then the requested code |
+| User to Claude Haiku | 1 prompt, 1 Steer | Partial answer, user correction, then the requested code |
+| Codex to Haiku | 2 prompts at the sender, 1 prompt and 1 Steer at the recipient | One reply referencing the letter woke the idle sender |
+| Haiku to Codex | Same counts in the reverse direction | Both agents returned the new code |
+
+For every root a replacement host handled one native resume for two
+readers, with no additional prompt, Steer or cancel. An independent
+[trace check](../research/probes/windows/native_steer_trace.py) compared
+the adapter calls, ACKs, exact user and assistant messages and IDs,
+paired MCP tool results and replay ordering. It rejected six altered
+copies of each user trace and eight of each pair. The runner prints
+the private directories for this offline check.
+
+```powershell
+python -B research/probes/windows/native_steer_trace.py $user --check-guards
+python -B research/probes/windows/native_steer_trace.py $sender $recipient --check-guards
+```
+
+This checks the two adapters on newly established connections. The
+existing-root test uses an explicit supervisor and scripted adapters.
+It does not install a peer server into an existing native conversation,
+reconnect an old tool lease or transfer authority from another profile.

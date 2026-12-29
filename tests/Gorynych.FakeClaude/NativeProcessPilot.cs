@@ -77,14 +77,30 @@ internal static partial class NativeProcessAgent
                     NewChild("after-child");
                     return;
                 case "session/resume" when selected is not null:
+                    var headers = new HashSet<string>(StringComparer.Ordinal);
                     foreach (var row in Messages())
                     {
-                        // A first chunk implicitly opens a live user message.
-                        // Replay requires an explicit header before its chunks.
-                        if ((string?)row["sessionUpdate"] == "user_message_chunk")
+                        // Replay requires one explicit header even if the
+                        // live user message opened implicitly with a chunk.
+                        var kind = (string?)row["sessionUpdate"];
+                        if (kind is "user_message" or "user_message_chunk" &&
+                            headers.Add((string)row["messageId"]!) && kind == "user_message_chunk")
                             emit(new JsonObject { ["sessionUpdate"] = "user_message", ["content"] = new JsonArray(),
                                 ["messageId"] = row["messageId"]!.DeepClone() }, root);
                         emit(row.DeepClone(), root);
+                    }
+                    var previous = Path.Combine(home, "past-child");
+                    if (File.Exists(previous) && File.ReadAllLines(previous) is [var owner, var childState] && owner == root)
+                    {
+                        // A completed child used the same ID as the next
+                        // user input in the parent. IDs are session-local.
+                        var child = root + "-child";
+                        emit(new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = child }, root);
+                        emit(new JsonObject { ["sessionUpdate"] = "user_message", ["messageId"] = "input-2",
+                            ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "earlier child input" }) }, child);
+                        emit(new JsonObject { ["sessionUpdate"] = "replay_complete" }, child);
+                        emit(new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = childState,
+                            ["background"] = new JsonArray() }, child);
                     }
                     var announced = Path.Combine(home, "announce-child");
                     if (File.Exists(announced))
@@ -96,7 +112,12 @@ internal static partial class NativeProcessAgent
                         emit(new JsonObject { ["sessionUpdate"] = "replay_complete" }, child);
                     }
                     emit(new JsonObject { ["sessionUpdate"] = "replay_complete" }, root);
-                    State("idle");
+                    if (Scenario == "resume-running" && !Messages().Any(r => (string?)r["messageId"] == "middle-0"))
+                    {
+                        awaiting.Add(root!);
+                        State("running");
+                    }
+                    else State("idle");
                     reply([]);
                     return;
                 case "session/prompt" when selected is not null:
@@ -151,7 +172,10 @@ internal static partial class NativeProcessAgent
                     else Finish();
                     return;
                 case "_session/steering" when selected is not null && Scenario is not null:
-                    await SteerAsync(root!, parameters, reply, Message, State, pause);
+                    if (Scenario == "child-only")
+                        await SteerAsync(root!, parameters, reply, row => emit(row, root + "-child"), State, pause);
+                    else
+                        await SteerAsync(root!, parameters, reply, Message, State, pause);
                     return;
                 case "session/cancel":
                     if (awaiting.Remove(root!)) State("idle", "cancelled");

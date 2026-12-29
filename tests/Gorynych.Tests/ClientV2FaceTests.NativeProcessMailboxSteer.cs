@@ -35,6 +35,7 @@ public sealed partial class ClientV2FaceTests
         {
             await user.Resume(sample.First, ct);
             await user.Resume(sample.Second, ct);
+            await lab.CheckHostAsync(user, 1, ct);
             await using var idle = await Open(store, true);
             await using var plain = await Open(store, false);
             Assert.IsFalse(idle.Approve(id, seq));
@@ -78,6 +79,10 @@ public sealed partial class ClientV2FaceTests
         await lab.StartAsync(PilotMode, ct);
         await using (var reader = await Open(cold, false))
         {
+            // Remember the replacement slot. StopAsync must wait for the
+            // host's final log write before CheckDisk reads all files.
+            await using var status = await lab.ClientAsync(PilotMode, false, ct);
+            await lab.CheckHostAsync(status, 2, ct);
             Assert.IsFalse(reader.Approve(id, seq));
             if (scenario != "chunk") Assert.AreEqual(delivered, reader.Confirm(id));
             Assert.IsNull(await reader.SubmitHeadAsync(ct));
@@ -93,6 +98,59 @@ public sealed partial class ClientV2FaceTests
 
         Task<NativeMailboxOpening> Open(MailboxStore mailbox, bool steer) =>
             NativeMailboxOpening.OpenAsync(mailbox, route, MailMachine, lab.Pipe, ct, steer);
+    }
+
+    // A prior observer follows just one turn. The same text and the
+    // same writable root on the same connection never renew that grant.
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", true)]
+    [DataRow("claude-acp", false)]
+    public async Task NativeProcessMailboxSteerObserverRetiresWithTheTurn(string name, bool competingSteer)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        var root = sample.First;
+        SeedPagedPilot(sample, root);
+        var db = MailDb();
+        var box = new MailboxStore(db);
+        var route = new NativeMailRoute(MailTo(name, sample.Second), MailTo(name, root));
+        File.WriteAllText(Path.Combine(sample.Home, "await-cancel"), root);
+        File.WriteAllText(Path.Combine(sample.Home, "steering"), "chunk");
+        await lab.StartAsync(PilotMode, ct);
+        const string id = "turn-bound";
+        await using (var user = await lab.ClientAsync(PilotMode, true, ct))
+        {
+            await user.Resume(root, ct);
+            await lab.CheckHostAsync(user, 1, ct);
+            await using var follower = await NativeMailboxOpening.OpenAsync(box, route, MailMachine, lab.Pipe,
+                ct, steer: true, followNext: true);
+            var first = await PilotSend(user, root, ct);
+            await LinkHarness.Until(() => follower.Following(first), "first turn").WaitAsync(ct);
+            var letter = route.Accept(box, id, "hold until approved", steer: true);
+            long seq = (long)letter["sequence"]!;
+            Assert.IsTrue(follower.ApproveTurn(box, route, lab.Pipe, first, id, seq));
+            if (competingSteer)
+                Assert.AreEqual("injected", (string?)(await PilotInject(user, root, ct))?["outcome"]);
+            else
+                await user.Rpc.SendNotificationAsync("session/cancel", new JsonObject { ["sessionId"] = root });
+            await user.WaitForTurn(ct);
+            await LinkHarness.Until(() => follower.Withdrawn, "old observer withdrawn").WaitAsync(ct);
+            var second = await PilotSend(user, root, ct);
+            Assert.AreNotEqual(first, second);
+            Assert.IsFalse(follower.Following(second));
+            Assert.IsFalse(follower.ApproveTurn(box, route, lab.Pipe, second, id, seq));
+            Assert.IsNull(await follower.SubmitHeadAsync(ct));
+            await user.Rpc.SendNotificationAsync("session/cancel", new JsonObject { ["sessionId"] = root });
+            await LinkHarness.Until(() => user.Rows.Count(TurnEnd) == 2, "second turn finished").WaitAsync(ct);
+        }
+        await lab.StopAsync(false);
+        Assert.IsNull(new MailboxStore(db).Find(id)!["started"]);
+        Assert.HasCount(2, lab.Calls("session/prompt"));
+        Assert.HasCount(competingSteer ? 1 : 0, lab.Calls(GorynychProtocol.MethodSteering));
+        Assert.HasCount(competingSteer ? 1 : 2, lab.Calls("session/cancel"));
+        lab.CheckDisk(id, PilotText);
     }
 
     [TestMethod, DoNotParallelize]

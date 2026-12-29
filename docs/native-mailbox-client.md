@@ -80,9 +80,9 @@ and a missing-library failure in the runtime copy. Both test phases use
 the second copy. The queue retains its own SQLite library. The probe
 selects scripted inputs only and leaves the two TRX reports and smoke logs
 in the printed directory. The transport phase covers 31 discovery checks
-and 90 [pilot checks](native-pilot.md) on one hosted adapter at a time,
-including 20 [checks for steering](native-steering.md).
-The queue phase has 100 cases. The original 26 cover delivery, interruption
+and 93 [pilot checks](native-pilot.md) on one hosted adapter at a time,
+including 23 [checks for steering](native-steering.md).
+The queue phase has 104 cases. The original 26 cover delivery, interruption
 and the [round trip between two services](native-mailbox-input.md#a-question-and-a-reply-across-two-runtimes).
 Another 44 exercise authorization after restart, competing input,
 [mail to created tabs](native-mailbox-recovery.md#mail-to-a-created-tab),
@@ -96,7 +96,7 @@ a delegation, early tool calls, lost receipts, a change to the command
 list and loss of either creator before and during dispatch. Two further
 [editor bridge cases](native-peer-editor.md) attach to both sides of the
 delegation and replay it again after replacing the services and hosts.
-Eighteen [steered mail cases](native-steering.md#steered-mail) check
+Twenty-two [steered mail cases](native-steering.md#steered-mail) check
 the opening and dispatch, interruption, two existing roots and an open
 tool call on a newly created pair.
 

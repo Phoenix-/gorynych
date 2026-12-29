@@ -252,7 +252,8 @@ internal sealed partial class NativePeerCoordinator : IAsyncDisposable
         };
     }
 
-    internal async Task<MailboxStore.AcpClaim> DeliverAsync(bool notice, CancellationToken ct)
+    internal async Task<MailboxStore.AcpClaim> DeliverAsync(bool notice, CancellationToken ct,
+        NativeMailboxOpening? following = null, string? startedBy = null)
     {
         NativeMailRoute route;
         JsonObject row;
@@ -277,10 +278,15 @@ internal sealed partial class NativePeerCoordinator : IAsyncDisposable
         }
         try
         {
-            await using var opening = await NativeMailboxOpening.OpenAsync(box, route, route.Target.Machine,
-                notice ? parent.Pipe : child.Pipe, ct, steer);
+            if ((following is null) != (startedBy is null) || following is not null && !steer) throw Denied();
+            var pipe = notice ? parent.Pipe : child.Pipe;
+            await using var fresh = following is null
+                ? await NativeMailboxOpening.OpenAsync(box, route, route.Target.Machine, pipe, ct, steer) : null;
+            var opening = following ?? fresh!;
             var sequence = (long)row["sequence"]!;
-            var authorized = conversation is not null ? opening.Approve((string)row["id"]!, sequence) :
+            var authorized = following is not null
+                ? following.ApproveTurn(box, route, pipe, startedBy!, (string)row["id"]!, sequence) :
+                conversation is not null ? opening.Approve((string)row["id"]!, sequence) :
                 notice ? opening.ApproveNotice(worker!, report!, sequence) :
                 opening.ApproveAssignment(worker!.Current(assignment!), sequence);
             if (!authorized) throw Denied();

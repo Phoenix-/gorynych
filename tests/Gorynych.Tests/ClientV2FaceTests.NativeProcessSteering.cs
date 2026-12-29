@@ -129,6 +129,7 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", "child-only", true)]
     [DataRow("claude-acp", "conflicting-reply", true)]
     [DataRow("codex-acp", "wrong-text", true)]
     [DataRow("claude-acp", "truncated", false)]
@@ -147,6 +148,7 @@ public sealed partial class ClientV2FaceTests
         var sample = new PilotCase();
         await using var lab = sample.Prepare(name);
         var root = sample.First;
+        if (scenario == "child-only") File.WriteAllLines(Path.Combine(sample.Home, "past-child"), [root, "unknown"]);
         File.WriteAllText(Path.Combine(sample.Home, "steering"), scenario);
         File.WriteAllText(Path.Combine(sample.Home, "await-cancel"), root);
         await lab.StartAsync(PilotMode, ct);
@@ -167,6 +169,9 @@ public sealed partial class ClientV2FaceTests
             else
             {
                 var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotInject(user, root, ct));
+                if (scenario == "child-only")
+                    await LinkHarness.Until(() => user.Routed.Any(row => row.Address == root + "-child" &&
+                        Guid.TryParse((string?)row.Update["messageId"], out _)), "actual input only on child").WaitAsync(ct);
                 if (scenario == "unidentified")
                 {
                     Assert.AreEqual("notSupported", (string?)error.ErrorData?[GorynychProtocol.MetaSteerRefused]);
@@ -224,6 +229,74 @@ public sealed partial class ClientV2FaceTests
         Assert.HasCount(1, lab.Calls(GorynychProtocol.MethodSteering));
         Assert.HasCount(1, lab.Calls("session/prompt"));
         lab.CheckDisk(PilotText);
+    }
+
+    static void SeedPagedPilot(PilotCase sample, string root)
+    {
+        using var history = File.AppendText(Path.Combine(sample.Home, "pilot-events.jsonl"));
+        for (int i = 0; i < 520; i++)
+            history.WriteLine(new JsonObject
+            {
+                ["sessionId"] = root,
+                ["update"] = new JsonObject
+                {
+                    ["sessionUpdate"] = "agent_message", ["messageId"] = "earlier-" + i,
+                    ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = "earlier " + i }),
+                },
+            }.ToJsonString());
+    }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("claude-acp", true, false)]
+    [DataRow("codex-acp", false, true)]
+    public async Task NativeProcessPilotSteerSpansDiscardedPages(string name, bool bridge, bool resumed)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        string Marker(string path) => Path.Combine(sample.Home, path);
+        var root = sample.First;
+        SeedPagedPilot(sample, root);
+        File.WriteAllText(Marker("steering"), resumed ? "resume-running" : "paged");
+        File.WriteAllText(Marker("await-cancel"), root);
+        File.WriteAllText(Marker("hold-last"), "");
+        await lab.StartAsync(PilotMode, ct);
+        await using (var user = await lab.ClientAsync(PilotMode, bridge, ct, steeringIds: true))
+        await using (var joining = await lab.ClientAsync(PilotMode, !bridge, ct))
+        {
+            await user.Resume(root, ct);
+            if (!resumed) await PilotSend(user, root, ct);
+            await LinkHarness.Until(() => PilotRunning(user, root), "a steerable turn").WaitAsync(ct);
+            var attempt = PilotInject(user, root, ct);
+            try
+            {
+                await PilotWait(user, root, "middle 519", ct);
+                Assert.IsFalse(attempt.IsCompleted);
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => joining.Resume(root, ct));
+                Assert.HasCount(1, lab.Calls("session/resume"));
+            }
+            finally { File.WriteAllText(Marker("release"), ""); }
+            var answer = await attempt;
+            var id = (string)answer!["_meta"]![SteeringId]!;
+            await PilotWait(user, root, "received " + id, ct);
+            await user.WaitForTurn(ct);
+            await joining.Resume(root, ct);
+            foreach (var reader in new[] { user, joining })
+            {
+                var messages = NativeMessages(reader.Rows);
+                Assert.HasCount(520, messages.Where(m => m.Id.StartsWith("earlier-", StringComparison.Ordinal)));
+                Assert.HasCount(520, messages.Where(m => m.Id.StartsWith("middle-", StringComparison.Ordinal)));
+                Assert.AreEqual(("user_message", id, PilotText), messages.Single(m => m.Id == id));
+                Assert.AreEqual("received " + id, messages.Last().Text);
+            }
+        }
+        await lab.StopAsync(false);
+        Assert.HasCount(2, lab.Calls("session/resume"));
+        Assert.HasCount(resumed ? 0 : 1, lab.Calls("session/prompt"));
+        Assert.HasCount(1, lab.Calls(GorynychProtocol.MethodSteering));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+        lab.CheckDisk(PilotText, "middle 519");
     }
 
     [TestMethod, DoNotParallelize]

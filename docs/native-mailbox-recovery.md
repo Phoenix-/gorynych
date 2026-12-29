@@ -26,8 +26,10 @@ A read-only opening can check an existing response. A fresh send additionally
 requires an idle state with an empty background list, a writable opening
 and an explicit decision for the exact unstarted head and its sequence.
 Another input, work, a restriction or a connection change invalidates that
-decision. A subsequent idle update cannot restore it. This probe declines to
-write into trees and bounds its user evidence to 8,192 frames and 8 MiB.
+decision. A subsequent idle update cannot restore it. This idle delivery
+probe declines to write into trees and bounds its user evidence to 8,192
+frames and 8 MiB. A separate [observer for the next turn](native-steering.md#steered-mail)
+can follow the root after a completed replay of its children.
 
 A single direct writer checks the permission again under the RPC write
 gate, commits the claim, then checks again before writing. There is no

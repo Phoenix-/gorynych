@@ -57,8 +57,9 @@ TRANSPORT = {
     "NativeProcessPilotNeedsTheCreatorsSuccessfulAnswer": 2,
     "NativeProcessPilotDoesNotPublishAnUnusableCreation": 2,
     "NativeProcessPilotSteerJoinsOnlyThisTurn": 4,
-    "NativeProcessPilotSteerNeverInfersAnInsertion": 11,
+    "NativeProcessPilotSteerNeverInfersAnInsertion": 12,
     "NativeProcessPilotSteerWaitsForEveryTextChunk": 1,
+    "NativeProcessPilotSteerSpansDiscardedPages": 2,
     "NativeProcessPilotSteerDoesNotReplayAfterServiceLoss": 4,
 }
 COORDINATION = {
@@ -81,7 +82,8 @@ COORDINATION = {
     "NativeProcessPeersRecheckEachCreatorAtDispatch": 4,
     "NativeProcessMailboxSteerRequiresAnActiveTarget": 6,
     "NativeProcessMailboxSteerNeverGuessesAfterInterruption": 6,
-    "NativeProcessPeersSteerTwoExistingRoots": 4,
+    "NativeProcessMailboxSteerObserverRetiresWithTheTurn": 2,
+    "NativeProcessPeersSteerTwoExistingRoots": 6,
     "NativeProcessPeersSteerDuringAnOpenTool": 2,
 }
 
