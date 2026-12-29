@@ -60,6 +60,13 @@ COORDINATION = {
     "NativeProcessMailboxLosesOnlyTheWriter": 12,
     "NativeProcessCoordinationInputAndBridgeStaySeparate": 4,
     "NativeProcessMailboxRoutesAReplyAcrossRuntimes": 4,
+    "NativeProcessMailboxReopensOnlyAnUnstartedHead": 4,
+    "NativeProcessMailboxRejectsRelocationAndReaderRights": 2,
+    "NativeProcessMailboxChecksTheLastWriteBoundary": 6,
+    "NativeProcessMailboxRequiresFreshAuthorityAfterBusyOrStaleStore": 2,
+    "NativeProcessDelegationReturnsOneReportAcrossRestart": 2,
+    "NativeProcessDelegationRechecksParentCancellation": 4,
+    "NativeProcessDelegationRestartsWithoutReissuingAnAttempt": 10,
 }
 
 
