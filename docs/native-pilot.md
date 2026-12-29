@@ -4,6 +4,8 @@ This profile combines [multi-session discovery](native-multi-session.md)
 and [plain text submission](native-process-integration.md) on one hosted
 ACP v2 connection. It is an experiment with a dedicated pipe, directory
 and adapter. The ordinary service and the peer tools are outside this run.
+See the [daily pilot TODO](native-pilot-todo.md) for the switch to two
+existing sessions and the deferred migration work.
 
 ## Access
 
