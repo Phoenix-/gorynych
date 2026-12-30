@@ -93,6 +93,9 @@ internal static partial class NativeProcessAgent
                         },
                         ["content"] = chunk ? parameters["prompt"]![0]!.DeepClone() : parameters["prompt"]!.DeepClone(),
                     });
+                // The correction is already visible. A service restart here
+                // must leave this turn running on its original host.
+                if (scenario == "ack-first") await pause("hold-steered-turn");
                 message(new JsonObject
                 {
                     ["sessionUpdate"] = "agent_message", ["messageId"] = "answer-" + id,

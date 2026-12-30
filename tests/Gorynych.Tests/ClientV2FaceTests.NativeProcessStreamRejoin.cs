@@ -171,8 +171,17 @@ public sealed partial class ClientV2FaceTests
                 if (crash) await lab.CrashServiceAsync();
                 else await lab.StopAsync(restart: true);
                 await lab.CheckHostAsync(bridge, 1, ct);
+                // The stdio connection itself survived. Its editor needs an
+                // explicit activity change when just this tab lost its feed.
+                var lost = bridge.Routed.Where(r => r.Address == root).Select(r => r.Update).ToArray();
+                var last = lost.Last(row => (string?)row["sessionUpdate"] == "state_update");
+                Assert.AreEqual("unknown", (string?)last["state"]);
+                Assert.IsFalse(last.ContainsKey("stopReason") || last.ContainsKey("background"));
+                var info = lost.Last(row => (string?)row["sessionUpdate"] == "session_info_update");
+                Assert.AreEqual("read-only", (string?)info["_meta"]?[GorynychProtocol.MetaInteractivity]);
+                StringAssert.Contains((string?)info["_meta"]?[GorynychProtocol.MetaInteractivityReason] ?? "", "… → Reload Agent");
                 await using var viewer = await lab.ClientAsync(PilotMode, false, ct);
-                Assert.AreEqual(1, await Turns(viewer));
+                Assert.AreEqual(1, await NativeHostTurns(viewer, ct));
                 await Assert.ThrowsExactlyAsync<JsonRpcException>(() => viewer.Resume(root, ct)
                     .WaitAsync(TimeSpan.FromSeconds(10), ct));
                 await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(viewer, root, ct)
@@ -186,7 +195,7 @@ public sealed partial class ClientV2FaceTests
             await using var direct = await lab.ClientAsync(PilotMode, false, ct);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(20));
-            while (await Turns(direct) != 0) await Task.Delay(50, timeout.Token);
+            while (await NativeHostTurns(direct, timeout.Token) != 0) await Task.Delay(50, timeout.Token);
             // The old pipe has reconnected, but its rejected subscription
             // still gives no right to send, even after the host became idle.
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(bridge, root, ct));
@@ -211,12 +220,12 @@ public sealed partial class ClientV2FaceTests
         Assert.HasCount(2, lab.Calls("session/resume"));
         Assert.HasCount(2, lab.Calls("session/prompt"));
         Assert.IsEmpty(lab.Calls("session/cancel"));
+    }
 
-        async Task<int> Turns(ProcessReader reader)
-        {
-            var status = await reader.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
-            return (int)status!["agents"]![0]!["hosts"]![0]!["turns"]!;
-        }
+    static async Task<int> NativeHostTurns(ProcessReader reader, CancellationToken ct)
+    {
+        var status = await reader.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+        return (int)status!["agents"]![0]!["hosts"]![0]!["turns"]!;
     }
 
     const int LongOpeningRows = 640;

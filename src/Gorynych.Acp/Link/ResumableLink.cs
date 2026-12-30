@@ -31,6 +31,10 @@ public sealed class ResumableLinkOptions
     /// replays that share a single reconnecting connection.</summary>
     public bool CountV2ReplayProgress { get; init; }
 
+    /// <summary>When set, show this read-only reason and unknown activity
+    /// to the v2 client if its internal resume is refused.</summary>
+    public string? V2ResumeLossReason { get; init; }
+
     public TimeProvider Time { get; init; } = TimeProvider.System;
 }
 
@@ -999,6 +1003,26 @@ public sealed class ResumableLink
         }
     }
 
+    // The automatic resume has no caller in the editor. Its last "running"
+    // indicator is stale. Omit stopReason and background because we lost
+    // observation of this tab and the host may still be working.
+    async Task ReportV2ResumeLossAsync(string sessionId, string reason)
+    {
+        Task Send(JsonObject update) => ToClientAsync(Notification(AcpMethods.Client.SessionUpdate,
+            new JsonObject { ["sessionId"] = sessionId, ["update"] = update }));
+
+        await Send(new JsonObject
+        {
+            ["sessionUpdate"] = "session_info_update",
+            ["_meta"] = new JsonObject
+            {
+                [GorynychProtocol.MetaInteractivity] = GorynychProtocol.InteractivityReadOnly,
+                [GorynychProtocol.MetaInteractivityReason] = reason,
+            },
+        });
+        await Send(new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "unknown" });
+    }
+
     async Task ResumeV2Async(Connection connection, string sessionId, JsonObject open)
     {
         open["sessionId"] = sessionId;
@@ -1017,6 +1041,8 @@ public sealed class ResumableLink
         {
             Log($"session {sessionId} could not be resumed: {e.Message}");
             lock (state) UntrackSession(sessionId);
+            if (options.V2ResumeLossReason is { } reason)
+                await ReportV2ResumeLossAsync(sessionId, reason);
             await WithdrawStaleQuestionsAsync(sessionId);
         }
         finally

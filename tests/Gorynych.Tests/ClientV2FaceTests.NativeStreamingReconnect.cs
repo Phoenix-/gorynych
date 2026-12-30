@@ -28,7 +28,7 @@ public sealed partial class ClientV2FaceTests
                 if (message.StartsWith("connected again; 1 session", StringComparison.Ordinal)) restored.TrySetResult();
             },
         });
-        Assert.IsTrue(AcpBridge.LinkOptions(lab.Name, streamReplay: true).CountV2ReplayProgress);
+        Assert.IsTrue(AcpBridge.LinkOptions(lab.Name, nativePilot: true).CountV2ReplayProgress);
         Assert.IsFalse(AcpBridge.LinkOptions(lab.Name).CountV2ReplayProgress);
         await client.Zed.SendRequestAsync("initialize", JsonNode.Parse(
             """{"protocolVersion":2,"info":{"name":"stream-reader","version":"1"}}"""), ct);
@@ -85,6 +85,98 @@ public sealed partial class ClientV2FaceTests
         {
             start.TrySetResult();
             finish.TrySetResult();
+        }
+    }
+
+    // One rejected internal resume does not end the editor connection.
+    // The error for an explicit open has its own caller.
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task NativeStreamingResumeLossTargetsOnlyTheMissingPilotTab(bool pilot)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        var editor = new DuplexLink();
+        var original = new DuplexLink();
+        var returning = new DuplexLink();
+        var reconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        JsonRpcConnection Serve(DuplexLink wire)
+        {
+            var service = new JsonRpcConnection(wire.AgentEnd.Input, wire.AgentEnd.Output, "two tab test");
+            service.RequestHandler = async (request, _) =>
+            {
+                if (request.Method == "initialize") return JsonNode.Parse(
+                    """{"protocolVersion":2,"capabilities":{"session":{}}}""");
+                if (request.Method != "session/resume") throw new InvalidOperationException();
+                var root = (string)request.Params!["sessionId"]!;
+                if (wire == returning && root != "kept")
+                    throw new JsonRpcException(JsonRpcException.InternalError, "private failure detail");
+                await service.SendNotificationAsync("session/update", new JsonObject
+                {
+                    ["sessionId"] = root, ["update"] = new JsonObject { ["sessionUpdate"] = "replay_complete" },
+                });
+                await service.SendNotificationAsync("session/update", new JsonObject
+                {
+                    ["sessionId"] = root, ["update"] = new JsonObject
+                    {
+                        ["sessionUpdate"] = "state_update", ["state"] = root == "kept" ? "idle" : "running",
+                    },
+                });
+                return new JsonObject();
+            };
+            service.Start();
+            return service;
+        }
+
+        await using var old = Serve(original);
+        await using var next = Serve(returning);
+        var link = new ResumableLink(editor.AgentEnd.Input, editor.AgentEnd.Output, _ =>
+        {
+            reconnected.TrySetResult();
+            return Task.FromResult(returning.ClientEnd);
+        }, AcpBridge.LinkOptions("codex-acp", nativePilot: pilot));
+        var running = link.RunAsync(original.ClientEnd);
+        var updates = new System.Collections.Concurrent.ConcurrentQueue<JsonNode>();
+        await using var client = new JsonRpcConnection(editor.ClientEnd.Input, editor.ClientEnd.Output, "editor")
+        {
+            NotificationHandler = (method, p) =>
+            {
+                if (method == "session/update") updates.Enqueue(p!);
+                return Task.CompletedTask;
+            },
+        };
+        client.Start();
+        Task Open(string root) => client.SendRequestAsync("session/resume", NativeHistoryCase.Request(root), ct);
+        try
+        {
+            await client.SendRequestAsync("initialize", new JsonObject { ["protocolVersion"] = 2 }, ct);
+            await Open("lost");
+            await Open("kept");
+            await old.DisposeAsync();
+            await reconnected.Task.WaitAsync(ct);
+            // Requests from the editor flush only after both internal resumes.
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Open("other"));
+            JsonNode[] Rows(string root) => updates.Where(u => (string?)u["sessionId"] == root)
+                .Select(u => u["update"]!).ToArray();
+            Assert.IsEmpty(Rows("other"));
+            var kept = Rows("kept");
+            Assert.HasCount(3, kept);
+            Assert.AreEqual("idle", (string?)kept[^1]["state"]);
+            var lost = Rows("lost");
+            Assert.HasCount(pilot ? 4 : 2, lost);
+            Assert.AreEqual("running", (string?)lost[1]["state"]);
+            if (pilot)
+            {
+                Assert.AreEqual("read-only", (string?)lost[2]["_meta"]?[GorynychProtocol.MetaInteractivity]);
+                Assert.IsFalse(lost[2].ToJsonString().Contains("private failure detail", StringComparison.Ordinal));
+                Assert.AreEqual("unknown", (string?)lost[3]["state"]);
+            }
+        }
+        finally
+        {
+            await client.DisposeAsync();
+            await running.WaitAsync(ct);
         }
     }
 
