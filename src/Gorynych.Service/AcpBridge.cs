@@ -22,12 +22,12 @@ public static class AcpBridge
 {
     /// <param name="serviceArgs">Arguments for the service if the bridge has to start it.</param>
     public static async Task<int> RunAsync(string agent, string pipe, IReadOnlyList<string> serviceArgs,
-        bool nativePilot = false)
+        bool nativePilot = false, bool nativeSessions = false)
     {
         NamedPipeClientStream service;
         try
         {
-            service = await ConnectOrStartAsync(pipe, serviceArgs, nativePilot: nativePilot);
+            service = await ConnectOrStartAsync(pipe, serviceArgs, nativePilot: nativePilot, nativeSessions: nativeSessions);
         }
         catch (Exception e) when (e is InvalidDataException or UsageException)
         {
@@ -54,14 +54,14 @@ public static class AcpBridge
         {
             try
             {
-                var again = await ConnectOrStartAsync(pipe, serviceArgs, ct, nativePilot);
+                var again = await ConnectOrStartAsync(pipe, serviceArgs, ct, nativePilot, nativeSessions);
                 return (again, again);
             }
             catch (Exception e) when (e is InvalidDataException or UsageException)
             {
                 throw new ResumableLink.StartupException(e.Message, CommandLine.UsageExitCode);
             }
-        }, LinkOptions(agent, nativePilot));
+        }, LinkOptions(agent, nativePilot || nativeSessions));
         return await link.RunAsync((service, service));
     }
 
@@ -81,34 +81,39 @@ public static class AcpBridge
 
     /// <summary>Connects to the service's pipe; when it is missing, starts the service and waits for it.</summary>
     internal static async Task<NamedPipeClientStream> ConnectOrStartAsync(string pipe, IReadOnlyList<string> serviceArgs,
-        CancellationToken ct = default, bool nativePilot = false)
+        CancellationToken ct = default, bool nativePilot = false, bool nativeSessions = false)
     {
         if (await ServicePipe.ConnectAsync(pipe, TimeSpan.FromMilliseconds(300), ct) is { } running) return running;
         ct.ThrowIfCancellationRequested();
-        if (!nativePilot) return await StartAndConnectAsync(pipe, serviceArgs);
+        if (!nativePilot && !nativeSessions) return await StartAndConnectAsync(pipe, serviceArgs);
 
         // A service contender can wait for the instance lock and take it
         // just after an explicit shutdown. Share the launch itself across
-        // pilot bridges. Check the pipe again inside the claim in case a
+        // native bridges. Check the pipe again inside the claim in case a
         // previous launcher has already connected and released it.
         var directory = DataDirectoryOf(serviceArgs);
         var deadline = Environment.TickCount64 + 20_000;
         do
         {
-            using var launch = TryClaimPilotLaunch(pipe, directory);
+            using var launch = nativePilot ? TryClaimPilotLaunch(pipe, directory) : TryClaimNativeLaunch(pipe, directory);
             var poll = launch is null ? TimeSpan.FromMilliseconds(300) : TimeSpan.Zero;
             if (await ServicePipe.ConnectAsync(pipe, poll, ct) is { } joined) return joined;
             ct.ThrowIfCancellationRequested();
-            if (launch is not null) return await StartAndConnectAsync(pipe, serviceArgs, nativePilot: true);
+            if (launch is not null) return await StartAndConnectAsync(pipe, serviceArgs, nativePilot);
         }
         while (Environment.TickCount64 < deadline);
-        throw new TimeoutException("Another pilot bridge did not finish starting the service.");
+        throw new TimeoutException("Another native bridge did not finish starting the service.");
     }
 
     internal static IDisposable? TryClaimPilotLaunch(string pipe, string directory)
     {
         if (TestIsolation.IsDefaultPipe(pipe) || DataFolder.IsDefaultPath(directory))
             throw new NotStartedException("A pilot launch requires isolated --pipe and --data.");
+        return TryClaimNativeLaunch(pipe, directory);
+    }
+
+    static IDisposable? TryClaimNativeLaunch(string pipe, string directory)
+    {
         if (OperatingSystem.IsWindows())
         {
             // The first handle keeps the name alive across awaits. No

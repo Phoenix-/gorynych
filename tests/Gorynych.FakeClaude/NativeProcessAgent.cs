@@ -9,6 +9,8 @@ internal static partial class NativeProcessAgent
     {
         if (args is ["--version"]) { Console.WriteLine("0.0.1-test"); return 0; }
         Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
+        if (Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_SECOND") is { Length: > 0 } second &&
+            Path.GetFileName(Environment.CurrentDirectory) == "claude-acp") directory = second;
         var root = File.ReadAllText(Path.Combine(directory, "root.txt"));
         var cwd = Path.Combine(directory, "workspace");
         // On cold open a pair shares its editor workspace, without a live MCP peer.
@@ -40,7 +42,7 @@ internal static partial class NativeProcessAgent
                 (string?)parameters?["sessionId"] == File.ReadAllText(Path.Combine(directory, "recorded-writers")))
                 target = (string)parameters!["sessionId"]!;
             var logged = peers is not null && method == "session/new" ? null : parameters?.DeepClone();
-            if (method == "session/resume" && logged?["mcpServers"] is JsonArray { Count: > 0 } tools)
+            if (method is "session/resume" or "session/new" && logged?["mcpServers"] is JsonArray { Count: > 0 } tools)
                 foreach (var server in tools.OfType<JsonObject>()) server.Remove("args");
             File.AppendAllText(calls, new JsonObject
             {

@@ -24,6 +24,7 @@ public sealed partial class AdapterHost
         // while the adapter still has no new dialog to account for.
         if (options.Ingress is not { } ingress || start.Count != 3 || NativeHostRead.Id(start["pilot"]) is not { } id ||
             Text(start["scope"]) is not { Length: > 0 } scope || pilotScope is not null && pilotScope != scope ||
+            ingress.FullCatalog != (scope == NativeDiscovery.CatalogScope) ||
             start["position"] is not JsonValue at || !at.TryGetValue<long>(out var position) || position < 0 ||
             Text(parameters["cwd"]) is not { } folder || !Path.IsPathFullyQualified(folder) ||
             !Matches(ingress.Boundary(), id, position))
@@ -40,7 +41,7 @@ public sealed partial class AdapterHost
     {
         if (request.Pilot is not { } start || current != request.Connection || request.Connection.IsLost ||
             subagents.RootOf(root) is not null || publishedPilot.Contains(root) ||
-            request.Connection.PilotCreations.Count >= NativeDiscovery.Limit ||
+            request.Connection.PilotCreations.Count >= (options.Ingress?.ConcurrentOpenings ?? NativeDiscovery.Limit) ||
             NativeHostRead.PilotReply(result["_meta"] as JsonObject, start.Connection, start.Position) is not { } through)
             return false;
         var response = (JsonObject)result.DeepClone();
@@ -58,14 +59,15 @@ public sealed partial class AdapterHost
         lock (state)
         {
             if (current != connection || connection.IsLost || !live.Contains(root) || subagents.RootOf(root) is not null ||
-                pilotScope is not null && pilotScope != scope || publishedPilot.Count >= NativeDiscovery.Limit ||
+                pilotScope is not null && pilotScope != scope ||
+                !ingress.FullCatalog && publishedPilot.Count >= NativeDiscovery.Limit ||
                 !connection.PilotCreations.Remove(root, out var reply) || reply.Start.Scope != scope ||
                 publishedPilot.Contains(root)) return false;
             var start = reply.Start;
             if (!ingress.RememberCreation(new(start.Connection, root, start.Position), reply.Through, reply.Response))
                 return false;
             pilotScope = scope;
-            publishedPilot.Add(root);
+            if (!ingress.FullCatalog) publishedPilot.Add(root);
             nativeWorkspaces[root] = start.Folder;
             return true;
         }
@@ -89,7 +91,7 @@ public sealed partial class AdapterHost
 
     void ReportPilot(JsonObject host)
     {
-        if (pilotScope is not null)
+        if (pilotScope is not null and not NativeDiscovery.CatalogScope)
             host["nativePilot"] = new JsonObject
             {
                 ["scope"] = pilotScope,

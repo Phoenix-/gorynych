@@ -7,12 +7,16 @@ using Gorynych.Service.Hosts;
 
 namespace Gorynych.Service;
 
-// One isolated upstream v2 connection. Listing a session cannot grant
-// access or promote an existing viewer. A pilot opts in per root.
+// Listing supplies paths on an exact upstream connection. Only a later
+// successful opening supplies an input stream. Isolated pilots have a
+// fixed set of eligible roots, ordinary operation resolves them on demand.
 internal sealed partial class NativeDiscovery(string adapter, IReadOnlyList<string> viewers,
-    IReadOnlyList<string>? writers = null)
+    IReadOnlyList<string>? writers = null, bool fullCatalog = false)
 {
     internal const int Limit = 8;
+    internal const string CatalogScope = "native-sessions";
+    internal bool FullCatalog => fullCatalog;
+    internal static NativeDiscovery Catalog(string fallback) => new(fallback, [], [], fullCatalog: true);
     internal string Adapter => adapter;
     internal bool Pilot => writers is not null;
     internal NativePeerApprovals? Peers { get; init; }
@@ -31,13 +35,14 @@ internal sealed partial class NativeDiscovery(string adapter, IReadOnlyList<stri
 
     // A surviving host may attest creations only for the same selection.
     // Order on the command line does not matter. The two roles do.
-    internal string Scope { get; } = writers is null ? "" : new JsonArray(Names(viewers), Names(writers ?? [])).ToJsonString();
+    internal string Scope { get; } = fullCatalog ? CatalogScope :
+        writers is null ? "" : new JsonArray(Names(viewers), Names(writers ?? [])).ToJsonString();
     static JsonArray Names(IReadOnlyList<string> values) =>
         new(values.Order(StringComparer.Ordinal).Select(v => (JsonNode)v).ToArray());
 
     internal void RestorePublished(JsonObject state)
     {
-        if (!Pilot || UpdateMetadata.Text(state["scope"]) != Scope ||
+        if (FullCatalog || !Pilot || UpdateMetadata.Text(state["scope"]) != Scope ||
             state["published"] is not JsonArray { Count: > 0 and <= Limit } ids) return;
         lock (creationGate)
         {
@@ -54,7 +59,7 @@ internal sealed partial class NativeDiscovery(string adapter, IReadOnlyList<stri
 
     internal bool HasRoom
     {
-        get { lock (creationGate) return Pilot && roots.Length + unpublished.Count < Limit; }
+        get { lock (creationGate) return Pilot && (FullCatalog || roots.Length + unpublished.Count < Limit); }
     }
 
     internal bool Reserved(string id)
@@ -62,9 +67,41 @@ internal sealed partial class NativeDiscovery(string adapter, IReadOnlyList<stri
         lock (creationGate) return Contains(id) || unpublished.Contains(id);
     }
 
-    internal bool ReserveCreated(string id)
+    // The existing service routes by native ID. If two adapters ever issue
+    // the same ID, never redirect an open or an input to the other adapter.
+    // This map is populated only for opened / returning tabs, never per list.
+    readonly Dictionary<string, string> owners = new(StringComparer.Ordinal);
+
+    internal string? OwnerOf(string id)
     {
-        lock (creationGate) return HasRoom && !Contains(id) && unpublished.Add(id);
+        lock (creationGate) return owners.GetValueOrDefault(id);
+    }
+
+    internal bool CanResolve(string id, string agent)
+    {
+        lock (creationGate) return FullCatalog
+            ? !unpublished.Contains(id) && (!owners.TryGetValue(id, out var owner) || owner == agent)
+            : agent == Adapter && Contains(id);
+    }
+
+    internal bool Located(string id, string agent)
+    {
+        lock (creationGate)
+        {
+            if (!CanResolve(id, agent)) return false;
+            if (FullCatalog && owners.TryAdd(id, agent)) roots = [.. roots, id];
+            return true;
+        }
+    }
+
+    internal bool ReserveCreated(string id, string agent)
+    {
+        lock (creationGate)
+        {
+            if (!HasRoom || Contains(id) || !unpublished.Add(id)) return false;
+            if (FullCatalog) owners.Add(id, agent);
+            return true;
+        }
     }
 
     internal bool PublishCreated(string id)
@@ -122,8 +159,8 @@ internal sealed partial class NativeDiscovery(string adapter, IReadOnlyList<stri
             if (request.Cursor is null)
             {
                 if (request.Cwd is null) listed.Clear();
-                else foreach (var id in Roots)
-                    if (listed.TryGetValue(id, out var previous) && SameWorkspace(previous, request.Cwd)) listed.Remove(id);
+                else foreach (var id in listed.Where(p => SameWorkspace(p.Value, request.Cwd)).Select(p => p.Key).ToArray())
+                    listed.Remove(id);
             }
             foreach (var info in page.Sessions) listed[info.SessionId] = info.Cwd;
         }
@@ -148,23 +185,36 @@ public sealed partial class Conductor
     async Task<ListSessionsResponse> ListNativePageAsync(NativeDiscovery selection, ListSessionsRequest request,
         string? scope, CancellationToken ct)
     {
-        if (scope is not null && scope != selection.Adapter || !agents.TryGetValue(selection.Adapter, out var host))
+        var name = scope ?? selection.Adapter;
+        if (!selection.FullCatalog && name != selection.Adapter || !agents.TryGetValue(name, out var host))
             throw NativeHistoryUnavailable();
         using var operation = RegisterAgentOperation(host.Name);
         var rpc = await host.GetAsync(ct);
         selection.ApplyBackgrounds(rpc, Feed);
-        var page = await NativePageAsync(host, rpc, selection, request.Cwd, request.Cursor, ct);
-        selection.Remember(rpc, request, page);
-        return page;
+        // A second editor can refresh while an adapter has created a
+        // session but has yet to answer its creator. Wait for the ID to be
+        // reserved before reading this adapter's page. Existing streams
+        // and the other adapter do not pass through this gate.
+        var search = selection.FullCatalog ? selection.SearchOn(rpc) : null;
+        if (search is not null) await search.WaitAsync(ct);
+        try
+        {
+            var page = await NativePageAsync(host, rpc, selection, request.Cwd, request.Cursor, ct);
+            selection.Remember(rpc, request, page);
+            return page;
+        }
+        finally { search?.Release(); }
     }
 
     async Task<ListSessionsResponse> NativePageAsync(AgentHost host, JsonRpcConnection rpc, NativeDiscovery selection,
         string? cwd, string? cursor, CancellationToken ct)
     {
         bool Current() => !rpc.IsClosed && host.OptionsLink is { NativeRead: true } link && link.Rpc == rpc;
-        // One upstream handles all selected roots. Never queue a list
-        // behind live work or manufacture a partial page of busy tabs.
-        if (!Current() || !host.CanList || selection.Roots.Any(root => TryRestoreNativeWorkspace(host, rpc, root)))
+        // A selected test inventory can be served entirely from a returning
+        // host. The full catalog is always supplied by session/list, even
+        // during work. An upstream failure must never become an empty page.
+        if (!Current() || !host.CanList || !selection.FullCatalog &&
+            selection.Roots.Any(root => TryRestoreNativeWorkspace(host, rpc, root)))
             throw NativeHistoryUnavailable();
         var query = new ListSessionsRequest { Cwd = cwd, Cursor = cursor };
         if (selection.Pilot) query.Meta = new JsonObject { [NativeHostRead.Key] = "pilot" };
@@ -178,8 +228,18 @@ public sealed partial class Conductor
         foreach (var item in sessions)
         {
             if (item is not JsonObject row || UpdateMetadata.Text(row["sessionId"]) is not { } id ||
-                !selection.Contains(id) || RootOfSubagent(id) is not null ||
-                row["_meta"]?[GorynychProtocol.MetaParentSessionId] is not null) continue;
+                string.IsNullOrWhiteSpace(id))
+            {
+                if (selection.FullCatalog) throw NativeHistoryUnavailable();
+                continue;
+            }
+            if (RootOfSubagent(id) is not null || row["_meta"]?[GorynychProtocol.MetaParentSessionId] is not null)
+                continue;
+            // Preserve a colliding provider's own listing. Neither a feed
+            // nor permission from the first provider applies to this row.
+            // FindNativeRootAsync rejects a conflicting open separately.
+            var conflict = selection.FullCatalog && selection.OwnerOf(id) is { } owner && owner != host.Name;
+            if (!conflict && !selection.CanResolve(id, host.Name)) continue;
             if (!seen.Add(id) || AcpJson.FromNode<SessionInfo>(row) is not { } info ||
                 !Path.IsPathFullyQualified(info.Cwd)) throw NativeHistoryUnavailable();
             info.Cwd = FolderPath.Normalize(info.Cwd);
@@ -187,8 +247,8 @@ public sealed partial class Conductor
             var meta = info.Meta ??= [];
             meta.Remove(GorynychProtocol.MetaSessionState);
             meta.Remove(GorynychProtocol.MetaAttributes);
-            meta[GorynychProtocol.MetaAgent] = selection.Adapter;
-            if (NativeViewerByDefault(id)) DescribeNativeViewer(meta);
+            meta[GorynychProtocol.MetaAgent] = host.Name;
+            if (conflict || NativeViewerByDefault(id)) DescribeNativeViewer(meta);
             else if (feeds.TryGetValue(id, out var feed) && feed.NativeRestriction is { } restriction)
                 DescribeNativeViewer(meta, restriction);
             page.Sessions.Add(info);
@@ -199,11 +259,13 @@ public sealed partial class Conductor
     // A bridge can resume before the new service has seen any list.
     // Resolve the selected workspaces together before the first resume.
     // Only the requested root gets a service record or an opening.
-    async Task<SessionRecord> FindNativeRootAsync(NativeDiscovery selection, string root, CancellationToken ct)
+    async Task<SessionRecord> FindNativeRootAsync(NativeDiscovery selection, string root, CancellationToken ct,
+        string? scope = null)
     {
-        if (!selection.Contains(root) || RootOfSubagent(root) is not null ||
-            !agents.TryGetValue(selection.Adapter, out var host)) throw NativeHistoryUnavailable();
-        bool Owns(SessionRecord record) => record.Agent == selection.Adapter && record.Listed &&
+        var name = scope ?? selection.OwnerOf(root) ?? selection.Adapter;
+        if (!selection.CanResolve(root, name) || RootOfSubagent(root) is not null ||
+            !agents.TryGetValue(name, out var host)) throw NativeHistoryUnavailable();
+        bool Owns(SessionRecord record) => record.Agent == name && record.Listed &&
             record.ParentSessionId is null && !record.SwitchedOpenPending;
         SessionRecord? Existing()
         {
@@ -223,7 +285,7 @@ public sealed partial class Conductor
         {
             ct.ThrowIfCancellationRequested();
             if (rpc.IsClosed || host.OptionsLink is not { NativeRead: true } link || link.Rpc != rpc ||
-                RootOfSubagent(root) is not null) throw NativeHistoryUnavailable();
+                RootOfSubagent(root) is not null || !selection.Located(root, name)) throw NativeHistoryUnavailable();
             return store.Update(root, host.Name, record =>
             {
                 if (!Owns(record)) throw NativeHistoryUnavailable();
@@ -248,7 +310,7 @@ public sealed partial class Conductor
             string? cursor = null;
             var seen = new HashSet<string>(StringComparer.Ordinal);
             var found = new HashSet<string>(StringComparer.Ordinal);
-            for (var index = 0; index < 256; index++)
+            while (true)
             {
                 ListSessionsResponse page;
                 try { page = await NativePageAsync(host, rpc, selection, null, cursor, ct); }
@@ -260,7 +322,7 @@ public sealed partial class Conductor
                 }
                 selection.Remember(rpc, new() { Cursor = cursor }, page);
                 foreach (var info in page.Sessions) found.Add(info.SessionId);
-                if (found.Count == selection.Roots.Count) break;
+                if (selection.FullCatalog ? found.Contains(root) : found.Count == selection.Roots.Count) break;
                 cursor = page.NextCursor;
                 if (cursor is null)
                 {

@@ -13,7 +13,7 @@ public sealed partial class ClientV2FaceTests
 {
     // One workspace, one named pipe and a private service directory.
     // Rollback tests can restore an offline copy before the ordinary service starts.
-    sealed class ProcessLab(string name, string home, string root, string? entry = null, string? cwd = null,
+    sealed partial class ProcessLab(string name, string home, string root, string? entry = null, string? cwd = null,
         string dataFolder = "service") : IAsyncDisposable
     {
         internal readonly string Pipe = "gyn207-" + Guid.NewGuid().ToString("N");
@@ -47,7 +47,8 @@ public sealed partial class ClientV2FaceTests
                 if (ordinary)
                     Assert.IsFalse(catalog.Any(agent => (string?)agent!["name"] != name &&
                         agent?["hosts"] is JsonArray { Count: > 0 }));
-                var selected = ordinary ? catalog.Single(agent => (string?)agent!["name"] == name) : catalog.Single();
+                var selected = ordinary || SecondAdapterHome is not null
+                    ? catalog.Single(agent => (string?)agent!["name"] == name) : catalog.Single();
                 attached = selected!["hosts"]!.AsArray();
                 if (attached.Count > 0) break;
                 await Task.Delay(50, timeout.Token);
@@ -63,13 +64,18 @@ public sealed partial class ClientV2FaceTests
             Console.WriteLine($"service={status["processId"]} host={host["processId"]} slot={slot}");
         }
 
-        internal ProcessStartInfo Command(string command, string mode)
+        internal ProcessStartInfo Command(string command, string mode, string? scope = null)
         {
             string[] args = [command, "--pipe", Pipe, "--data", Data, "--agents", name, "--default-agent", name,
                 "--hosts", "on", "--upstream-acp-v2", name, "--no-peers", "--no-channel",
                 $"--{name}-executable", entry ?? ClaudeHeadlessTests.FakeClaude()];
             if (mode == OrdinaryFixture)
                 Assert.IsNull(entry, "A rollback rehearsal can only open the synthetic adapter.");
+            else if (mode == CatalogMode)
+            {
+                if (entry is not null) Assert.IsTrue(ListOnly);
+                args = [command, "--pipe", Pipe, "--data", Data];
+            }
             else args = [.. args, "--native-test-mode", mode];
             var binary = mode == OrdinaryFixture ? Environment.GetEnvironmentVariable("GORYNYCH_TEST_ORDINARY_EXE") ?? exe : exe;
             var info = new ProcessStartInfo(binary, args)
@@ -115,7 +121,7 @@ public sealed partial class ClientV2FaceTests
             if (command == "acp")
             {
                 info.ArgumentList.Add("--agent");
-                info.ArgumentList.Add(name);
+                info.ArgumentList.Add(scope ?? name);
             }
             if (entry is null)
             {
@@ -124,6 +130,12 @@ public sealed partial class ClientV2FaceTests
                 if (!File.Exists(tool)) File.WriteAllText(tool, "");
                 info.Environment["PATH"] = home + Path.PathSeparator + info.Environment["PATH"];
                 info.Environment["GORYNYCH_TEST_NATIVE_FIXTURE"] = home;
+                if (mode == CatalogMode)
+                {
+                    info.Environment["GORYNYCH_TEST_REQUIRE_ISOLATION"] = "1";
+                    if (SecondAdapterHome is not null)
+                        info.Environment["GORYNYCH_TEST_NATIVE_SECOND"] = SecondAdapterHome;
+                }
                 if (ScriptedPeers) info.Environment["GORYNYCH_TEST_NATIVE_PEERS_EXE"] = exe;
                 info.Environment["GORYNYCH_TEST_NATIVE_RECORDING"] = Recording;
                 info.Environment["GORYNYCH_TEST_NATIVE_TREE_RECORDING"] = TreeRecording;
@@ -194,9 +206,9 @@ public sealed partial class ClientV2FaceTests
         }
 
         internal async Task<ProcessReader> ClientAsync(string mode, bool bridge, CancellationToken ct, bool requests = true,
-            bool steeringIds = false)
+            bool steeringIds = false, string? scope = null)
         {
-            var process = bridge ? Process.Start(Command("acp", mode))! : null;
+            var process = bridge ? Process.Start(Command("acp", mode, scope))! : null;
             var pipe = bridge ? null : await ServicePipe.ConnectAsync(Pipe, TimeSpan.FromSeconds(15), ct)
                 ?? throw new IOException("No isolated service.");
             var reader = new ProcessReader(process, new JsonRpcConnection(
@@ -219,7 +231,7 @@ public sealed partial class ClientV2FaceTests
                 }
                 Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.CapPromptReceipt]);
                 Assert.IsNull(response?["_meta"]?[GorynychProtocol.MetaArchive]);
-                if (mode == PilotMode || mode == "new" && steeringIds && !bridge)
+                if (mode is PilotMode or CatalogMode || mode == "new" && steeringIds && !bridge)
                 {
                     Assert.AreEqual(true, (bool?)response?["_meta"]?[GorynychProtocol.MetaSteering]?["supported"]);
                     Assert.AreEqual(true, (bool?)response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaSteeringEcho]);

@@ -23,6 +23,24 @@ public sealed class ServiceSettingsTests
         Assert.AreEqual(0, disabled.UpstreamAcpV2.Count);
     }
     [TestMethod]
+    public void NativeSessionHostsAreDistinctFromTheIsolatedProbes()
+    {
+        Assert.IsFalse(ServiceSettings.Load(TestDirs.New(), CommandLine.Parse([])).NativeSessions);
+        var dir = FileIn("""{"nativeSessions":true,"agents":["codex-acp","claude-acp"],"upstreamAcpV2":true}""");
+        var options = ServiceSettings.Load(dir, CommandLine.Parse([]));
+        Assert.IsTrue(options.NativeSessions);
+        foreach (var adapter in options.Agents!)
+        {
+            var args = options.AdapterArguments(adapter);
+            CollectionAssert.Contains(args, "--native-sessions");
+            CollectionAssert.DoesNotContain(args, "--native-test-ingress");
+            var child = ServiceSettings.FromCommandLine(CommandLine.Parse(["host", "--adapter", adapter, .. args]));
+            Assert.IsTrue(child.NativeSessions);
+            Assert.IsTrue(child.UpstreamAcpV2.Contains(adapter));
+        }
+    }
+
+    [TestMethod]
     public void JournalShadowRequiresExplicitOptIn()
     {
         var plain = CommandLine.Parse([]);
@@ -43,7 +61,7 @@ public sealed class ServiceSettingsTests
     [TestMethod]
     public void EveryServiceOptionIsMappedOrExplicitlyExcluded()
     {
-        string[] supported = ["--default-agent", "--agents", "--claude-model", "--unload-after", "--claude-transport", "--claude-channels", "--omp-executable", "--claude-acp-executable", "--codex-acp-executable", "--hosts", "--ahp", "--no-channel", "--no-peers", "--no-peer-turn-replies", "--journal-shadow", "--acp-v2", "--upstream-acp-v2"];
+        string[] supported = ["--default-agent", "--agents", "--claude-model", "--unload-after", "--claude-transport", "--claude-channels", "--omp-executable", "--claude-acp-executable", "--codex-acp-executable", "--hosts", "--ahp", "--no-channel", "--no-peers", "--no-peer-turn-replies", "--journal-shadow", "--acp-v2", "--native-sessions", "--upstream-acp-v2"];
         CollectionAssert.AreEquivalent(supported.Concat(ServiceSettings.Excluded.Where(x => x != "--console")).ToArray(), CommandLine.ServiceValues.Concat(CommandLine.ServiceFlags).ToArray());
         CollectionAssert.AreEquivalent(supported.Where(x => x != "--no-peer-turn-replies").ToArray(), ServiceSettings.Keys.Values.ToArray());
     }

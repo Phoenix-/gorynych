@@ -19,7 +19,7 @@ internal sealed record NativeProcessExperiment(string Adapter, string? Root, boo
             throw new UsageException("Peer pins require a directly launched pilot with preselected writers and unique SHA-256 values.");
         var root = roots.FirstOrDefault();
         if (mode is null && root is null && writers.Length == 0) return null;
-        if (line.Command is not (null or "acp") || !TestIsolation.Allows(line) ||
+        if (options.NativeSessions || line.Command is not (null or "acp") || !TestIsolation.Allows(line) ||
             !options.RunHosts || !options.AcpV2 || options.JournalShadow || !options.NoPeers || options.Ahp.Port is not null ||
             options.Agents is not [var adapter] || adapter is not ("claude-acp" or "codex-acp") ||
             !options.UpstreamAcpV2.Contains(adapter) ||

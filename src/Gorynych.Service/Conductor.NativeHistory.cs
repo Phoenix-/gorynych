@@ -11,8 +11,8 @@ public sealed partial class Conductor
     internal static JsonRpcException NativeHistoryUnavailable() => new(JsonRpcException.InternalError,
         "A current, complete replay from the adapter is unavailable for this reader.");
 
-    bool NativeViewerByDefault(string root) => NativeProcessForTests &&
-        (options.NativeContinueAdapterForTests is null || options.NativeDiscoveryForTests?.CanWrite(root) == false);
+    bool NativeViewerByDefault(string root) => NativeRuntime &&
+        !NativeCatalog && (options.NativeContinueAdapterForTests is null || options.NativeSelection?.CanWrite(root) == false);
 
     // An adapter willing to take input cannot grant the viewer that right.
     // Keep an upstream refusal and its reason when already present.
@@ -34,7 +34,7 @@ public sealed partial class Conductor
     // separate retake still has to prove the exact opening and its coverage.
     bool TryRestoreNativeWorkspace(AgentHost host, JsonRpcConnection rpc, string root)
     {
-        if (!NativeProcessForTests || !SelectedNativeRoot(root) || !feeds.TryGetValue(root, out var feed) ||
+        if (!NativeRuntime || !SelectedNativeRoot(root) || !feeds.TryGetValue(root, out var feed) ||
             feed.Adopted is null && !feed.HasNativeWork && feed.Asking == 0 && feed.PendingRequests == 0) return false;
         if (store.Get(root) is { Listed: true } known && known.Agent == host.Name &&
             host.OnCurrentRoute(root, rpc, link => link.NativeRead, false)) return true;
@@ -53,7 +53,7 @@ public sealed partial class Conductor
     // at read time, including the original turn or background boundary.
     (string Root, HostLink Link, SessionFeed.AdoptedTurn? Turn)? PilotNeighbor(AgentHost host, string root)
     {
-        if (!NativePilot || options.NativeDiscoveryForTests is not { } selection ||
+        if (!NativePilot || options.NativeSelection is not { } selection ||
             host.RouteOf(root) is not { NativeRead: true } link || ReportedWorkspace(link, root) is null)
             return null;
         foreach (var id in selection.Roots)
@@ -86,7 +86,7 @@ public sealed partial class Conductor
         var root = record.SessionId;
         // The catalog can become visible before creation has registered
         // its reader. Do not start a competing upstream resume in that gap.
-        if (openingNative is not null && root == nativeNewRoot) throw NativeHistoryUnavailable();
+        if (root == nativeNewRoot && !openingNative.IsEmpty) throw NativeHistoryUnavailable();
         var host = HostOf(record);
         bool Ready() => !feed.AgentTurnRunning && !feed.HasBackgroundWork && !feed.HasNativeWork &&
             feed.Asking == 0 && feed.PendingRequests == 0 && CanStart();
@@ -96,7 +96,7 @@ public sealed partial class Conductor
 
         await host.AwaitHostOfAsync(record, ct);
         if (NativePilot) await feed.DrainRefetchTerminalAsync(client, ct, peer is not null);
-        bool follow = options.FollowNativeHistoryForTests;
+        bool follow = options.FollowNativeHistory;
         SessionFeed.NativeReader? reader = null;
         (HostLink Link, NativeIngress.Cursor Start)? opening = null;
         SessionFeed.NativeStream? previous = null;
@@ -116,7 +116,7 @@ public sealed partial class Conductor
                 finally { feed.TurnGate.Release(); }
             }
             else if (follow && feed.JoinNativeAsync(client, ct) is { } join) reader = await join;
-            else if (follow && NativeProcessForTests &&
+            else if (follow && NativeRuntime &&
                 (feed.Adopted is not null || feed.ReturningNativeBackground is not null || neighbor is not null))
             {
                 // A host waiting for the user's answer or running a job
@@ -124,14 +124,14 @@ public sealed partial class Conductor
                 // opening it held on this link. This grants no key rights.
                 var held = feed.Adopted;
                 var epoch = feed.RouteEvidenceEpoch;
-                if (!(root == options.NativeHistoryRootForTests || options.NativeDiscoveryForTests?.Contains(root) == true) ||
-                    !options.ReplayNativeWorkForTests || !CanStart() ||
+                if (!(root == options.NativeHistoryRootForTests || options.NativeSelection?.Contains(root) == true) ||
+                    !options.ReplayNativeWork || !CanStart() ||
                     host.RouteOf(root) is not { NativeRead: true } link)
                     throw NativeHistoryUnavailable();
                 (long, string)? attempt = null;
                 if (held is not null)
                 {
-                    if (NativeViewerByDefault(root) || options.NativeContinueAdapterForTests != host.Name || held.HostTurn is not > 0 ||
+                    if (NativeViewerByDefault(root) || ContinueAdapter(root) != host.Name || held.HostTurn is not > 0 ||
                         held.PromptId is not { Length: > 0 } prompt || held.Agent != record.Agent ||
                         held.NativeOwner != link.Rpc || held.HostId != link.HostId)
                         throw NativeHistoryUnavailable();
@@ -221,7 +221,7 @@ public sealed partial class Conductor
                     throw NativeHistoryUnavailable();
                 if (follow)
                 {
-                    reader = await feed.StartNativeAsync(client, link, epoch, start, opened, options.ReplayNativeWorkForTests, ct);
+                    reader = await feed.StartNativeAsync(client, link, epoch, start, opened, options.ReplayNativeWork, ct);
                     opening = null;
                     return;
                 }

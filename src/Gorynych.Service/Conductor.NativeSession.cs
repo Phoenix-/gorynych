@@ -10,10 +10,27 @@ public sealed partial class Conductor
 {
     // The single-creation profiles never infer key ownership from a resume.
     // The multi-session pilot has a separate publication per created root.
-    internal bool NativePilot => NativeProcessForTests && options.NativeDiscoveryForTests is { Pilot: true };
+    internal bool NativePilot => NativeRuntime && options.NativeSelection is { Pilot: true };
+    internal bool NativeCatalog => options.NativeSelection is { FullCatalog: true };
+
+    string? ContinueAdapter(string root) => NativeCatalog
+        ? options.NativeSelection!.OwnerOf(root) : options.NativeContinueAdapterForTests;
+
+    internal void RestoreNativeRoots(string adapter, HostLink link, IReadOnlyCollection<string> sessions)
+    {
+        if (options.NativeSelection is not { FullCatalog: true } catalog ||
+            link.ReturningWorkspaces is null || !link.NativeRead) return;
+        // A returning host may be blocked on a question. Reserve only the
+        // roots of genuine prior openings on this host. A later retake
+        // still needs to establish the exact opening and complete range.
+        foreach (var id in sessions)
+            if (ReportedWorkspace(link, id) is not null && !catalog.Located(id, adapter))
+                throw NativeHistoryUnavailable();
+    }
+
     internal void RestorePilot(string adapter, JsonObject grants)
     {
-        if (NativePilot && options.NativeDiscoveryForTests is { } selection && selection.Adapter == adapter)
+        if (NativePilot && options.NativeSelection is { } selection && selection.Adapter == adapter)
             selection.RestorePublished(grants);
     }
 
@@ -21,7 +38,7 @@ public sealed partial class Conductor
     // before any list call. Only wait for an existing host to return.
     internal async Task AwaitPilotHostAsync(string root, CancellationToken ct)
     {
-        if (!NativePilot || options.NativeDiscoveryForTests is not { } selection || selection.Contains(root) ||
+        if (!NativePilot || options.NativeSelection is not { FullCatalog: false } selection || selection.Contains(root) ||
             !agents.TryGetValue(selection.Adapter, out var host) || host.OptionsLink is not null) return;
         await host.AwaitHostOfAsync(new SessionRecord { SessionId = root, Agent = host.Name }, ct);
     }
@@ -29,22 +46,24 @@ public sealed partial class Conductor
     volatile string? nativeNewRoot;
     volatile bool nativeCreationPublished;
     bool NativeCreationHidden =>
-        NativeProcessForTests && !NativePilot && options.NativeNewAdapterForTests is not null && !nativeCreationPublished;
+        NativeRuntime && !NativePilot && options.NativeNewAdapterForTests is not null && !nativeCreationPublished;
 
     // Apply the same selection to unsolicited list changes and diagnostics.
     // A surviving host may still know roots outside this process's scope.
     internal bool VisibleSession(string root) =>
-        !NativeProcessForTests || !NativeCreationHidden && SelectedNativeRoot(root);
+        !NativeRuntime || !NativeCreationHidden && SelectedNativeRoot(root);
 
-    volatile JsonRpcConnection? openingNative;
+    readonly System.Collections.Concurrent.ConcurrentDictionary<JsonRpcConnection, byte> openingNative = new();
     int nativeNewStarted;
 
     async Task<NewSessionResponse> NewNativeAsync(AgentHost host, ClientConnection client,
         NewSessionRequest request, Action<Func<Task>> afterAnswer, CancellationToken ct)
     {
-        var pilot = NativePilot ? options.NativeDiscoveryForTests : null;
+        var pilot = NativePilot ? options.NativeSelection : null;
         if (pilot is not null && (options.NativePromptKeysForTests || !pilot.HasRoom))
             throw NativeHistoryUnavailable();
+        if (NativeCatalog)
+            return await CreateNativeRootAsync(host, client, request, afterAnswer, pilot, ct);
         if (Interlocked.Exchange(ref nativeNewStarted, 1) != 0)
             throw new JsonRpcException(JsonRpcException.InvalidRequest, "Another creation owns this test host.");
         try { return await CreateNativeRootAsync(host, client, request, afterAnswer, pilot, ct); }
@@ -57,17 +76,26 @@ public sealed partial class Conductor
         // A volatile catalog cannot exclude old service-owned receipts
         // in a reused directory. Refuse delegation without opening a store.
         var keys = options.NativePromptKeysForTests;
-        bool OldCatalog() => keys && NativeProcessForTests && SessionStorage.HasLegacyCatalogForTests(options.DataDirectory);
+        bool OldCatalog() => keys && NativeRuntime && SessionStorage.HasLegacyCatalogForTests(options.DataDirectory);
         if (OldCatalog()) throw NativeHistoryUnavailable();
         var rpc = await host.OpenTargetAsync(null, ct);
         NativeHostRead.NewStart? reserved = null;
+        SemaphoreSlim? directory = null;
+        bool creating = false;
         try
         {
+            if (pilot is { FullCatalog: true })
+            {
+                var search = pilot.SearchOn(rpc);
+                await search.WaitAsync(ct);
+                directory = search;
+            }
             if (host.Links.FirstOrDefault(l => l.Rpc == rpc) is not { NativeRead: true } link ||
                 !host.AllowsNativeCreation(link, pilot) || !UpstreamV2Projection.ReportsPromptAcceptance(link.Info.Meta))
                 throw NativeHistoryUnavailable();
 
-            openingNative = rpc;
+            if (!openingNative.TryAdd(rpc, 0)) throw NativeHistoryUnavailable();
+            creating = true;
             if (keys && host.Name is not ("codex-acp" or "claude-acp")) throw NativeHistoryUnavailable();
             var start = await NativeHostRead.BeforeNewAsync(link, ct, keys);
             reserved = start;
@@ -97,24 +125,24 @@ public sealed partial class Conductor
             var id = response.SessionId;
             if (string.IsNullOrWhiteSpace(id) || removed.ContainsKey(id) || feeds.ContainsKey(id) ||
                 store.Get(id) is not null || !host.AllowsNativeCreation(link, pilot) ||
-                pilot is not null && (RootOfSubagent(id) is not null || !pilot.ReserveCreated(id)))
+                pilot is not null && (RootOfSubagent(id) is not null || !pilot.ReserveCreated(id, host.Name)))
                 throw NativeHistoryUnavailable();
 
             // The embedded test needs the ID to select the native feed.
             // In the isolated process every feed is already native.
-            if (!NativeProcessForTests) nativeNewRoot = id;
+            if (!NativeRuntime) nativeNewRoot = id;
             var feed = Feed(id);
             if (!feed.NativeHistoryOnly || OldCatalog() || keys && SessionStorage.HasLegacyInputFilesForTests(JournalPath(id)) ||
                 !host.MarkLiveFromOpen(id, rpc)) throw NativeHistoryUnavailable();
             // Never reap this root as an unprompted draft. The standalone
             // runtime rebuilds its catalog from the adapter on restart.
             if (store.Update(id, host.Name, r => { r.Cwd = FolderPath.Normalize(request.Cwd); r.Draft = false; },
-                    durable: !NativeProcessForTests) is not { Deleted: false } record || record.Agent != host.Name)
+                    durable: !NativeRuntime) is not { Deleted: false } record || record.Agent != host.Name)
                 throw NativeHistoryUnavailable();
-            await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer, options.ReplayNativeWorkForTests,
+            await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer, options.ReplayNativeWork,
                 ReadOnlyOf(response.Meta));
             if (options.Answering is { } hold) await hold(id);
-            if (NativeProcessForTests)
+            if (NativeRuntime)
             {
                 // The creator may send immediately after the response delimiter.
                 // Its ordered request waits for activation on this connection.
@@ -146,7 +174,8 @@ public sealed partial class Conductor
         }
         finally
         {
-            openingNative = null;
+            if (creating) openingNative.TryRemove(rpc, out _);
+            directory?.Release();
             host.DoneOpening(rpc);
         }
     }
@@ -163,11 +192,11 @@ public sealed partial class Conductor
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Expected one plain text block.");
 
         var sender = feed.ActiveNativeReader(client) ?? throw NativeHistoryUnavailable();
-        var continued = options.ReplayNativeWorkForTests &&
-            (options.NativeDiscoveryForTests?.CanWrite(root) == true ||
+        var continued = options.ReplayNativeWork &&
+            (options.NativeSelection?.CanWrite(root) == true ||
                 options.NativeHistoryRootForTests == root && options.NativeNewAdapterForTests is null);
         string? adapter = sender.Created && nativeNewRoot == root ? options.NativeNewAdapterForTests :
-            continued ? options.NativeContinueAdapterForTests : null;
+            continued ? ContinueAdapter(root) : null;
         if (adapter is null || feed.NativeViewOnly)
             throw new JsonRpcException(JsonRpcException.InvalidParams, "This native history subscription is read-only.");
 
@@ -210,7 +239,7 @@ public sealed partial class Conductor
             }
             finally { feed.ForwardGate.Release(); }
             await turn;
-            if (NativeProcessForTests) await sender.ReadUnattendedEndAsync();
+            if (NativeRuntime) await sender.ReadUnattendedEndAsync();
             completed = true;
         }
         finally

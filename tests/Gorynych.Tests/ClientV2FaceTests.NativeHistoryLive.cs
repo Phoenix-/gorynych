@@ -65,7 +65,7 @@ public sealed partial class ClientV2FaceTests
             {
                 DataDirectory = dir, ServiceId = "native-history-live", AcpV2 = true, Hosts = hosts,
                 HostToken = InProcessHosts.Token, NativeHistoryRootForTests = root, VerifyHostJournalForTests = true,
-                FollowNativeHistoryForTests = follow,
+                FollowNativeHistory = follow,
             }, [adapter]))
             {
                 hosts.Service = service;

@@ -111,7 +111,7 @@ public sealed partial class ClientV2FaceTests
                 DataDirectory = dir, ServiceId = "host-loss", AcpV2 = true, WriteV2JournalRecords = versioned,
                 Hosts = hosts, HostToken = InProcessHosts.Token,
                 NativeHistoryRootForTests = restart && native is not null ? Session : null,
-                FollowNativeHistoryForTests = restart && native?.Follow == true,
+                FollowNativeHistory = restart && native?.Follow == true,
                 VerifyHostJournalForTests = verify && (restart || check?.Mode != "legacy" && native?.HasCheckpoint != false),
                 JournalShadow = check?.Mode == "shadow", JournalMaxEntries = check?.Mode is "dropped" or "limit" ? 16 : 5000,
                 JournalMaxBytes = check?.Mode == "bytes" ? 16 * 1024 : SessionJournal.DefaultMaxJournalBytes,

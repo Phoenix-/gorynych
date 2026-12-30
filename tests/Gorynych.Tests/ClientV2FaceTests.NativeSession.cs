@@ -84,12 +84,12 @@ public sealed partial class ClientV2FaceTests
             Service = new Conductor(new ConductorOptions
             {
                 DataDirectory = Dir, ServiceId = "native-new", AcpV2 = true, Hosts = Hosts, HostToken = InProcessHosts.Token,
-                NativeNewAdapterForTests = existing is null ? name : null, FollowNativeHistoryForTests = true, Answering = answering,
+                NativeNewAdapterForTests = existing is null ? name : null, FollowNativeHistory = true, Answering = answering,
                 NativeHistoryRootForTests = existing is null ? null : Session,
                 NativeContinueAdapterForTests = pilot ? name : viewer ? null : existing,
-                NativeDiscoveryForTests = pilot ? new(name, [], existing is null ? [] : [Session]) { Peers = peers } : null,
+                NativeSelection = pilot ? new(name, [], existing is null ? [] : [Session]) { Peers = peers } : null,
                 TakingHost = pilot ? id => Hosts.TakingHost?.Invoke(id) ?? Task.CompletedTask : null,
-                NativeProcessForTests = process, ReplayNativeWorkForTests = (existing is not null || process) && work,
+                NativeRuntime = process, ReplayNativeWork = (existing is not null || process) && work,
                 NativePromptKeysForTests = keys,
                 Time = idleClock ?? TimeProvider.System,
                 HostGeneration = idleClock is null ? null : _ => new HostGeneration(Hosts.Build, []),
@@ -116,9 +116,9 @@ public sealed partial class ClientV2FaceTests
             Service = new Conductor(new ConductorOptions
             {
                 DataDirectory = Dir, ServiceId = "native-new", AcpV2 = true, Hosts = Hosts, HostToken = InProcessHosts.Token,
-                NativeHistoryRootForTests = selected ? Session : null, FollowNativeHistoryForTests = true,
+                NativeHistoryRootForTests = selected ? Session : null, FollowNativeHistory = true,
                 NativeContinueAdapterForTests = selected ? Name : null, NativeNewAdapterForTests = selected ? null : Name,
-                ReplayNativeWorkForTests = true, NativePromptKeysForTests = true, CleanupQuietPeriod = TimeSpan.Zero,
+                ReplayNativeWork = true, NativePromptKeysForTests = true, CleanupQuietPeriod = TimeSpan.Zero,
             }, [adapter]);
             Hosts.Service = Service;
             await LinkHarness.Until(() => Host.IsLive(Session), "session reattached").WaitAsync(ct);

@@ -104,7 +104,7 @@ internal sealed partial class NativeIngress
         lock (gate)
         {
             if (start.Position < 0 || through < start.Position || through > position ||
-                follows.Count >= NativeDiscovery.Limit || follows.ContainsKey(start.Root) ||
+                follows.Count >= ConcurrentOpenings || follows.ContainsKey(start.Root) ||
                 !CoversUnderGate(start)) return false;
             follows.Add(start.Root, new(start, null) { Completed = new(start, through, answer, Creation: true) });
             return true;

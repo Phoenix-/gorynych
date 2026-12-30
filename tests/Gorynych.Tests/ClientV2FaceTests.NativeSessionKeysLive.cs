@@ -40,7 +40,7 @@ public sealed partial class ClientV2FaceTests
             await using var service = new Conductor(new ConductorOptions
             {
                 DataDirectory = dir, ServiceId = "native-keys-live", AcpV2 = true, WriteV2JournalRecords = pass != 1,
-                Hosts = hosts, HostToken = InProcessHosts.Token, FollowNativeHistoryForTests = true,
+                Hosts = hosts, HostToken = InProcessHosts.Token, FollowNativeHistory = true,
                 NativeNewAdapterForTests = pass == 0 ? name : null, NativeHistoryRootForTests = pass == 0 ? null : root,
                 NativePromptKeysForTests = true,
             }, [adapter]);

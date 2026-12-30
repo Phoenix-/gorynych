@@ -133,7 +133,7 @@ public sealed partial class ClientV2FaceTests
         {
             DataDirectory = dir, ServiceId = "external", AcpV2 = true, Hosts = hosts, HostToken = InProcessHosts.Token,
             NativeHistoryRootForTests = root, VerifyHostJournalForTests = true,
-            FollowNativeHistoryForTests = follow,
+            FollowNativeHistory = follow,
         }, [adapterHost]))
         {
             hosts.Service = service;

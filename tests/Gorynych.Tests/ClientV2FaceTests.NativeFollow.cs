@@ -60,7 +60,7 @@ public sealed partial class ClientV2FaceTests
             var service = new Conductor(new ConductorOptions
             {
                 DataDirectory = Dir, ServiceId = "follow", AcpV2 = true, Hosts = Hosts, HostToken = InProcessHosts.Token,
-                NativeHistoryRootForTests = Session, FollowNativeHistoryForTests = true, ReplayNativeWorkForTests = work,
+                NativeHistoryRootForTests = Session, FollowNativeHistory = true, ReplayNativeWork = work,
                 CleanupQuietPeriod = TimeSpan.Zero,
             }, [adapter]);
             Hosts.Service = service;

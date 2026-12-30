@@ -16,7 +16,7 @@ internal sealed class ClientConnection
     public ClientConnection(Conductor conductor, JsonRpcConnection rpc)
     {
         this.conductor = conductor;
-        if (conductor.NativeProcessForTests) nativeOpenings = new(StringComparer.Ordinal);
+        if (conductor.NativeRuntime) nativeOpenings = new(StringComparer.Ordinal);
         Rpc = rpc;
         rpc.RequestHandler = HandleAsync;
         rpc.NotificationHandler = OnNotificationAsync;
@@ -100,7 +100,7 @@ internal sealed class ClientConnection
             if (!IsV2) return await Rpc.SendRequestAsync(method, parameters, ct);
             if (method == AcpMethods.Client.SessionRequestPermission && parameters is JsonObject permission)
             {
-                if (conductor.NativeProcessForTests) V2ClientProjection.CleanMeta(permission);
+                if (conductor.NativeRuntime) V2ClientProjection.CleanMeta(permission);
                 else V2ClientProjection.Permission(permission, toolId is null ? null : feed.ToolTitle(toolId));
             }
             // A session close withdraws this connection's outstanding permission and form requests.
@@ -242,7 +242,7 @@ internal sealed class ClientConnection
     {
         GorynychProtocol.MethodStatus or GorynychProtocol.MethodRestart or GorynychProtocol.MethodShutdown => true,
         AcpMethods.Agent.SessionList or AcpMethods.Agent.SessionNew => IsV2,
-        AcpMethods.Agent.SessionResume => IsV2 && conductor.SelectedNativeRoot(RequireSession(request)),
+        AcpMethods.Agent.SessionResume => IsV2 && (conductor.NativeCatalog || conductor.SelectedNativeRoot(RequireSession(request))),
         AcpMethods.Agent.SessionPrompt or AcpMethods.Agent.SessionClose => IsV2 && NativeAction(RequireSession(request)),
         GorynychProtocol.MethodSteering => IsV2 && (conductor.NativePilot || NativeSteeringIds) && NativeAction(RequireSession(request)),
         _ => false,
@@ -262,7 +262,7 @@ internal sealed class ClientConnection
             {
                 var init = request.ParamsAs<InitializeRequest>();
                 var meta = init.Meta;
-                if (conductor.NativeProcessForTests && meta?["gorynych/peer"] is not null) throw Conductor.NativeHistoryUnavailable();
+                if (conductor.NativeRuntime && meta?["gorynych/peer"] is not null) throw Conductor.NativeHistoryUnavailable();
                 var chooseV2 = conductor.AcpV2Enabled && init.ProtocolVersion >= Gorynych.Acp.V2.AcpMethods.ProtocolVersion &&
                     meta?["gorynych/peer"] is null;
                 if (chooseV2 && request.Params?["info"] is not JsonObject)
@@ -315,7 +315,7 @@ internal sealed class ClientConnection
         }
         if (conductor.NativePilot && IsV2 && request.Method == AcpMethods.Agent.SessionResume)
             await conductor.AwaitPilotHostAsync(RequireSession(request), ct);
-        if (conductor.NativeProcessForTests && !NativeRequestAllowed(request)) throw Conductor.NativeHistoryUnavailable();
+        if (conductor.NativeRuntime && !NativeRequestAllowed(request)) throw Conductor.NativeHistoryUnavailable();
         if (PeerMachine is not null && request.Method == "_gorynych/peer/sessions") return conductor.PeerSessions(request.Params);
         if (PeerMachine is not null && request.Method is "_gorynych/peer/send" or "_gorynych/peer/hold_notice") return await conductor.ReceiveMachineMessageAsync(PeerMachine, request, ct);
         if (PeerMachine is not null && request.Method == GorynychProtocol.MethodStopSession)
@@ -359,7 +359,7 @@ internal sealed class ClientConnection
             case AcpMethods.Agent.SessionPrompt:
                 return await conductor.PromptAsync(this, request, ct);
             case GorynychProtocol.MethodSteering:
-                if (!conductor.NativeProcessForTests) return await conductor.SteeringAsync(this, request, ct);
+                if (!conductor.NativeRuntime) return await conductor.SteeringAsync(this, request, ct);
                 var target = RequireSession(request);
                 if (!await AfterNativeOpenAsync(target, request.Sequence, ct) || !held.ContainsKey(target) || IsClosingV2(target))
                     throw AcpSteering.Refused("turnNotSteerable", "This reader has no active native opening.");
@@ -458,7 +458,7 @@ internal sealed class ClientConnection
             GorynychProtocol.MethodCodexProvisionalIdle or GorynychProtocol.MethodHostCodexProvisionalIdle or
             GorynychProtocol.MethodClaudePromptObservation or GorynychProtocol.MethodHostClaudePromptObservation) return;
         if ((string?)@params?["sessionId"] is not { } sid) return;
-        if (conductor.NativeProcessForTests)
+        if (conductor.NativeRuntime)
         {
             if (!IsV2 || !NativeAction(sid) || method != AcpMethods.Agent.SessionCancel) return;
             // Keep the relative order even while activation is pending.
@@ -546,7 +546,7 @@ internal sealed class ClientConnection
                 return V2ClientProjection.SessionList(AcpJson.ToNode(sessions)!.AsObject());
             case AcpMethods.Agent.SessionPrompt:
                 var sessionId = RequireSession(request);
-                if (conductor.NativeProcessForTests && !await AfterNativeOpenAsync(sessionId, request.Sequence, ct) ||
+                if (conductor.NativeRuntime && !await AfterNativeOpenAsync(sessionId, request.Sequence, ct) ||
                     !held.ContainsKey(sessionId) || IsClosingV2(sessionId))
                     throw new JsonRpcException(-32002, "Session is not active on this connection.");
                 if (request.Params?["prompt"] is not JsonArray { Count: > 0 })
@@ -603,7 +603,7 @@ internal sealed class ClientConnection
                 var closing = RequireSession(request);
                 if (conductor.RootOfSubagent(closing) is not null)
                     throw new JsonRpcException(JsonRpcException.InvalidParams, "Close the parent session to stop its subagents.");
-                if (conductor.NativeProcessForTests && !await AfterNativeOpenAsync(closing, request.Sequence, ct))
+                if (conductor.NativeRuntime && !await AfterNativeOpenAsync(closing, request.Sequence, ct))
                     return new JsonObject();
                 var closeGate = SessionLifecycle(closing);
                 await closeGate.WaitAsync(ct);
@@ -646,7 +646,7 @@ internal sealed class ClientConnection
         var capabilities = initialize.AgentCapabilities!;
         var extensions = capabilities.Meta!;
         extensions.Remove(GorynychProtocol.CapLink);
-        if (conductor.NativeProcessForTests)
+        if (conductor.NativeRuntime)
         {
             extensions.Clear();
             if (conductor.NativePilot || NativeSteeringIds)
@@ -666,7 +666,7 @@ internal sealed class ClientConnection
 
         // List, resume (including replay) and close are part of the v2 session baseline.
         var prompt = capabilities.PromptCapabilities;
-        var session = conductor.NativeProcessForTests ? new V2.SessionCapabilities() : new V2.SessionCapabilities
+        var session = conductor.NativeRuntime ? new V2.SessionCapabilities() : new V2.SessionCapabilities
         {
             Prompt = new V2.PromptCapabilities
             {

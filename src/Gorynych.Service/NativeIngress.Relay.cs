@@ -56,7 +56,7 @@ internal sealed partial class NativeIngress
     {
         lock (gate)
         {
-            if (id == Guid.Empty || owner.IsCancellationRequested || relays.Count >= NativeDiscovery.Limit ||
+            if (id == Guid.Empty || owner.IsCancellationRequested || relays.Count >= ConcurrentOpenings ||
                 relays.ContainsKey(root) || repeat && !follows.ContainsKey(root)) return null;
             if (idle is { } cursor && (!repeat || cursor.Root != root || !CoversUnderGate(cursor, unchanged: true)))
                 return null;
@@ -113,7 +113,7 @@ internal sealed partial class NativeIngress
                 throw Conductor.NativeHistoryUnavailable();
             if (!relay.Repeat)
             {
-                if (Retain(new(root, null, new()), null) is null || follows.Count >= NativeDiscovery.Limit)
+                if (Retain(new(root, null, new()), null) is null || follows.Count >= ConcurrentOpenings)
                     throw Conductor.NativeHistoryUnavailable();
                 follows[root] = new(new(connection, root, position), null);
             }

@@ -87,10 +87,19 @@ switch (line.Command)
         var bridgeOptions = ServiceSettings.FromCommandLine(line);
         var launch = bridgeOptions.Arguments("--pipe");
         NativeProcessExperiment? bridgeExperiment;
+        var nativeBridge = bridgeOptions.NativeSessions;
         try
         {
             bridgeExperiment = NativeProcessExperiment.Read(line, bridgeOptions);
             bridgeExperiment?.ForwardToService(launch);
+            // The regular editor command has only --agent. Detect the
+            // installed profile for startup arbitration and long replays.
+            // A damaged file must not block a connection to a live service.
+            if (bridgeExperiment is null && !nativeBridge)
+            {
+                try { nativeBridge = ServiceSettings.Load(DataDirectory(bridgeOptions), line).NativeSessions; }
+                catch (InvalidDataException) { } // the actual starter validates before launching
+            }
         }
         catch (UsageException e)
         {
@@ -98,7 +107,7 @@ switch (line.Command)
             return CommandLine.UsageExitCode;
         }
         return await AcpBridge.RunAsync(line.Value("--agent")!, bridgeOptions.Pipe ?? GorynychProtocol.DefaultPipeName,
-            launch, nativePilot: bridgeExperiment?.Discovery?.Pilot == true);
+            launch, nativePilot: bridgeExperiment?.Discovery?.Pilot == true, nativeSessions: nativeBridge);
     // The Windows logon task that starts the service in this user's session (docs/external-clients.md).
     case "task":
         return TaskCommand(line);
@@ -161,13 +170,21 @@ catch (Exception e) when (e is InvalidDataException or UsageException)
 // Report an invalid test selection on stderr only. Creating logs before
 // claiming an empty directory would make the next launch refuse it.
 NativeProcessExperiment? experiment;
-try { experiment = NativeProcessExperiment.Read(line, options); }
+try
+{
+    experiment = NativeProcessExperiment.Read(line, options);
+    if (options.NativeSessions && (experiment is not null || !options.RunHosts || !options.AcpV2 ||
+        options.JournalShadow || options.Ahp.Port is not null || options.Agents is not { Length: > 0 } offered ||
+        offered.Any(a => a is not ("codex-acp" or "claude-acp") || !options.UpstreamAcpV2.Contains(a))))
+        throw new UsageException("Native sessions require explicit hosted codex-acp and/or claude-acp agents with upstream ACP v2, no experiments, AHP or journal shadow.");
+}
 catch (UsageException e)
 {
     Console.Error.WriteLine($"gorynych: {e.Message}");
     return CommandLine.UsageExitCode;
 }
 if (experiment is not null) options = options with { NativeIngressAdapterForTests = experiment.Adapter };
+var nativeRuntime = experiment is not null || options.NativeSessions;
 Directory.CreateDirectory(dataDirectory);
 DataFolder.Claim(dataDirectory);
 ServiceLog.Init(Path.Combine(dataDirectory, "logs"), console: options.Console);
@@ -185,7 +202,7 @@ SessionDefaults sessionDefaults;
 try
 {
     sessionDefaults = SessionDefaults.Load(dataDirectory);
-    if (experiment is null) _ = PeerConfiguration.Read(PeerConfiguration.PathIn(dataDirectory));
+    if (!nativeRuntime) _ = PeerConfiguration.Read(PeerConfiguration.PathIn(dataDirectory));
 }
 catch (Exception e) when (e is InvalidDataException or FormatException or IOException or UnauthorizedAccessException)
 {
@@ -263,6 +280,7 @@ if (!OperatingSystem.IsWindows())
 
 var adapters = Adapters(options, dataDirectory);
 if (experiment is not null) adapters.RemoveAll(a => a.Name != experiment.Adapter);
+if (options.NativeSessions) adapters.RemoveAll(a => !options.Agents!.Contains(a.Name));
 foreach (var identity in adapters.OfType<IGenerationIdentity>()) { identity.RefreshGenerationIdentity(); identity.RefreshGenerationIdentity(); }
 // A native-only process has no custody of service deliveries. Do not
 // import their stores or consume the previous owner's clean marker.
@@ -270,7 +288,7 @@ SessionStore? sessions = null;
 ReportStore? reports = null;
 MailboxStore? mailbox = null;
 UiMetadataStore? uiMetadata = null;
-if (experiment is null)
+if (!nativeRuntime)
 {
     try
     {
@@ -327,14 +345,15 @@ await using var conductor = new Conductor(new ConductorOptions
     MailboxStoreFactory = mailbox is null ? null : () => mailbox,
     UiMetadataStoreFactory = uiMetadata is null ? null : () => uiMetadata,
     ReportStoreFactory = reports is null ? null : () => reports,
-    SessionCleanExit = experiment is null ? () => SessionStorage.WriteCleanMarker(dataDirectory) : null,
+    SessionCleanExit = !nativeRuntime ? () => SessionStorage.WriteCleanMarker(dataDirectory) : null,
     ServiceId = state.ServiceId,
     DefaultAgent = experiment?.Adapter ?? options.DefaultAgent,
-    NativeProcessForTests = experiment is not null,
+    NativeRuntime = nativeRuntime,
     NativeHistoryRootForTests = experiment?.Root,
-    NativeDiscoveryForTests = experiment?.Discovery,
-    FollowNativeHistoryForTests = experiment is not null,
-    ReplayNativeWorkForTests = experiment is not null,
+    NativeSelection = options.NativeSessions
+        ? NativeDiscovery.Catalog(options.DefaultAgent ?? options.Agents![0]) : experiment?.Discovery,
+    FollowNativeHistory = nativeRuntime,
+    ReplayNativeWork = nativeRuntime,
     NativeNewAdapterForTests = experiment is { Root: null, Discovery: null or { Pilot: true } } ? experiment.Adapter : null,
     NativePromptKeysForTests = experiment is { Root: null, Keys: true },
     NativeContinueAdapterForTests = experiment is { Continue: true } ? experiment.Adapter : null,
@@ -344,7 +363,7 @@ await using var conductor = new Conductor(new ConductorOptions
     AcpV2 = options.AcpV2,
     SessionDefaults = sessionDefaults,
     UnloadAfter = options.UnloadAfter ?? ConductorOptions.DefaultUnloadAfter,
-    PeerServerCommand = options.NoPeers ? null : options.PeerTurnReplies
+    PeerServerCommand = nativeRuntime || options.NoPeers ? null : options.PeerTurnReplies
         ? [Environment.ProcessPath!, "peers", "--pipe", pipeName, "--peer-turn-replies"] : [Environment.ProcessPath!, "peers", "--pipe", pipeName],
     Hosts = hosts,
     HostToken = hostToken,
@@ -360,7 +379,7 @@ await using var ahp = await AhpFaceStart(options, dataDirectory, conductor);
 
 // Drafts a client left behind in an earlier run (Zed quits without closing them), once the bridges
 // that come back after a restart had the time to resume theirs.
-if (experiment is null) _ = Task.Run(() => conductor.SweepDraftsAsync(ConductorOptions.DefaultComeBackGrace));
+if (!nativeRuntime) _ = Task.Run(() => conductor.SweepDraftsAsync(ConductorOptions.DefaultComeBackGrace));
 
 using var stop = CancellationTokenSource.CreateLinkedTokenSource(conductor.ShutdownRequested);
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; Stop(stop); };
@@ -447,8 +466,8 @@ static IAgentAdapter UpstreamAcpAdapter(ServiceOptions options, string dataDirec
     return new UpstreamV2Adapter(adapter, preferV2: options.UpstreamAcpV2.Contains(name))
     {
         // Only the child host owns this connection and its retained window.
-        Ingress = hosted && options.NativeIngressAdapterForTests == name
-            ? new NativeIngress(NativeIngress.FollowMaxRows, NativeIngress.FollowMaxBytes) : null,
+        Ingress = hosted && (options.NativeSessions || options.NativeIngressAdapterForTests == name)
+            ? new NativeIngress(NativeIngress.FollowMaxRows, NativeIngress.FollowMaxBytes, options.NativeSessions) : null,
     };
 }
 
@@ -469,6 +488,12 @@ static async Task<int> HostCommand(CommandLine line)
 {
     var options = ServiceSettings.FromCommandLine(line);
     var adapterName = line.Value("--adapter")!;
+    if (options.NativeSessions && (line.Flag("--native-test-ingress") ||
+        adapterName is not ("claude-acp" or "codex-acp") || !options.UpstreamAcpV2.Contains(adapterName)))
+    {
+        Console.Error.WriteLine("Native sessions require an upstream ACP v2 host.");
+        return CommandLine.UsageExitCode;
+    }
     if (line.Flag("--native-test-ingress"))
     {
         if (adapterName is not ("claude-acp" or "codex-acp") || !options.UpstreamAcpV2.Contains(adapterName))
@@ -530,7 +555,7 @@ static async Task<int> HostCommand(CommandLine line)
     var database = Path.Combine(data, "gorynych.db");
     // Only the ordinary host is a report producer. The private ingress
     // host starts without a database and gets neither producer callback.
-    var nativeOnly = options.NativeIngressAdapterForTests == adapterName;
+    var nativeOnly = options.NativeSessions || options.NativeIngressAdapterForTests == adapterName;
     if (!nativeOnly && (!SqliteSessionBackend.HasImportMarker(database) || !DomainImport.HasMarker(database, "reports")))
     {
         ServiceLog.Error($"host {adapterName}: storage migration is incomplete. Start the service before adapter hosts");

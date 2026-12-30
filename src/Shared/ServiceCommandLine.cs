@@ -34,6 +34,7 @@ internal sealed class CommandLine
         new("--no-peer-turn-replies", OptionKind.Flag, true, true, "Disable peer turn results"),
         new("--journal-shadow", OptionKind.Flag, true, false, "Write a v1 primary journal and a v2 diagnostic copy"),
         new("--acp-v2", OptionKind.Flag, true, false, "Enable ACP v2"),
+        new("--native-sessions", OptionKind.Flag, true, true, "Serve the native Codex and Claude ACP v2 catalogs"),
         new("--upstream-acp-v2", OptionKind.OptionalList, true, true, "Enable ACP v2 for upstream adapters"),
         new("--console", OptionKind.Flag, false, true, "Also log to console"),
         new("--adapter", OptionKind.Value, false, true, "Adapter to host"),

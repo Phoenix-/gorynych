@@ -574,7 +574,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         {
             NativeRead = hello.NativeRead && UpstreamV2Projection.IsNegotiated(init.Meta),
             NativeOwner = hello.NativeRead ? this : null,
-            ReturningWorkspaces = conductor.NativeProcessForTests && hello.NativeRead &&
+            ReturningWorkspaces = conductor.NativeRuntime && hello.NativeRead &&
                 report?["_meta"]?[GorynychProtocol.MetaHost]?["nativeWorkspaces"] is JsonObject workspaces
                 ? (JsonObject)workspaces.DeepClone() : null,
             HostId = hello.HostId, Slot = hello.Slot, Generation = hello.Generation, ProcessId = hello.ProcessId,
@@ -585,6 +585,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
                 ? () => Expected is not { } now || now.Same(hello.Generation) : null,
             ForSession = hello.Slot.Contains('.'),
         };
+        conductor.RestoreNativeRoots(Name, link, sessions);
         lock (linksGate)
         {
             if (Name == "claude" && link.Info.Meta?[GorynychProtocol.CapHostBackgroundEvidence] is JsonValue cap &&
@@ -609,7 +610,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             if (report is not null) await conductor.AdoptAsync(this, link, report, ct);
             stage = "inventory";
             phaseStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-            var inventory = conductor.NativeProcessForTests ? null : await conductor.ReconcileReportInventoryAsync(hello.HostId);
+            var inventory = conductor.NativeRuntime ? null : await conductor.ReconcileReportInventoryAsync(hello.HostId);
             inventoryElapsed = System.Diagnostics.Stopwatch.GetElapsedTime(phaseStarted);
             stage = "replay";
             var unloaded = report?["_meta"] is JsonObject meta && meta[GorynychProtocol.MetaHost] is JsonObject state
@@ -617,7 +618,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             var after = conductor.HostCursors(hello.HostId, sessions.Concat(Strings(report?["buffered"])).Distinct(StringComparer.Ordinal),
                 inventory, unloaded);
             phaseStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-            var pending = reattached && !conductor.NativeProcessForTests ? conductor.ReplyMailbox.BeginSteerReplay(hello.HostId) : null;
+            var pending = reattached && !conductor.NativeRuntime ? conductor.ReplyMailbox.BeginSteerReplay(hello.HostId) : null;
             HashSet<string>? coverage = null;
             try
             {
@@ -939,7 +940,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         if (record.HostSlot is { } slot) slots.Add(slot);
         // An abrupt stop may leave no catalog slot. Wait for the isolated
         // host before taking TurnGate, which it needs to adopt a running turn.
-        if (conductor.NativeProcessForTests && !PerSession) slots.Add(GeneralSlot);
+        if (conductor.NativeRuntime && !PerSession) slots.Add(GeneralSlot);
         foreach (var s in slots)
         {
             Task<HostLink> arrival;
@@ -1074,7 +1075,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         {
             string[] sessions;
             lock (linksGate) sessions = [.. link.Sessions];
-            if (conductor.NativeProcessForTests) sessions = Array.FindAll(sessions, conductor.VisibleSession);
+            if (conductor.NativeRuntime) sessions = Array.FindAll(sessions, conductor.VisibleSession);
             var row = new JsonObject
             {
                 ["hostId"] = link.HostId, ["slot"] = link.Slot, ["current"] = link.Current, ["forSession"] = link.ForSession,

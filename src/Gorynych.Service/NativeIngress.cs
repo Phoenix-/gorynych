@@ -50,8 +50,14 @@ internal sealed partial class NativeIngress
     readonly int maxEntries, maxBytes;
     long position, bytes;
 
-    internal NativeIngress(int maxEntries, int maxBytes)
+    internal bool FullCatalog { get; }
+    // A bounded number of simultaneous transfers is independent of the number
+    // of sessions in the directory and how many tabs have been opened before.
+    internal int ConcurrentOpenings => FullCatalog ? 64 : NativeDiscovery.Limit;
+
+    internal NativeIngress(int maxEntries, int maxBytes, bool fullCatalog = false)
     {
+        FullCatalog = fullCatalog;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxEntries);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBytes);
         this.maxEntries = maxEntries;
@@ -96,7 +102,7 @@ internal sealed partial class NativeIngress
             after = marker is null ? null : new(connection, root, position);
             if (follow && after is { } start && marker is not null)
             {
-                if (follows.Count >= NativeDiscovery.Limit) after = null;
+                if (follows.Count >= ConcurrentOpenings) after = null;
                 else follows.Add(root, new(start, marker));
             }
         }

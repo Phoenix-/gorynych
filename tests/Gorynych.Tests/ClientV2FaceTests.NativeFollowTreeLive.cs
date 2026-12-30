@@ -46,7 +46,7 @@ public sealed partial class ClientV2FaceTests
         await using (var service = new Conductor(new ConductorOptions
         {
             DataDirectory = dir, ServiceId = "follow-tree", AcpV2 = true, Hosts = hosts, HostToken = InProcessHosts.Token,
-            NativeHistoryRootForTests = root, FollowNativeHistoryForTests = true, ReplayNativeWorkForTests = true,
+            NativeHistoryRootForTests = root, FollowNativeHistory = true, ReplayNativeWork = true,
         }, [adapter]))
         {
             hosts.Service = service;

@@ -103,7 +103,7 @@ public sealed partial class ClientV2FaceTests
             await using var service = new Conductor(new ConductorOptions
             {
                 DataDirectory = dir, ServiceId = "recorded-follow", AcpV2 = true, Hosts = hosts, HostToken = InProcessHosts.Token,
-                NativeHistoryRootForTests = Session, FollowNativeHistoryForTests = true,
+                NativeHistoryRootForTests = Session, FollowNativeHistory = true,
             }, [adapter]);
             hosts.Service = service;
             service.Store.Update(Session, name, r => { r.Draft = false; r.Cwd = dir; }, durable: true);

@@ -43,12 +43,13 @@ public sealed class ConductorOptions
     internal SessionDefaults? SessionDefaults { get; init; }
     public bool JournalShadow { get; init; }
     internal bool VerifyHostJournalForTests { get; init; }
-    // A single, idle catalog root in an isolated reader. No public selector.
-    internal bool NativeProcessForTests { get; init; }
+    // Native Runtime borrows adapter history. Only isolated probes select a
+    // fixed inventory, direct input keys or a single adapter for creation.
+    internal bool NativeRuntime { get; init; }
     internal string? NativeHistoryRootForTests { get; init; }
-    internal NativeDiscovery? NativeDiscoveryForTests { get; init; }
-    internal bool FollowNativeHistoryForTests { get; init; }
-    internal bool ReplayNativeWorkForTests { get; init; }
+    internal NativeDiscovery? NativeSelection { get; init; }
+    internal bool FollowNativeHistory { get; init; }
+    internal bool ReplayNativeWork { get; init; }
     internal string? NativeNewAdapterForTests { get; init; }
     internal string? NativeContinueAdapterForTests { get; init; }
     internal bool NativePromptKeysForTests { get; init; }
@@ -179,9 +180,9 @@ public sealed partial class Conductor : IAsyncDisposable
     readonly ConcurrentDictionary<string, SessionFeed> feeds = new(StringComparer.Ordinal);
     readonly SubagentRouting subagents = new();
     internal bool AcpV2Enabled => options.AcpV2;
-    internal bool NativeProcessForTests => options.NativeProcessForTests;
+    internal bool NativeRuntime => options.NativeRuntime;
     internal bool SelectedNativeRoot(string sessionId) =>
-        options.NativeDiscoveryForTests?.Contains(sessionId) ?? ((options.NativeHistoryRootForTests ?? nativeNewRoot) == sessionId);
+        options.NativeSelection?.Contains(sessionId) ?? ((options.NativeHistoryRootForTests ?? nativeNewRoot) == sessionId);
     internal long PromptCancelEpoch(string sessionId) =>
         feeds.TryGetValue(sessionId, out var feed) ? feed.PromptCancelEpoch : 0;
 
@@ -208,7 +209,7 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         // A native reader receives state directly. The compatibility feed
         // does not see those turns and can report idle during a real turn.
-        if (NativeProcessForTests || removed.ContainsKey(sessionId) || store.Get(sessionId) is not { } record) return;
+        if (NativeRuntime || removed.ContainsKey(sessionId) || store.Get(sessionId) is not { } record) return;
         coordination?.Machines.LocalChanged();
         if (options.AcpV2 && feeds.TryGetValue(sessionId, out var feed))
             Track(feed.PublishV2BackgroundAsync());
@@ -277,7 +278,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (options.ObserveNative is { } observe) nativeReceiver = new(observe);
         Directory.CreateDirectory(options.DataDirectory);
         journalDirectory = Path.Combine(options.DataDirectory, "journal");
-        if (NativeProcessForTests)
+        if (NativeRuntime)
         {
             store = SessionStore.NativeCatalog();
             startupDrafts = [];
@@ -310,7 +311,7 @@ public sealed partial class Conductor : IAsyncDisposable
         store.Removed = r => { if (r.Listed) AnnounceList(r.SessionId, r.Agent, "removed"); };
         store.Active = AnnounceActivity;
         stoppedAgents = new HashSet<string>(options.StoppedAgents.Where(agents.ContainsKey), StringComparer.Ordinal);
-        if (NativeProcessForTests)
+        if (NativeRuntime)
         {
             StartupReportRecovery = Task.CompletedTask;
             return;
@@ -469,7 +470,7 @@ public sealed partial class Conductor : IAsyncDisposable
             feed.Handed(key);
             var adopted = new SessionFeed.AdoptedTurn(key, promptId, host.Name, hostTurn, link.HostId, kind, reportId)
             {
-                NativeOwner = NativeProcessForTests && link.NativeRead ? link.Rpc : null,
+                NativeOwner = NativeRuntime && link.NativeRead ? link.Rpc : null,
             };
             if (!feed.Adopt(adopted))
             {
@@ -700,7 +701,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (!OpensElsewhere(stale, feed)) return Move.Stay;
         // A generation change gives no authority to cancel an active
         // native reader, its question, or another root in the host.
-        if (NativeProcessForTests && (!stale.CanClose || feed.Users != 0 || feed.Clients().Length != 0)) return Move.Stay;
+        if (NativeRuntime && (!stale.CanClose || feed.Users != 0 || feed.Clients().Length != 0)) return Move.Stay;
         if (!stale.CanClose) return await TryStopWholeAsync(host, stale, holdingTurn ? sessionId : null);
         await feed.LifeGate.WaitAsync(ct);
         var turnTaken = false;
@@ -714,7 +715,7 @@ public sealed partial class Conductor : IAsyncDisposable
             }
             if (feed.AgentTurnRunning || feed.Asking > 0)
             {
-                if (!NativeProcessForTests && !holdingTurn && host.Name == "claude-acp" && feed.AgentTurnRunning && feed.Asking == 0 && feed.PendingRequests == 0 && !feed.HasBackgroundWork &&
+                if (!NativeRuntime && !holdingTurn && host.Name == "claude-acp" && feed.AgentTurnRunning && feed.Asking == 0 && feed.PendingRequests == 0 && !feed.HasBackgroundWork &&
                     feed.Adopted is null && feed.PromptsInProgress().Length == 0 &&
                     options.Time.GetUtcNow() - feed.LastActivity >= StaleAgentTurnQuiet && feed.RequestStaleTurnStop())
                 {
@@ -737,7 +738,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(MoveCloseTimeout);
                 NativeIngress.Cursor? position = null;
-                if (NativeProcessForTests && (position = feed.TakeIdleNativePosition(on)) is null) return Move.Stay;
+                if (NativeRuntime && (position = feed.TakeIdleNativePosition(on)) is null) return Move.Stay;
                 if (await CloseInAgentAsync(host, on.Rpc, sessionId, ct, timeout.Token, guardedAt: position))
                 {
                     if (host.Name == "claude-acp") feed.ClaudeMoveClosedAt = options.Time.GetTimestamp();
@@ -968,7 +969,7 @@ public sealed partial class Conductor : IAsyncDisposable
         JsonObject? unloaded = null)
     {
         var after = new JsonObject();
-        if (NativeProcessForTests)
+        if (NativeRuntime)
         {
             // The surviving host can still close an adopted turn. No
             // persisted cursor or report inventory can acknowledge it.
@@ -1063,7 +1064,7 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             // Terminal replay may precede route publication. Only the exact
             // hosted turn taken back on this RPC can release its turn gate.
-            if (NativeProcessForTests && feed.Adopted is { } held &&
+            if (NativeRuntime && feed.Adopted is { } held &&
                 held.MatchesNativeEnd(host.Name, sourceHostId, source, report) &&
                 feed.EndAdoptedIf(held) is { } finished)
                 EndAdopted(feed, finished);
@@ -1855,7 +1856,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (!removed.ContainsKey(sessionId))
             return feeds.GetOrAdd(sessionId, id =>
             {
-                var journal = NativeProcessForTests ? null : NewJournal(id);
+                var journal = NativeRuntime ? null : NewJournal(id);
                 if (journal is not null)
                     journal.TurnPresenceChanged = () =>
                     {
@@ -1868,9 +1869,9 @@ public sealed partial class Conductor : IAsyncDisposable
                     // During restart the host can replay before any client
                     // selects a root. The entire isolated process must ignore
                     // compatibility frames, including a previous creation.
-                    NativeHistoryOnly = NativeProcessForTests || SelectedNativeRoot(id),
+                    NativeHistoryOnly = NativeRuntime || SelectedNativeRoot(id),
                     NativeViewerByDefault = NativeViewerByDefault(id),
-                    NativeSelection = options.NativeDiscoveryForTests,
+                    NativeSelection = options.NativeSelection,
                     Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
                     LastClientLeft = () => IdleFromNow(id),
                     ReplayClock = options.Time,
@@ -1882,7 +1883,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 feed.CleanupActivity(options.Time.GetUtcNow());
                 return feed;
             });
-        var retired = new SessionFeed(sessionId, NativeProcessForTests ? null : NewJournal(sessionId));
+        var retired = new SessionFeed(sessionId, NativeRuntime ? null : NewJournal(sessionId));
         retired.Retire();
         return retired;
     }
@@ -1898,7 +1899,7 @@ public sealed partial class Conductor : IAsyncDisposable
 
     SessionJournal NewJournal(string sessionId)
     {
-        if (NativeProcessForTests) throw NativeHistoryUnavailable();
+        if (NativeRuntime) throw NativeHistoryUnavailable();
         // Preserve the v1 control across upgrades while paired capture is enabled.
         var journal = new SessionJournal(JournalPath(sessionId), options.JournalMaxEntries,
             writeV2Records: options.WriteV2JournalRecords && !options.JournalShadow, maxJournalBytes: options.JournalMaxBytes);
@@ -1946,7 +1947,7 @@ public sealed partial class Conductor : IAsyncDisposable
     {
         if (method == GorynychProtocol.MethodHostState)
         {
-            if (options.FollowNativeHistoryForTests && @params?["_meta"]?[NativeHostRead.Key] is JsonObject note &&
+            if (options.FollowNativeHistory && @params?["_meta"]?[NativeHostRead.Key] is JsonObject note &&
                 UpdateMetadata.Text(note["changed"]) is { } changed)
             {
                 if (source is not null && feeds.TryGetValue(changed, out var selected)) selected.WakeNative(source);
@@ -1959,14 +1960,14 @@ public sealed partial class Conductor : IAsyncDisposable
                     nativeReceiver.Offer(decoded);
                 return;
             }
-            if (NativeProcessForTests)
+            if (NativeRuntime)
             {
                 // A returning host may report a background hold before the
                 // first list rebuilds the catalog. Retake still checks the
                 // original opening and RPC. The hold alone grants no rights.
                 if (source is not null && @params?["sessionActivities"] is JsonObject running)
                 {
-                    if (NativePilot) options.NativeDiscoveryForTests!.StageBackgrounds(source, running);
+                    if (NativePilot) options.NativeSelection!.StageBackgrounds(source, running);
                     foreach (var (id, value) in running)
                         if (SelectedNativeRoot(id) && value is JsonObject activity && NativeHostRead.HasBackground(activity))
                             Feed(id).ExpectNativeBackground(source);
@@ -2063,8 +2064,8 @@ public sealed partial class Conductor : IAsyncDisposable
         // Its native ingress already has these rows, including early state.
         // A prompt on an already published sibling can be acknowledged
         // while session/new is in flight on this same host connection.
-        if (source is not null && source == openingNative && method == AcpMethods.Client.SessionUpdate &&
-            options.NativeDiscoveryForTests?.Contains(sessionId) != true) return;
+        if (source is not null && method == AcpMethods.Client.SessionUpdate && openingNative.ContainsKey(source) &&
+            (NativeCatalog ? options.NativeSelection!.OwnerOf(sessionId) != host.Name : options.NativeSelection?.Contains(sessionId) != true)) return;
         var supportsSubagents = host.Name is "codex" or "claude" || host.Name == "codex-acp" && host.IsUpstreamV2(source);
         var root = supportsSubagents ? RootOfSubagent(sessionId) : null;
         var feed = Feed(root ?? sessionId);
@@ -2434,7 +2435,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 feed.ExitUse();
             }
             if (its) ClearAgentTurnNotice(feed.SessionId);
-            if (NativeProcessForTests && feed.NativeHistoryOnly)
+            if (NativeRuntime && feed.NativeHistoryOnly)
             {
                 if (feed.Adopted is { } held && held.NativeOwner == link.Rpc && feed.EndAdoptedIf(held) is { } gone)
                     EndAdopted(feed, gone);
@@ -2555,12 +2556,12 @@ public sealed partial class Conductor : IAsyncDisposable
                 await AwaitPilotHostAsync(sessionId, ct);
             filteredPermission = UpstreamPermissionPolicy.Filter(host.Name, permission);
             if (!UpstreamPermissionPolicy.HasReject(filteredPermission) ||
-                NativeProcessForTests && (!SelectedNativeRoot(sessionId) || source is null ||
-                    NativeViewerByDefault(sessionId) && (options.NativeHistoryRootForTests is not null || options.NativeDiscoveryForTests is not null) ||
+                NativeRuntime && (!SelectedNativeRoot(sessionId) || source is null ||
+                    NativeViewerByDefault(sessionId) && (options.NativeHistoryRootForTests is not null || options.NativeSelection is not null) ||
                     source.IsClosed || host.RouteOf(sessionId)?.Rpc != source && feed.Adopted?.NativeOwner != source))
                 return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
         }
-        if (!NativeProcessForTests && request.Method == AcpMethods.Client.SessionRequestPermission &&
+        if (!NativeRuntime && request.Method == AcpMethods.Client.SessionRequestPermission &&
             PreAllowed(host.Name, filteredPermission ?? request.Params, feed) is { } optionId)
         {
             ServiceLog.Info($"{host.Name} {sessionId}: allowed {(string?)request.Params?["toolCall"]?["title"] ?? (string?)request.Params?["toolCall"]?["toolCallId"]} without asking");
@@ -2616,7 +2617,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 if (!client.IsV2 && outgoing.Method == AcpMethods.Client.SessionRequestPermission && parameters?["toolCall"] is JsonObject call)
                     SessionFeed.ProjectTerminalOutput(call, client.TakesTerminalOutput);
-                var nativeQuestion = NativeProcessForTests && filteredPermission is not null;
+                var nativeQuestion = NativeRuntime && filteredPermission is not null;
                 var reader = nativeQuestion ? feed.ActiveNativeReader(client) : null;
                 bool CanAnswer() => !nativeQuestion || reader is not null && !feed.NativeViewOnly &&
                     reader.Link.Rpc == source && host.RouteOf(sessionId)?.Rpc == source && feed.ActiveNativeReader(client) == reader;
@@ -2652,7 +2653,7 @@ public sealed partial class Conductor : IAsyncDisposable
             _ = DecodeCursor(request.Cursor);
             return new ListSessionsResponse { Sessions = [] };
         }
-        if (options.NativeDiscoveryForTests is { } discovery)
+        if (options.NativeSelection is { } discovery)
             return await ListNativePageAsync(discovery, request, agentScope, ct);
         var found = new Dictionary<string, SessionInfo>(StringComparer.Ordinal);
         var asked = new HashSet<string>(StringComparer.Ordinal);
@@ -2668,7 +2669,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 using var operation = RegisterAgentOperation(host.Name);
                 var rpc = agentScope is null && !OfferedAgents.Contains(host.Name) ? host.Running : await host.GetAsync(ct);
                 if (rpc is null) continue;
-                if (NativeProcessForTests && (options.NativeHistoryRootForTests ?? nativeNewRoot) is { } root &&
+                if (NativeRuntime && (options.NativeHistoryRootForTests ?? nativeNewRoot) is { } root &&
                     TryRestoreNativeWorkspace(host, rpc, root)) continue;
                 if (!host.CanList) continue;
                 string? cursor = null;
@@ -2678,7 +2679,7 @@ public sealed partial class Conductor : IAsyncDisposable
                         new ListSessionsRequest { Cwd = request.Cwd, Cursor = cursor }, ct);
                     foreach (var s in r.Sessions)
                     {
-                        if (NativeProcessForTests && !SelectedNativeRoot(s.SessionId)) continue;
+                        if (NativeRuntime && !SelectedNativeRoot(s.SessionId)) continue;
                         if (removed.ContainsKey(s.SessionId) || store.Get(s.SessionId) is { Listed: false }) continue;
                         var record = store.Update(s.SessionId, host.Name, rec =>
                         {
@@ -2686,7 +2687,7 @@ public sealed partial class Conductor : IAsyncDisposable
                             rec.Cwd = FolderPath.Normalize(s.Cwd);
                             // A native title may be an entire prompt. Describe can return
                             // it from this page without putting the body in the catalog.
-                            if (!NativeProcessForTests && s.Title is { Length: > 0 } t && rec.TitleSource != SpawnTitle)
+                            if (!NativeRuntime && s.Title is { Length: > 0 } t && rec.TitleSource != SpawnTitle)
                             {
                                 rec.Title = t;
                                 rec.TitleSource = "agent";
@@ -2699,7 +2700,7 @@ public sealed partial class Conductor : IAsyncDisposable
                         });
                         if (record is { Listed: true } && (includeArchived || !record.Archived)) found[s.SessionId] = Describe(record, s);
                     }
-                    if (NativeProcessForTests && found.Count != 0) break;
+                    if (NativeRuntime && found.Count != 0) break;
                     cursor = r.NextCursor;
                     if (cursor is null) { asked.Add(host.Name); break; }
                 }
@@ -2711,7 +2712,7 @@ public sealed partial class Conductor : IAsyncDisposable
         }
         foreach (var r in store.All())
         {
-            if (NativeProcessForTests && !SelectedNativeRoot(r.SessionId)) continue;
+            if (NativeRuntime && !SelectedNativeRoot(r.SessionId)) continue;
             if (found.ContainsKey(r.SessionId) || !r.Listed || (r.Archived && !includeArchived)) continue;
             // A scoped client sees its whole native family: a session another member owns (a child
             // spawned on codex, seen from codex-acp) is the same native session, and opening it here
@@ -2765,7 +2766,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (metadataStore is not null) meta[AttributesKey] = metadataStore.Get(r.SessionId);
         else meta.Remove(AttributesKey);
         meta[GorynychProtocol.MetaAgent] = r.Agent;
-        if (NativeProcessForTests)
+        if (NativeRuntime)
         {
             meta.Remove(GorynychProtocol.MetaSessionState);
             if (feeds.TryGetValue(r.SessionId, out var current))
@@ -2796,7 +2797,7 @@ public sealed partial class Conductor : IAsyncDisposable
         JsonObject? initialAttributes = null;
         if (request.Meta?.ContainsKey(AttributesKey) == true)
         {
-            if (NativeProcessForTests) throw NativeHistoryUnavailable();
+            if (NativeRuntime) throw NativeHistoryUnavailable();
             initialAttributes = request.Meta[AttributesKey] as JsonObject ?? throw new JsonRpcException(JsonRpcException.InvalidParams, "gorynych/attributes must be an object");
             initialAttributes = initialAttributes.DeepClone().AsObject();
             if (!client.ServiceGroups) ResolveLegacyAttributes(initialAttributes);
@@ -2807,14 +2808,15 @@ public sealed partial class Conductor : IAsyncDisposable
         var host = Agent((string?)request.Meta?[GorynychProtocol.MetaAgent] ?? client.AgentScope);
         using var operation = RegisterAgentOperation(host.Name);
         if (IsStopping(host.Name)) throw Unavailable(host.Name);
-        if (NativeProcessForTests && options.NativeNewAdapterForTests != host.Name) throw NativeHistoryUnavailable();
-        if (options.NativeNewAdapterForTests == host.Name && options.FollowNativeHistoryForTests)
+        if (NativeCatalog && host.Name != (client.AgentScope ?? DefaultAgent)) throw NativeHistoryUnavailable();
+        if (NativeRuntime && !NativeCatalog && options.NativeNewAdapterForTests != host.Name) throw NativeHistoryUnavailable();
+        if ((NativeCatalog || options.NativeNewAdapterForTests == host.Name) && options.FollowNativeHistory)
         {
             if (!client.IsV2 || client.IsV2Bridge && !NativePilot || initialAttributes is not null ||
                 NativePilot && (!Path.IsPathFullyQualified(request.Cwd) || request.McpServers is { Count: > 0 }) ||
                 request.Meta?[GorynychProtocol.MetaConfigOptions] is not null || options.NativeHistoryRootForTests is not null)
                 throw NativeHistoryUnavailable();
-            if (!NativeProcessForTests) request.Meta = PeerMetaFor(host, request.Meta);
+            if (!NativeRuntime) request.Meta = PeerMetaFor(host, request.Meta);
             return await NewNativeAsync(host, client, request, afterAnswer, ct);
         }
         // A client's explicit choices, then the service's defaults for what it did not choose. They
@@ -3232,7 +3234,7 @@ public sealed partial class Conductor : IAsyncDisposable
 
     void SaveUpstreamConfig(string agent, string sessionId, JsonNode? state, bool duringOpen = false, JsonRpcConnection? source = null)
     {
-        if (NativeProcessForTests || agent is not ("claude-acp" or "codex-acp") || state is not JsonObject obj || obj["configOptions"] is not JsonArray) return;
+        if (NativeRuntime || agent is not ("claude-acp" or "codex-acp") || state is not JsonObject obj || obj["configOptions"] is not JsonArray) return;
         var choices = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var option in ConfigOptions(obj))
             if (TextOf(option["type"]) == "select" && SessionConfigOptions.AllowedCategories.Contains(TextOf(option["category"]) ?? "") &&
@@ -3412,13 +3414,13 @@ public sealed partial class Conductor : IAsyncDisposable
             ? uri : null;
 
     /// <summary>Resolves a session ID the client names, refreshing from the agents if needed.</summary>
-    internal async Task<SessionRecord> FindAsync(string sessionId, CancellationToken ct)
+    internal async Task<SessionRecord> FindAsync(string sessionId, CancellationToken ct, string? scope = null)
     {
         if (NativeCreationHidden) throw NativeHistoryUnavailable();
-        if (options.NativeDiscoveryForTests is { } discovery)
-            return await FindNativeRootAsync(discovery, sessionId, ct);
+        if (options.NativeSelection is { } discovery)
+            return await FindNativeRootAsync(discovery, sessionId, ct, scope);
         var known = store.Get(sessionId);
-        if (known is null && NativeProcessForTests)
+        if (known is null && NativeRuntime)
         {
             // No catalog survives a native process restart. Simultaneous
             // readers share the first successful discovery. A cancelled
@@ -4170,7 +4172,7 @@ public sealed partial class Conductor : IAsyncDisposable
         {
             if (!client.IsV2Bridge && idempotencyKey is not null && options.NativePromptKeysForTests)
                 return await SendNativeKeyAsync(selected, client, request, idempotencyKey, ct);
-            if (idempotencyKey is not null || client.IsV2Bridge && !NativeProcessForTests)
+            if (idempotencyKey is not null || client.IsV2Bridge && !NativeRuntime)
                 throw new JsonRpcException(JsonRpcException.InvalidParams, "Native input requires an unkeyed prompt on an allowed connection.");
             var insertion = new SessionFeed.V2Insertion();
             var turn = SendNativePromptAsync(selected, client, request, insertion, ct);
@@ -4178,7 +4180,7 @@ public sealed partial class Conductor : IAsyncDisposable
             return new JsonObject { ["messageId"] = insertion.MessageId };
         }
 
-        if (NativeProcessForTests) throw NativeHistoryUnavailable();
+        if (NativeRuntime) throw NativeHistoryUnavailable();
         if (idempotencyKey is null)
         {
             var insertion = new SessionFeed.V2Insertion();
@@ -5421,8 +5423,8 @@ public sealed partial class Conductor : IAsyncDisposable
     async Task<SessionUse> UseAsync(string sessionId, CancellationToken ct, string? requestedAgent = null,
         bool preferCurrentOwnerIfBlocked = false, SessionOpenTiming? timing = null, bool nativeStart = false)
     {
-        if (NativeProcessForTests && !SelectedNativeRoot(sessionId)) throw NativeHistoryUnavailable();
-        var found = await FindAsync(sessionId, ct); // an unknown ID fails here, before a feed exists for it
+        if (NativeRuntime && !NativeCatalog && !SelectedNativeRoot(sessionId)) throw NativeHistoryUnavailable();
+        var found = await FindAsync(sessionId, ct, NativeCatalog ? requestedAgent : null); // an unknown ID fails here, before a feed exists for it
         var feed = Feed(sessionId);
         timing?.Identify(feed, found.Agent);
         using (timing?.Measure(OpenPhase.Queue)) await feed.LifeGate.WaitAsync(ct);
@@ -5452,6 +5454,12 @@ public sealed partial class Conductor : IAsyncDisposable
         SessionOpenTiming? timing = null, bool nativeStart = false)
     {
         var explicitAgent = (string?)meta?[GorynychProtocol.MetaAgent];
+        if (NativeCatalog)
+        {
+            var scope = client.AgentScope ?? DefaultAgent;
+            if (explicitAgent is not null && explicitAgent != scope) throw NativeHistoryUnavailable();
+            return UseAsync(sessionId, ct, scope, timing: timing, nativeStart: nativeStart);
+        }
         return UseAsync(sessionId, ct, explicitAgent ?? client.AgentScope, preferCurrentOwnerIfBlocked: explicitAgent is null,
             timing: timing, nativeStart: nativeStart);
     }
@@ -6973,7 +6981,7 @@ public sealed partial class Conductor : IAsyncDisposable
         if (store.Get(sessionId) is not { } record || !agents.TryGetValue(record.Agent, out var host)) return;
         if (host.RouteOf(sessionId) is not { CanClose: true } on) return;
         NativeIngress.Cursor? position = null;
-        if (NativeProcessForTests && (position = feed?.TakeIdleNativePosition(on)) is null) return;
+        if (NativeRuntime && (position = feed?.TakeIdleNativePosition(on)) is null) return;
         if (await CloseInAgentAsync(host, on.Rpc, sessionId, cleanupStop.Token, idle: feed, guardedAt: position))
             ServiceLog.Info($"{record.Agent} {sessionId}: unloaded from its agent, {why(host)}");
     }
@@ -7113,7 +7121,7 @@ public sealed partial class Conductor : IAsyncDisposable
         var listed = before?.Listed ?? false;
         // Discovering an existing workspace on open is local bookkeeping.
         // The adapter list did not acquire a new dialog.
-        if (options.NativeDiscoveryForTests is { } discovery && (!listed || !discovery.Contains(after.SessionId))) return;
+        if (options.NativeSelection is { } discovery && (!listed || !discovery.Contains(after.SessionId))) return;
         if (!listed && after.Listed) AnnounceList(after.SessionId, after.Agent, "added");
         else if (listed && !after.Listed) AnnounceList(after.SessionId, after.Agent, "removed");
         else if (!after.Listed) return;
@@ -7608,7 +7616,7 @@ public sealed partial class Conductor : IAsyncDisposable
         ["dataDirectory"] = options.DataDirectory,
         ["dataFolderOpen"] = options.DataFolderOpen,
         ["clients"] = clients.Count,
-        ["sessions"] = NativeProcessForTests ? store.All().Count(r => VisibleSession(r.SessionId)) : store.All().Count,
+        ["sessions"] = NativeRuntime ? store.All().Count(r => VisibleSession(r.SessionId)) : store.All().Count,
         ["pendingRequests"] = feeds.Values.Sum(f => VisibleSession(f.SessionId) ? f.PendingRequests : 0),
         ["restarting"] = draining,
         ["hosts"] = options.Hosts is not null,
@@ -7751,7 +7759,7 @@ public sealed partial class Conductor : IAsyncDisposable
         // connections are closed, so nothing more comes (SessionFeed.HostCursor).
         // For a restart, the turns that go on in the hosts too, so the next one can end those that no
         // host brings back (SettleHostPromptsAsync).
-        if (options.Hosts is not null && !NativeProcessForTests)
+        if (options.Hosts is not null && !NativeRuntime)
             foreach (var feed in feeds.Values)
             {
                 if (feed.Retired || store.Get(feed.SessionId) is not { } record) continue;
@@ -7781,13 +7789,13 @@ public sealed partial class Conductor : IAsyncDisposable
                     });
             }
         if (coordination is not null) await StopMailboxAsync();
-        if (!NativeProcessForTests && options.SessionCleanExit is { } markClean)
+        if (!NativeRuntime && options.SessionCleanExit is { } markClean)
         {
             try { store.FlushDurable(); markClean(); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             { ServiceLog.Warn($"sessions: could not mark a clean shutdown: {error.Message}"); }
         }
-        else if (!NativeProcessForTests) store.Flush();
+        else if (!NativeRuntime) store.Flush();
         shutdown.Dispose();
         cleanupStop.Dispose();
     }

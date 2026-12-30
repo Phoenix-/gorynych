@@ -14,9 +14,9 @@ public sealed partial class ClientV2FaceTests
         var hosts = new InProcessHosts(_ => adapter) { Ingress = ingress };
         var service = new Conductor(new ConductorOptions
         {
-            DataDirectory = dir, ServiceId = "native-continue", AcpV2 = true, FollowNativeHistoryForTests = true,
+            DataDirectory = dir, ServiceId = "native-continue", AcpV2 = true, FollowNativeHistory = true,
             Hosts = hosts, HostToken = InProcessHosts.Token, NativeHistoryRootForTests = root,
-            NativeContinueAdapterForTests = readOnly ? null : adapter.Name, ReplayNativeWorkForTests = true,
+            NativeContinueAdapterForTests = readOnly ? null : adapter.Name, ReplayNativeWork = true,
         }, [adapter]);
         hosts.Service = service;
         service.Store.Update(root, adapter.Name, r => { r.Draft = false; r.Cwd = cwd; }, durable: true);

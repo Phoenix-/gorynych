@@ -32,7 +32,7 @@ public sealed partial class Conductor
                     (refresh is null || feed.PeerStillCurrent(previous!, refresh)));
 
             var id = Guid.NewGuid();
-            var work = options.ReplayNativeWorkForTests;
+            var work = options.ReplayNativeWork;
             var transfer = new SessionFeed.NativeTransfer(feed, work);
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
             Task<JsonNode?>? response = null;

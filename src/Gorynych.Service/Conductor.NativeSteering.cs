@@ -10,11 +10,11 @@ public sealed partial class Conductor
 {
     // The pair of direct MCP test clients can also opt in on their freshly
     // created, unkeyed roots. A later resume cannot recreate that opening.
-    internal bool NativeDirectSteering => NativeProcessForTests && options.NativeDiscoveryForTests is null &&
+    internal bool NativeDirectSteering => NativeRuntime && options.NativeSelection is null &&
         options.NativeNewAdapterForTests is not null && !options.NativePromptKeysForTests;
 
     string? SteeringAdapter(ClientConnection client, string root, SessionFeed.NativeReader sender) =>
-        NativePilot && options.NativeDiscoveryForTests?.CanWrite(root) == true ? options.NativeContinueAdapterForTests :
+        NativePilot && options.NativeSelection?.CanWrite(root) == true ? ContinueAdapter(root) :
         NativeDirectSteering && client.NativeSteeringIds && !client.IsV2Bridge && sender.Created &&
             nativeCreationPublished && nativeNewRoot == root ? options.NativeNewAdapterForTests : null;
 

@@ -52,9 +52,9 @@ public sealed partial class Conductor
 {
     internal NativePeerApprovals.Offer? CheckNativePeers(ClientConnection client, string root, JsonNode? servers)
     {
-        if (!NativeProcessForTests || servers is null or JsonArray { Count: 0 }) return null;
+        if (!NativeRuntime || servers is null or JsonArray { Count: 0 }) return null;
         if (!NativePilot || !client.IsV2 || client.IsV2Bridge || client.Held.Count != 0 ||
-            options.NativeDiscoveryForTests is not { Peers: { } pins } selection ||
+            options.NativeSelection is not { Peers: { } pins } selection ||
             !selection.Writers.Contains(root, StringComparer.Ordinal)) throw NativeHistoryUnavailable();
         return pins.Check(selection.Adapter, root, servers);
     }
