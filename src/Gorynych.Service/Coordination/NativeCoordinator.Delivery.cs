@@ -63,16 +63,22 @@ internal sealed partial class NativeCoordinator
         foreach (var target in mailbox.PendingRecipients())
         {
             var key = Address(target);
-            if (!queues.TryAdd(key, new())) throw new InvalidDataException("Ambiguous native queue.");
+            if (queues.ContainsKey(key)) throw new InvalidDataException("Ambiguous native queue.");
             foreach (var row in mailbox.Read(target, 0, QueueLimit + 1, pendingOnly: true))
             {
-                if (queues[key].Count >= QueueLimit || Text(row["recipient"]) != target ||
+                if (queues.GetValueOrDefault(key)?.Count >= QueueLimit || Text(row["recipient"]) != target ||
                     Text(row["delivery"]) is not ("queue" or "steer") || !RequestId(Text(row["id"])) ||
                     row["assignmentId"] is not null || row["delegation"]?.GetValue<bool>() == true)
                     throw new InvalidDataException("Invalid native queue entry.");
                 var letter = new Letter(row, 0, 0);
-                letter.Uncertain = letter.Steer || row["started"]?.GetValue<bool>() == true;
-                queues[key].Enqueue(letter);
+                letter.Uncertain = row["started"]?.GetValue<bool>() == true;
+                if (letter.Steer && !letter.Uncertain)
+                {
+                    if (!Expire(letter)) throw new InvalidDataException("Cannot settle an expired correction.");
+                    continue;
+                }
+                if (!queues.TryGetValue(key, out var queue)) queues.Add(key, queue = new());
+                queue.Enqueue(letter);
             }
         }
     }
@@ -87,7 +93,7 @@ internal sealed partial class NativeCoordinator
         if (!Selected(Address(letter.Sender)) || letter.Recipient != target.Address) return;
         if (!target.CanWrite(letter))
         {
-            if (letter.Steer) letter.Uncertain = true;
+            if (letter.Steer) StartWorker(letter, () => RetireSteer(target, letter));
             return;
         }
         long revision = target.Revision;
@@ -118,21 +124,39 @@ internal sealed partial class NativeCoordinator
         });
     }
 
+    // A turn-bound correction that provably never reached the writer has
+    // expired. Keep its failure on the durable row and release the next head.
+    bool Expire(Letter letter) =>
+        mailbox.MarkFailed(letter.Id, letter.Recipient, "Turn ended before peer dispatch.", expectedSequence: letter.Sequence);
+
+    Task RetireSteer(Opening target, Letter letter)
+    {
+        bool retired = false;
+        try { retired = Expire(letter); }
+        catch { Fail(); }
+        finally { Finish(target, letter, inserted: false, retired: retired); }
+        return Task.CompletedTask;
+    }
+
     async Task DeliverAsync(Opening target, NativePeerSubmit submit, Letter letter, long revision)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, target.Lifetime);
         limit.CancelAfter(TimeSpan.FromMinutes(2));
         var ct = limit.Token;
         var evidence = new Attempt(letter);
-        int invoked = 0;
-        bool inserted = false;
+        bool invoked = false, ended = false, claiming = false, inserted = false;
         bool Current() => !ct.IsCancellationRequested && letter.Active && Head(target.Key) == letter &&
             target.Revision == revision && target.CanWrite(letter);
 
         bool TryCommit()
         {
-            if (Interlocked.Exchange(ref invoked, 1) != 0) return false;
-            lock (gate) if (!Current()) return false;
+            lock (gate)
+            {
+                if (ended || invoked) return false;
+                invoked = true;
+                if (!Current()) return false;
+                claiming = true;
+            }
             // Do not block ordered state/user observations behind SQLite.
             // Recheck the grant and the turn after the durable claim.
             var claim = mailbox.ClaimAcpHead(letter.Recipient, target.Key.Agent, letter.Sequence, steer: letter.Steer);
@@ -140,7 +164,7 @@ internal sealed partial class NativeCoordinator
             lock (gate)
             {
                 letter.Claim = claim;
-                if (!Current()) return false;
+                if (ended || !Current()) return false;
                 target.Attempt = evidence;
                 return true;
             }
@@ -165,18 +189,36 @@ internal sealed partial class NativeCoordinator
             inserted = mailbox.ConfirmAcpInsertion(claim, id);
         }
         catch (Exception) { /* Disconnects, lost replies and storage failures cannot justify a resend. */ }
-        finally { Finish(target, letter, inserted); }
+        finally
+        {
+            // If TryCommit never got as far as the database there is no
+            // attempt to replay. A queue head can wait for a fresh idle.
+            // Close the capability even if the callback returns it late.
+            lock (gate) ended = true;
+            if (claiming) Finish(target, letter, inserted);
+            else if (letter.Steer) await RetireSteer(target, letter);
+            else
+            {
+                lock (gate)
+                {
+                    letter.Active = false;
+                    if (published.TryGetValue(target.Key, out var live) &&
+                        (live != target || live.Revision != revision)) Wake(live);
+                }
+            }
+        }
     }
 
-    void Finish(Opening target, Letter letter, bool inserted)
+    void Finish(Opening target, Letter letter, bool inserted, bool retired = false)
     {
         lock (gate)
         {
             target.Attempt = null;
             letter.Active = false;
-            letter.Uncertain = !inserted;
+            letter.Uncertain = !inserted && !retired;
             letter.Inserted.TrySetResult(inserted);
-            if (!inserted) return;
+            if (letter.Uncertain) return;
+            if (retired) rejected++;
             var queue = queues[target.Key];
             queue.Dequeue();
             if (queue.Count == 0) queues.Remove(target.Key);

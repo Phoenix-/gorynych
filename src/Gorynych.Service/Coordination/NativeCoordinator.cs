@@ -32,7 +32,7 @@ internal sealed partial class NativeCoordinator : INativeCoordinator
     readonly HashSet<Task> workers = [];
     long generation;
     bool closed, failed;
-    int accepting;
+    int accepting, rejected;
     Task? shutdown;
 
     internal static NativeCoordinator Start(NativeCoordinatorOptions options, NativeArchiveOverlay? archive = null) =>
@@ -93,7 +93,7 @@ internal sealed partial class NativeCoordinator : INativeCoordinator
                     if (letter.Active) inFlight++;
                     else if (letter.Uncertain) uncertain++;
                     else waiting++;
-            return new(published.Count, waiting, inFlight, uncertain, holds.Snapshot().Length);
+            return new(published.Count, waiting, inFlight, uncertain, holds.Count) { Rejected = rejected };
         }
     }
 
@@ -133,15 +133,18 @@ internal sealed partial class NativeCoordinator : INativeCoordinator
     {
         lock (gate)
         {
+            if (shutdown is not null) return new(shutdown);
             closed = true;
-            return new(shutdown ??= CloseAsync());
+            foreach (var opening in offers.Values.ToArray()) opening.Revoke();
+            return new(shutdown = CloseAsync(workers.ToArray()));
         }
     }
 
-    async Task CloseAsync()
+    async Task CloseAsync(Task[] outstanding)
     {
-        foreach (var opening in offers.Values.ToArray()) opening.Revoke();
-        var outstanding = workers.ToArray();
+        // Admission can be in COMMIT and need the observation gate again.
+        // Never wait on it while holding that gate, even for an idle pipe.
+        await Task.Yield();
         await stop.CancelAsync();
         try { await Task.WhenAll(listeners.Concat(outstanding)).ConfigureAwait(false); }
         finally

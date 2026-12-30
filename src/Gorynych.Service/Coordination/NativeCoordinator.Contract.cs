@@ -21,7 +21,10 @@ internal interface INativeCoordinator : IAsyncDisposable
 }
 
 internal readonly record struct NativeCoordinatorStatus(
-    int Openings, int Pending, int InFlight, int Uncertain, int Held);
+    int Openings, int Pending, int InFlight, int Uncertain, int Held)
+{
+    internal int Rejected { get; init; }
+}
 
 internal interface INativePeerOpening : IDisposable
 {

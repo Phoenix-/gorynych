@@ -25,13 +25,17 @@ internal sealed class NativeRootFlags
     static readonly UTF8Encoding Utf8 = new(false, true);
     readonly Lock write = new();
     readonly string file;
-    volatile HashSet<NativePeerAddress> current;
+    // A parent stop can survive a profile change without conferring any
+    // parent privileges. A user stop always takes precedence.
+    readonly bool holds;
+    volatile Dictionary<NativePeerAddress, bool> current;
     string? saved;
 
     internal NativeRootFlags(string directory, string name)
     {
         if (!Path.IsPathFullyQualified(directory) || name is not ("archive" or "holds"))
             throw new ArgumentException("Expected a private native data directory.");
+        holds = name == "holds";
         file = Path.Combine(directory, name + ".json");
         saved = Read();
         current = saved is null ? [] : Parse(saved);
@@ -41,21 +45,26 @@ internal sealed class NativeRootFlags
         key.Agent is "codex-acp" or "claude-acp" && key.Root is { Length: > 0 and <= 512 } &&
         key.Root.Trim() == key.Root && !key.Root.Any(char.IsControl);
 
-    internal bool Contains(NativePeerAddress key) => current.Contains(key);
-    internal NativePeerAddress[] Snapshot() => [.. current];
+    internal bool Contains(NativePeerAddress key) => current.ContainsKey(key);
+    internal string? HeldBy(NativePeerAddress key) =>
+        holds && current.TryGetValue(key, out var parent) ? parent ? "parent" : "user" : null;
+    internal int Count => current.Count;
 
     internal bool Set(NativePeerAddress key, bool value)
     {
         if (!Valid(key)) throw new ArgumentException("Invalid native root address.");
         lock (write)
         {
-            if (current.Contains(key) == value) return false;
-            var next = new HashSet<NativePeerAddress>(current);
-            if (value) next.Add(key);
+            if (current.TryGetValue(key, out var parent) == value && !parent) return false;
+            var next = new Dictionary<NativePeerAddress, bool>(current);
+            if (value) next[key] = false;
             else next.Remove(key);
             var roots = new JsonArray();
-            foreach (var item in next.OrderBy(k => k.Agent, StringComparer.Ordinal).ThenBy(k => k.Root, StringComparer.Ordinal))
-                roots.Add((JsonNode)new JsonArray(item.Agent, item.Root));
+            foreach (var item in next.Keys.OrderBy(k => k.Agent, StringComparer.Ordinal).ThenBy(k => k.Root, StringComparer.Ordinal))
+            {
+                JsonNode row = next[item] ? new JsonArray(item.Agent, item.Root, "parent") : new JsonArray(item.Agent, item.Root);
+                roots.Add(row);
+            }
             var text = new JsonObject { ["version"] = 1, ["roots"] = roots }.ToJsonString();
             if (Utf8.GetByteCount(text) > MaxBytes) throw new IOException("Too many native root flags.");
             var folder = Path.GetDirectoryName(file)!;
@@ -83,18 +92,20 @@ internal sealed class NativeRootFlags
         catch (DirectoryNotFoundException) { return null; }
     }
 
-    static HashSet<NativePeerAddress> Parse(string text)
+    Dictionary<NativePeerAddress, bool> Parse(string text)
     {
         try
         {
             if (JsonNode.Parse(text, documentOptions: new() { AllowDuplicateProperties = false }) is not JsonObject { Count: 2 } doc ||
                 doc["version"] is not JsonValue v || !v.TryGetValue<int>(out var version) || version != 1 ||
                 doc["roots"] is not JsonArray rows) throw new InvalidDataException("Invalid native metadata.");
-            var keys = new HashSet<NativePeerAddress>();
+            var keys = new Dictionary<NativePeerAddress, bool>();
             foreach (var row in rows)
             {
-                if (row is not JsonArray { Count: 2 } pair || UpdateMetadata.Text(pair[0]) is not { } agent ||
-                    UpdateMetadata.Text(pair[1]) is not { } root || !Valid(new(agent, root)) || !keys.Add(new(agent, root)))
+                if (row is not JsonArray { Count: 2 or 3 } pair ||
+                    pair.Count == 3 && (!holds || UpdateMetadata.Text(pair[2]) != "parent") ||
+                    UpdateMetadata.Text(pair[0]) is not { } agent || UpdateMetadata.Text(pair[1]) is not { } root ||
+                    !Valid(new(agent, root)) || !keys.TryAdd(new(agent, root), pair.Count == 3))
                     throw new InvalidDataException("Invalid native metadata entry.");
             }
             return keys;

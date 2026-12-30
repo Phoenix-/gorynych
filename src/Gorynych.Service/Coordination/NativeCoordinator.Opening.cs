@@ -19,6 +19,9 @@ internal sealed partial class NativeCoordinator
         bool input, cancelled, disposed;
         string state = "unknown";
         int? background;
+        // Keep retry identities for this grant even after a delivered row
+        // is trimmed from the bounded store. An expired ID cannot become new.
+        internal readonly HashSet<string> Requests = new(StringComparer.Ordinal);
         internal readonly string Token = Guid.NewGuid().ToString("N");
         internal readonly long Generation;
         internal long Revision { get; private set; }
@@ -186,6 +189,7 @@ internal sealed partial class NativeCoordinator
             if (Submit is not null) owner.published.Remove(Key);
             Submit = null;
             inputs.Clear();
+            Requests.Clear();
             _ = lifetime.CancelAsync();
         }
 

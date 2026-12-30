@@ -88,7 +88,10 @@ internal sealed partial class NativeCoordinator
             var item = new JsonObject
             {
                 ["session_id"] = target.Key.Root, ["agent"] = target.Key.Agent,
-                ["status"] = target.Held ? "held (stopped by the user)" : "open",
+                ["status"] = holds.HeldBy(target.Key) switch
+                {
+                    "user" => "held (stopped by the user)", "parent" => "held (stopped by its parent)", _ => "open",
+                },
                 ["title"] = target.Title, ["cwd"] = target.Cwd,
                 ["updated_at"] = target.Updated.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
             };
@@ -121,7 +124,7 @@ internal sealed partial class NativeCoordinator
         var original = reply ? mailbox.Find(destination) : null;
         Opening target;
         long turn;
-        bool held;
+        string? held;
         lock (gate)
         {
             ct.ThrowIfCancellationRequested();
@@ -133,12 +136,17 @@ internal sealed partial class NativeCoordinator
                     !reply && Address(recipient).Root != destination ||
                     delivery is not null && Text(existing["delivery"]) != delivery)
                     throw Denied("request_conflict");
-                return Receipt(id, Text(existing["delivery"])!, held: false);
+                if (existing["error"] is not null) throw Denied("delivery_failed");
+                return Receipt(id, Text(existing["delivery"])!, (bool?)existing["delivered"] == true ? null :
+                    holds.HeldBy(Address(recipient)));
             }
+            if (sender.Requests.Contains(id)) throw Denied("request_expired");
             if (reply)
             {
                 if (original is null || Text(original["recipient"]) != sender.Address ||
                     Text(original["sender"]) is not { } source || (bool?)original["delivered"] != true ||
+                    original["error"] is not null || original["handoffUncertain"] is not null ||
+                    Text(original["acpSubmission"]?["messageId"]) is not { Length: > 0 } ||
                     !published.TryGetValue(Address(source), out target!) || target.Address != source)
                     throw Denied("unconfirmed_letter");
             }
@@ -147,10 +155,12 @@ internal sealed partial class NativeCoordinator
             var head = Head(target.Key);
             if (head is not null && (head.Uncertain || head.Recipient != target.Address ||
                 queues[target.Key].Count >= QueueLimit)) throw Denied("recipient_unavailable");
-            held = target.Held;
+            held = holds.HeldBy(target.Key);
             delivery ??= reply && target.Running && head is null ? "steer" : "queue";
             if (delivery == "steer" && (!target.Running || head is not null)) throw Denied("no_current_turn");
             turn = target.Revision;
+            if (sender.Requests.Count >= 8192) throw Denied("reopen_sender");
+            sender.Requests.Add(id);
             accepting++;
         }
 
@@ -166,7 +176,7 @@ internal sealed partial class NativeCoordinator
                 if (!queues.TryGetValue(target.Key, out var queue)) queues.Add(target.Key, queue = new());
                 queue.Enqueue(letter);
                 if (published.TryGetValue(target.Key, out var current)) Wake(current);
-                else if (letter.Steer) letter.Uncertain = true;
+                else if (letter.Steer && Available) StartWorker(letter, () => RetireSteer(target, letter));
             }
             return Receipt(id, delivery, held);
         }
@@ -178,13 +188,13 @@ internal sealed partial class NativeCoordinator
         finally { lock (gate) accepting--; }
     }
 
-    static JsonObject Receipt(string id, string delivery, bool held)
+    static JsonObject Receipt(string id, string delivery, string? held)
     {
         var row = new JsonObject
         {
-            ["status"] = held ? "held" : "accepted", ["messageId"] = id, ["delivery"] = delivery,
+            ["status"] = held is null ? "accepted" : "held", ["messageId"] = id, ["delivery"] = delivery,
         };
-        if (held) row["heldBy"] = "user";
+        if (held is not null) row["heldBy"] = held;
         return row;
     }
 }
