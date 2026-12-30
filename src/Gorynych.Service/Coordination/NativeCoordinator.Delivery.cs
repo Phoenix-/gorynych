@@ -140,8 +140,8 @@ internal sealed partial class NativeCoordinator
 
     async Task DeliverAsync(Opening target, NativePeerSubmit submit, Letter letter, long revision)
     {
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, target.Lifetime);
-        limit.CancelAfter(TimeSpan.FromMinutes(2));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2), time);
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, target.Lifetime, deadline.Token);
         var ct = limit.Token;
         var evidence = new Attempt(letter);
         bool invoked = false, ended = false, claiming = false, inserted = false;
@@ -188,6 +188,12 @@ internal sealed partial class NativeCoordinator
             {
                 letter.Claim = claim;
                 if (ended || !Current()) return false;
+                // The deadline bounds admission and permission, not an
+                // already claimed input. A native harness can be compacting
+                // for minutes before it returns the ID or echoes the text.
+                // Only loss of this opening or shutdown ends that wait.
+                deadline.CancelAfter(Timeout.InfiniteTimeSpan);
+                if (!Current()) return false;
                 target.Attempt = evidence;
                 return true;
             }

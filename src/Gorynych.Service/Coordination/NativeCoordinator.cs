@@ -30,6 +30,7 @@ internal sealed partial class NativeCoordinator : INativeCoordinator
     readonly Dictionary<NativePeerAddress, Opening> published = [];
     readonly Dictionary<NativePeerAddress, Queue<Letter>> queues = [];
     readonly HashSet<Task> workers = [];
+    readonly TimeProvider time;
     long generation;
     bool closed, failed;
     int accepting, rejected;
@@ -44,6 +45,7 @@ internal sealed partial class NativeCoordinator : INativeCoordinator
             !Path.IsPathFullyQualified(options.DataDirectory))
             throw new ArgumentException("Expected the service executable and private coordination directory.");
         executable = options.ServiceExecutable;
+        time = options.Time;
         this.archive = archive;
         allowed = options.Allowed?.ToHashSet();
         if (allowed?.Any(key => !NativeRootFlags.Valid(key)) == true)

@@ -10,7 +10,10 @@ internal readonly record struct NativePeerAddress(string Agent, string Root);
 // Null allows both supported adapters. An explicit set is exact and
 // excludes creation (the ID returned by session/new cannot be preselected).
 internal sealed record NativeCoordinatorOptions(
-    string ServiceExecutable, string DataDirectory, IReadOnlyCollection<NativePeerAddress>? Allowed = null);
+    string ServiceExecutable, string DataDirectory, IReadOnlyCollection<NativePeerAddress>? Allowed = null)
+{
+    internal TimeProvider Time { get; init; } = TimeProvider.System;
+}
 
 internal interface INativeCoordinator : IAsyncDisposable
 {
