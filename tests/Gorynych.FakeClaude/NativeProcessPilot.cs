@@ -77,6 +77,22 @@ internal static partial class NativeProcessAgent
                     NewChild("after-child");
                     return;
                 case "session/resume" when selected is not null:
+                    if (parameters["mcpServers"] is JsonArray { Count: 1 } servers &&
+                        File.Exists(Path.Combine(home, "pair-observer")))
+                    {
+                        // Only the synthetic adapter uses this local handoff.
+                        // Never put a server declaration or token on disk.
+                        var channel = Guid.ParseExact(File.ReadAllText(Path.Combine(home, "pair-observer")), "N");
+                        await using var port = new System.IO.Pipes.NamedPipeClientStream(".", "pair-" + channel.ToString("N"),
+                            System.IO.Pipes.PipeDirection.Out, System.IO.Pipes.PipeOptions.Asynchronous |
+                            System.IO.Pipes.PipeOptions.CurrentUserOnly);
+                        await port.ConnectAsync(10000);
+                        await using var writer = new StreamWriter(port);
+                        await writer.WriteLineAsync(new JsonObject
+                        {
+                            ["root"] = root, ["server"] = servers[0]!.DeepClone(),
+                        }.ToJsonString());
+                    }
                     if (parameters["mcpServers"] is JsonArray { Count: > 0 }) await pause("hold-peer");
                     var opening = Path.Combine(home, "peer-opening.jsonl");
                     if (File.Exists(opening))

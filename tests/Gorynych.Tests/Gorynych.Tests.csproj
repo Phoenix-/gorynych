@@ -13,6 +13,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\tools\Gorynych.AdoptClaude\Gorynych.AdoptClaude.csproj" />
+    <ProjectReference Include="..\..\tools\Gorynych.PilotPair\Gorynych.PilotPair.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\..\src\Gorynych.Acp\Gorynych.Acp.csproj" />
     <ProjectReference Include="..\..\src\Gorynych.Service\Gorynych.Service.csproj" />
     <ProjectReference Include="..\..\src\Gorynych.Adapters.Claude\Gorynych.Adapters.Claude.csproj" />

@@ -15,9 +15,12 @@ public sealed partial class ClientV2FaceTests
         readonly Process server;
         readonly JsonRpcConnection rpc;
         internal IsolatedTools(NativePeerCoordinator coordinator, NativePeerCoordinator.Creator actor)
+            : this(coordinator.Pipe, actor.Token) { }
+
+        internal IsolatedTools(string pipe, string token)
         {
             var exe = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_EXE") ?? BridgeTests.ServiceExe();
-            server = Process.Start(new ProcessStartInfo(exe, ["peers", "--pipe", coordinator.Pipe, "--token", actor.Token])
+            server = Process.Start(new ProcessStartInfo(exe, ["peers", "--pipe", pipe, "--token", token])
             {
                 UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardInput = true, RedirectStandardOutput = true,
