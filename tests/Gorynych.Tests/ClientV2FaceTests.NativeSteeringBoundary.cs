@@ -107,6 +107,76 @@ public sealed partial class ClientV2FaceTests
         }
     }
 
+    [TestMethod]
+    [DataRow("claude-acp", false, false)]
+    [DataRow("codex-acp", false, false)]
+    [DataRow("claude-acp", false, true)]
+    [DataRow("codex-acp", false, true)]
+    [DataRow("claude-acp", true, false)]
+    [DataRow("codex-acp", true, false)]
+    [DataRow("claude-acp", true, true)]
+    [DataRow("codex-acp", true, true)]
+    public async Task NativeCloseRecognizesOnlyItsOwnPublishedTerminal(string name, bool catalog, bool created)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var ct = limit.Token;
+        // Full catalogs must discover the owner through an actual list or
+        // new request. Only the original pilot can use a preselected route.
+        await using var lab = new NativeSessionLab(name, existing: !catalog && !created ? name : null,
+            pilot: !catalog, catalog: catalog, process: true);
+        await using var reader = await lab.Connect(ct);
+        if (created) await lab.Create(reader, ct);
+        else await FollowLab.Open(reader, ct);
+        await lab.Active(1, ct);
+        var client = lab.Feed.Clients().Single();
+        lab.Answer = async (count, _) =>
+        {
+            await lab.Message("user_message", "input-" + count, "work");
+            return new JsonObject { ["messageId"] = "input-" + count };
+        };
+
+        var wire = lab.Hosts.WireOf(lab.Hosts[name]);
+        int cancels = 0;
+        wire.HoldBackFromLink(line =>
+        {
+            if (line.Contains("\"session/cancel\"")) Interlocked.Increment(ref cancels);
+            return false;
+        });
+        await reader.Rpc.SendRequestAsync("session/prompt", Prompt("work"), ct);
+        await lab.State("running");
+        await LinkHarness.Until(() => lab.Feed.HasNativeWork, "first foreground").WaitAsync(ct);
+
+        // Delay the host's internal turn result until after the editor sees the
+        // terminal page and the close path has decided whether to send cancel.
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        wire.HoldBackFromService(line => line.Contains("\"stopReason\"") &&
+            JsonNode.Parse(line)?["result"]?["stopReason"] is not null && held.TrySetResult());
+        try
+        {
+            await lab.State("idle");
+            await held.Task.WaitAsync(ct);
+            await LinkHarness.Until(() => reader.Rows.Any(TurnEnd), "visible end").WaitAsync(ct);
+            await lab.Feed.CancelNativeAsync(client, "service").WaitAsync(ct);
+            Assert.AreEqual(0, lab.Feed.TurnGate.CurrentCount);
+            Assert.AreEqual(0, Volatile.Read(ref cancels));
+        }
+        finally { await wire.LetGoToServiceAsync(); }
+
+        await LinkHarness.Until(() => lab.Feed.TurnGate.CurrentCount == 1, "released prompt").WaitAsync(ct);
+        await reader.Rpc.SendRequestAsync("session/prompt", Prompt("work"), ct);
+        // Same route and same idle page, but the next acknowledged prompt
+        // has not yet announced its foreground. Its cancel must get through.
+        await lab.Feed.CancelNativeAsync(client, "service").WaitAsync(ct);
+        Assert.AreEqual(1, Volatile.Read(ref cancels));
+        await lab.State("running");
+        await lab.State("idle");
+        await LinkHarness.Until(() => lab.Feed.TurnGate.CurrentCount == 1 && reader.Rows.Count(TurnEnd) == 2,
+            "second terminal").WaitAsync(ct);
+        await FollowLab.Close(reader, ct);
+        Assert.AreEqual(1, Volatile.Read(ref cancels));
+        lab.NoJournal();
+    }
+
     static void EchoPilotCorrection(NativeSessionLab lab)
     {
         lab.Answer = async (_, _) =>

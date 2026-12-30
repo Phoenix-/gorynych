@@ -764,9 +764,16 @@ internal sealed partial class SessionFeed
                 if (closingPilot)
                 {
                     lock (feed.clientsGate)
+                    {
+                        // The terminal can reach clients before the host's internal
+                        // result. QuiesceNativeAsync still joins that exact turn.
+                        // A previous turn's idle cannot cover a new insertion.
+                        var pending = feed.PendingAdapterPrompt;
                         if (!CurrentUnderGate || stream.Idle && !stream.UncertainInput &&
-                            feed.PendingAdapterPrompt is null && feed.PendingRequests == 0 && feed.Asking == 0)
+                            (pending is null || pending.NativeTurn is { } turn && turn == stream.PublishedTerminal) &&
+                            feed.PendingRequests == 0 && feed.Asking == 0)
                             return;
+                    }
                 }
                 await stream.Link.Rpc.SendGuardedNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject
                 {
