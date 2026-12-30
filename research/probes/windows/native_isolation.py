@@ -1,4 +1,4 @@
-"""Run the offline Session Runtime checks, then attach the mailbox as an ACP client."""
+"""Run offline native transport and coordination checks using scripted adapters."""
 
 import argparse
 from collections import Counter
@@ -116,6 +116,40 @@ COORDINATION = {
 }
 
 
+# The ordinary editor profile uses the same service executable for both
+# phases. Catalog and archive must work without the coordinator's SQLite.
+# The control copy retains SQLite for in-process coordination.
+CATALOG = {
+    "NativeProcessCatalogBootsFromTwoOrdinaryBridges": 1,
+    "NativeProcessCatalogScopesBothEditorsOnOnePipe": 1,
+    "NativeProcessCatalogRefusesAnUnavailableProviderBeforeSync": 2,
+    "NativeProcessCatalogOpensBeyondThePilotInventory": 2,
+    "NativeProcessCatalogReportsAllPagesAndValidatesColdOpen": 2,
+    "NativeProcessCatalogListsAlongsideAnotherWindowCreating": 2,
+    "NativeProcessCatalogNeverRedirectsCollidingIdsAcrossProviders": 1,
+    "NativeProcessCatalogCanStopAndStartWithoutCancelling": 2,
+    "NativeProcessCatalogProtectsUnobservedReturningHost": 2,
+    "NativeProcessCatalogKeepsArchiveAcrossPagesAndRestart": 2,
+    "NativeProcessCatalogRestoresArchiveOnlyOnConfirmedInput": 2,
+    "NativeProcessZedCopyReturningArchiveCanDetachAfterACurrentIdle": 2,
+    "NativeProcessZedCopyStartsBothProvidersWithAnExistingArchive": 2,
+}
+AUTOMATIC = {
+    "NativeProcessCatalogKeepsTransportIndependentOfCoordination": 3,
+    "NativeProcessCatalogKeepsOnePeerPerOpeningAndRotatesOnRestart": 2,
+    "NativeProcessCatalogDoesNotSharePeerSelectionOrTakeUntrustedServers": 2,
+    "NativeProcessCatalogWithholdsGrantAtUnconfirmedIdle": 4,
+    "NativeProcessCatalogUsesTheEditorsTwoOpeningsForPeers": 2,
+    "NativeProcessCatalogRoutesBetweenEditorsOnDifferentAdapters": 2,
+    "NativeProcessCatalogKeepsMailOnHoldAcrossUserCancellation": 2,
+    "NativeProcessCatalogChecksFullAccessForEachLetter": 2,
+    "NativeProcessZedCopyProjectsBothCatalogsWithoutOpeningAnyRoot": 1,
+    "NativeProcessZedCopyChecksTheSenderBeforeAskingForDelayedPermission": 10,
+    "NativeProcessAutomaticPeersCanTalkAcrossWorkspaces": 4,
+    "NativeProcessAutomaticPeersAcceptQueueDuringAQuestionOrBackground": 4,
+}
+
+
 def sqlite_control(folder, env):
     probe = folder / "test.db"
     run = subprocess.run([folder / SERVICE_EXE, "--internal-sqlite-smoke", probe],
@@ -171,7 +205,10 @@ def verify_report(report, methods):
 
 
 def main():
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--catalog", action="store_true",
+                        help="check the ordinary editor catalog and automatic peers instead of the isolated pilot")
+    args = parser.parse_args()
     if os.name != "nt":
         raise SystemExit("Use the managed Windows Release build.")
     fake = TESTS / "Gorynych.FakeClaude" / BUILD / "Gorynych.FakeClaude.exe"
@@ -189,8 +226,13 @@ def main():
                GORYNYCH_TEST_REPORT_HOST_PROBE=str(writer), DOTNET_PROCESSOR_COUNT="2")
     env.pop("GORYNYCH_LIVE", None)
     env["GORYNYCH_TEST_NATIVE_EXE"] = str(service_pair(home, env))
-    check(home, env, "transport", TRANSPORT)
-    check(home, env, "coordination", COORDINATION)
+    if args.catalog:
+        check(home, env, "catalog-transport", CATALOG)
+        env["GORYNYCH_TEST_NATIVE_EXE"] = str(home / "control" / SERVICE_EXE)
+        check(home, env, "automatic-peers", AUTOMATIC)
+    else:
+        check(home, env, "transport", TRANSPORT)
+        check(home, env, "coordination", COORDINATION)
 
 
 if __name__ == "__main__":

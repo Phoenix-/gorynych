@@ -140,5 +140,7 @@ sessions, including consecutive empty pages.
 
 These are fixture sizes. They impose no limits on a future catalog.
 The test requires no root openings, no input and unchanged flag bytes.
-These checks cover the profile and ACP boundary. They do not test
-rendering, installation, logon or an actual switch.
+The [two-phase Windows check](native-automatic-coordination.md#repeat-the-two-phases-on-windows)
+includes these scripted cases and verifies the bridge with an unavailable
+provider. These checks cover the profile and ACP boundary. They do not
+test rendering, installation, logon or an actual switch.

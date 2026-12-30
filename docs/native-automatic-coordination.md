@@ -103,5 +103,34 @@ ordinary service startup and optional coordination. Use the
 [profile and archive rehearsal](native-archive-rehearsal.md) for a closed
 copy. `NativeProcessZedCopyChecksTheSenderBeforeAskingForDelayedPermission`
 uses a real durable queue with both scripted adapters. It checks reversed
-reopening order, a changed workspace and delivery with a closed sender. The older [pilot pair](native-pilot-pair.md) is a separate experiment
-with two explicitly attached clients.
+reopening order, one-time approval, refusal and delivery with a closed
+sender. It also checks that neither an ordinary nor an elevated replacement
+workspace can act for the sender. The older [pilot pair](native-pilot-pair.md)
+is a separate experiment with two explicitly attached clients.
+
+## Repeat the two phases on Windows
+
+Build `tests/Gorynych.Tests` in Release. From the repository root run
+
+```powershell
+python -B research/probes/windows/native_isolation.py --catalog
+```
+
+The probe creates two private service copies under `TestResults`. It
+checks identical shared files, a successful WAL write in the control
+and a missing SQLite dependency in the transport copy. It uses only
+scripted adapters. No editor, profile, model or captured session is
+required.
+
+1. `catalog-transport.trx` checks both catalogs, workspace selection,
+   archive, maintenance and restart without `e_sqlite3.dll`. The two
+   editor bridges can share a cold launch. An unavailable provider
+   must return an error so an editor will not accept an empty directory.
+2. `automatic-peers.trx` uses the control copy with SQLite. It exercises
+   in-service coordination, the MCP processes, exact root and workspace
+   selection, permission, cancellation, queue and Steer. It also walks
+   the complete synthetic archive from two ordinary bridge connections.
+
+A missing, repeated, failed or skipped case fails the check. Running the
+same script without `--catalog` keeps the original pilot and external
+mailbox checks.

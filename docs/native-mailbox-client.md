@@ -59,9 +59,11 @@ parent and child permissions to the pilot path.
   `handoffUncertain` to distinguish the two. A saved reply awaiting
   observation remains pending. Neither outcome authorizes automatic resend.
 
-There is no new wire method, schema migration or startup switch. Only the
-test client uses the extra fields in the mailbox entry. Ordinary service
-delivery, policy, reports and peer routing keep their existing behavior.
+The external test client and the [automatic coordinator](native-automatic-coordination.md)
+share the queue operations and [input matcher](../src/Gorynych.Service/Coordination/NativeInputMatch.cs).
+They use separate databases. The automatic coordinator keeps the claim
+in its own queue and sends plain input through the existing opening.
+The original service delivery path, policy and reports are unchanged.
 
 ## Reproduction
 
