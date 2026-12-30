@@ -11,14 +11,26 @@ public sealed partial class ClientV2FaceTests
     public Task NativeProcessPilotPeersSteerAfterResume(string sender) => RunSteeringPairAsync(sender, existing: true);
 
     [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public Task NativeProcessPilotPeersSteerOnOneHost(string agent) =>
+        RunSteeringPairAsync(agent, existing: true, shared: true);
+
+    [TestMethod, DoNotParallelize]
     public async Task NativeProcessPilotPeersResumeLive()
     {
         var sender = Environment.GetEnvironmentVariable("GORYNYCH_LIVE_RESUMED_PAIR");
+        if (Environment.GetEnvironmentVariable("GORYNYCH_LIVE") == "1" && sender == "codex-pair" &&
+            Environment.GetEnvironmentVariable("GORYNYCH_CODEX_DIALOGUE_ENTRY") is { Length: > 0 } shared)
+        {
+            await RunSteeringPairAsync("codex-acp", codex: shared, existing: true, shared: true);
+            return;
+        }
         if (Environment.GetEnvironmentVariable("GORYNYCH_LIVE") != "1" || sender is not ("codex-acp" or "claude-acp") ||
             Environment.GetEnvironmentVariable("GORYNYCH_CLAUDE_PROCESSING_ENTRY") is not { Length: > 0 } claude ||
             Environment.GetEnvironmentVariable("GORYNYCH_CODEX_DIALOGUE_ENTRY") is not { Length: > 0 } codex)
         {
-            Assert.Inconclusive("Requires GORYNYCH_LIVE=1, GORYNYCH_LIVE_RESUMED_PAIR and both v2 adapter entries.");
+            Assert.Inconclusive("Requires GORYNYCH_LIVE=1, GORYNYCH_LIVE_RESUMED_PAIR and the corresponding v2 entries.");
             return;
         }
         await RunSteeringPairAsync(sender, claude, codex, existing: true);

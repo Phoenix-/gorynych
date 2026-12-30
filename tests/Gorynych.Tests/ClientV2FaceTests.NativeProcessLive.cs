@@ -8,7 +8,7 @@ public sealed partial class ClientV2FaceTests
     // Count requests on the adapter's own stdio. Keep the trace and the test
     // workspace outside the service directory. Never record the catalog or
     // another session. The installed package and harness are unmodified.
-    static string NativeProcessTrace(string home, string entry, string root)
+    static string NativeProcessTrace(string home, string entry, string root, string? otherRoot = null)
     {
         var path = Path.Combine(home, "observer.js");
         File.WriteAllText(path, $$"""
@@ -17,9 +17,13 @@ public sealed partial class ClientV2FaceTests
             const proc = require('node:child_process');
             const readline = require('node:readline');
             let root = {{JsonValue.Create(root)!.ToJsonString()}};
+            const second = {{JsonValue.Create(otherRoot)?.ToJsonString() ?? "null"}};
+            const mine = id => (root && id === root) || (second && id === second);
             let creating;
-            const pending = new Set();
-            const steers = new Set();
+            const pending = new Map();
+            const steers = new Map();
+            const openings = new Map();
+            const counts = new Map();
             const adapter = proc.spawn(process.execPath, [{{JsonValue.Create(entry)!.ToJsonString()}}, ...process.argv.slice(2)],
                 {stdio:['pipe','pipe','inherit'], windowsHide:true});
             const append = (file, data) => fs.appendFileSync(require('node:path').join(__dirname, file), JSON.stringify(data) + '\n');
@@ -31,21 +35,36 @@ public sealed partial class ClientV2FaceTests
             read(process.stdin, f => {
                 if (!f.method) return;
                 if (!root && f.method === 'session/new') creating = f.id;
-                const params = root && f.params?.sessionId === root && f.method !== 'session/new' ? f.params : undefined;
+                const params = mine(f.params?.sessionId) && f.method !== 'session/new' ? f.params : undefined;
+                if (params && f.method === 'session/resume' && f.id != null) openings.set(f.id, params.sessionId);
                 if (f.method === 'session/resume' && params?.mcpServers?.length)
                     params.mcpServers = params.mcpServers.map(s => ({name:s.name, type:s.type}));
-                if (params && f.method === 'session/prompt' && f.id != null) pending.add(f.id);
-                if (params && f.method === '_session/steering' && f.id != null) steers.add(f.id);
+                if (params && f.method === 'session/prompt' && f.id != null) pending.set(f.id, params.sessionId);
+                if (params && f.method === '_session/steering' && f.id != null) steers.set(f.id, params.sessionId);
                 append('calls.jsonl', {pid:adapter.pid, method:f.method, params});
             });
             read(adapter.stdout, f => {
                 if (!root && creating != null && f.id === creating && typeof f.result?.sessionId === 'string')
                     root = f.result.sessionId;
-                if (f.method === 'session/update' && f.params.sessionId === root) append('source.jsonl', f.params.update);
-                if (!f.method && steers.delete(f.id))
-                    append('steers.jsonl', {outcome:f.result?.outcome, id:f.result?._meta?.['gorynych/steeringMessageId'], error:f.error?.code});
-                if (!f.method && pending.delete(f.id) && f.result?.messageId)
-                    append('acks.jsonl', {messageId:f.result.messageId});
+                if (f.method === 'session/update' && mine(f.params?.sessionId)) {
+                    const address = f.params.sessionId;
+                    counts.set(address, (counts.get(address) || 0) + 1);
+                    append(address === root ? 'source.jsonl' : 'second-source.jsonl', f.params.update);
+                }
+                if (!f.method && openings.has(f.id)) {
+                    const sessionId = openings.get(f.id);
+                    append('opens.jsonl', {pid:adapter.pid, sessionId, through:counts.get(sessionId) || 0, error:f.error?.code});
+                    openings.delete(f.id);
+                }
+                if (!f.method && steers.has(f.id)) {
+                    append('steers.jsonl', {sessionId:steers.get(f.id), outcome:f.result?.outcome,
+                        id:f.result?._meta?.['gorynych/steeringMessageId'], error:f.error?.code});
+                    steers.delete(f.id);
+                }
+                if (!f.method && pending.has(f.id)) {
+                    if (f.result?.messageId) append('acks.jsonl', {sessionId:pending.get(f.id), messageId:f.result.messageId});
+                    pending.delete(f.id);
+                }
             });
             process.stdin.pipe(adapter.stdin);
             adapter.stdout.pipe(process.stdout);

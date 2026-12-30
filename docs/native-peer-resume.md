@@ -50,6 +50,14 @@ during an active turn, a child operation or another pending opening.
 The pilot forwards the same approved descriptor only while its dedicated
 owner is still attached and the root is idle.
 
+Codex can emit `unknown`, then `idle` without a background list, then
+`idle` with `background: []` while it replaces the tools. The host marks
+that first transition only on the active root, after dispatch and outside
+historical replay. Both readers see the status changes. During the reset,
+input, close and a new shared snapshot are blocked. A matching explicit
+idle must arrive before the adapter replies. A late idle cannot repair a
+missed boundary. The intermediate mark is private to the host link.
+
 The service consumes a pin before attempting the upstream refresh.
 A failed resume may already have changed the upstream tools. Closing the
 dedicated connection invalidates the coordinator's permission. On the
@@ -76,7 +84,59 @@ against the original input and both new addressed messages.
 `NativeProcessPilotPeersResumeLive` is separate and opt-in. It creates
 temporary native test conversations without peer tools, records the
 first user IDs and stops their hosts before opening the pilot. The test
-accepts no existing session IDs from its environment.
+accepts no existing session IDs from its environment. With
+`GORYNYCH_LIVE=1`, set `GORYNYCH_LIVE_RESUMED_PAIR` to `codex-acp` or
+`claude-acp` to select the sender in a mixed pair. Set it to `codex-pair`
+for two roots on one Codex host. Set the corresponding adapter entries
+as in the [live Steer tests](native-steering.md#live-control-on-windows).
+The first two directories printed by the seeding steps hold the original
+turns. The pair line identifies the evidence directories of the pilot.
+For one shared host omit the last argument below.
+
+```powershell
+python -B research/probes/windows/native_resumed_peers.py --check-guards $seedA $seedB $sender $recipient
+```
+
+The offline check compares both original inputs and answers with each
+reader's history at the adapter. It checks the MCP server names, the
+two tool receipts and their reply link, exact user and assistant messages,
+the opening without tools on release and the fresh host after shutdown.
+The observer records the process, root and update count for each adapter
+reply. For the first three openings on that process the checker also
+requires explicit idle with no background at the reply boundary. The
+cold process has its own counter. Sixteen corrupted copies of each
+successful trace must fail, including a missing receipt and an early
+reply. No token, server arguments or session catalog is needed for the
+comparison.
+
+## Native runs on Windows
+
+All three pairs passed with private native conversations. Codex used
+`2.17.0-gorynych.1`. Claude used the local adapter build `276c49c`
+and recorded `claude-haiku-5-5` in both transcripts. A new conversation
+completed one tool-free turn before each test. The seed service then
+shut down. No working conversation was enrolled.
+
+| Sender | Active recipient | Adapter hosts during the exchange | Steer insertions | Linked replies |
+| --- | --- | ---: | ---: | ---: |
+| Codex | Codex | 1 | 1 | 1 |
+| Codex | Claude | 2 | 1 | 1 |
+| Claude | Codex | 2 | 1 | 1 |
+
+Each pair had three ordinary calls to `session/prompt` after seeding.
+Two started the exchange and the third delivered the reply to the idle
+sender. The recipient got the letter through `_session/steering` during
+its running turn. Neither the new host nor the editor bridge resent
+anything. Across six roots the adapter saw 24 resumes and no cancels.
+The first opening, the opening with tools, the release and the cold
+opening each had one replay marker per root. The final direct reader
+and the editor bridge both saw the earlier input and the addressed
+messages with the expected IDs and texts.
+
+The bridge here is a stdio client. The
+[manual Zed check](native-steering.md#manual-run-on-windows) used a
+scripted adapter. These runs do not establish how the editor renders
+the reopened pair.
 
 This is a local integration fixture. It has no settings switch, persistent
 registry, unattended enrollment or automatic resend. Existing user

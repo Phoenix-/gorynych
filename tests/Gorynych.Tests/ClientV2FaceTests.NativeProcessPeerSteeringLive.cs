@@ -25,14 +25,16 @@ public sealed partial class ClientV2FaceTests
         await RunSteeringPairAsync(sender, claude, codex);
     }
 
-    static async Task RunSteeringPairAsync(string sender, string? claude = null, string? codex = null, bool existing = false)
+    static async Task RunSteeringPairAsync(string sender, string? claude = null, string? codex = null,
+        bool existing = false, bool shared = false)
     {
         var scripted = claude is null && codex is null;
-        var target = sender == "codex-acp" ? "claude-acp" : "codex-acp";
+        Assert.IsTrue(!shared || existing);
+        var target = shared ? sender : sender == "codex-acp" ? "claude-acp" : "codex-acp";
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(scripted ? 2 : existing ? 8 : 5));
         var ct = limit.Token;
         var origin = new PilotCase();
-        var recipient = new PilotCase();
+        var recipient = shared ? origin : new PilotCase();
         var exe = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_EXE") ?? BridgeTests.ServiceExe();
         var db = MailDb();
         var box = new MailboxStore(db);
@@ -42,11 +44,19 @@ public sealed partial class ClientV2FaceTests
         var firstOffer = existing ? new NativePeerCoordinator.Offer(ToolPipe()) : null;
         var secondOffer = existing ? new NativePeerCoordinator.Offer(firstOffer!.Pipe) : null;
         var first = existing ? await EarlierPeerTurnAsync(origin, sender, scripted ? null : Entry(sender), ct) : null;
-        var second = existing ? await EarlierPeerTurnAsync(recipient, target, scripted ? null : Entry(target), ct) : null;
+        var second = shared && scripted ? new EarlierTurn(origin.Second, "input-1", "same question") :
+            existing ? await EarlierPeerTurnAsync(recipient, target, scripted ? null : Entry(target), ct) : null;
         await using var a = Prepare(sender, origin, first, firstOffer);
-        await using var b = Prepare(target, recipient, second, secondOffer);
+        await using var separate = shared ? null : Prepare(target, recipient, second, secondOffer);
+        var b = separate ?? a;
+        if (shared)
+        {
+            Assert.AreNotEqual(first!.Root, second!.Root);
+            a.PilotWriters = [first.Root, second.Root];
+            a.PeerPins = [firstOffer!.Pin(sender, first.Root), secondOffer!.Pin(target, second.Root)];
+        }
         await a.StartAsync(mode, ct);
-        await b.StartAsync(mode, ct);
+        if (separate is not null) await separate.StartAsync(mode, ct);
         await using var editorA = existing ? await a.ClientAsync(mode, true, ct, requests: false) : null;
         await using var editorB = existing ? await b.ClientAsync(mode, true, ct, requests: false) : null;
         await using var left = await a.ClientAsync(mode, false, ct);
@@ -156,46 +166,67 @@ public sealed partial class ClientV2FaceTests
             await editorB!.DisposeAsync();
             await editorA!.DisposeAsync();
         }
-        await b.StopAsync(false);
+        if (separate is not null) await separate.StopAsync(false);
         await a.StopAsync(false);
         box = new MailboxStore(db);
-        Assert.HasCount(2, a.Calls("session/prompt"));
-        Assert.HasCount(1, b.Calls("session/prompt"));
-        Assert.IsEmpty(a.Calls(GorynychProtocol.MethodSteering));
+        Assert.HasCount(2, Prompts(a, senderId));
+        Assert.HasCount(1, Prompts(b, targetId));
+        if (!shared) Assert.IsEmpty(a.Calls(GorynychProtocol.MethodSteering));
         var injection = b.Calls(GorynychProtocol.MethodSteering).Single()["params"]!;
         Assert.AreEqual(targetId, (string?)injection["sessionId"]);
         Assert.AreEqual(route.Envelope(box.Find(letter.Id)!), (string?)injection["prompt"]![0]!["text"]);
         if (!scripted)
         {
             var ack = JsonNode.Parse(File.ReadLines(Path.Combine(recipient.Home, "steers.jsonl")).Single());
+            Assert.AreEqual(targetId, (string?)ack?["sessionId"]);
             Assert.AreEqual("injected", (string?)ack?["outcome"]);
             Assert.AreEqual(Input(letter.Id), (string?)ack?["id"]);
         }
-        await ReadCold(recipient, route, letter.Id, firstInput, start);
-        await ReadCold(origin, back, result.Id, sentInput, send);
-
-        async Task ReadCold(PilotCase fixture, NativeMailRoute path, string key, string original, string prompt)
+        if (shared)
+            await ReadCold(origin, (route, letter.Id, firstInput, start), (back, result.Id, sentInput, send));
+        else
         {
-            var address = path.Target;
-            await using var reopened = new ProcessLab(address.Agent, fixture.Home, address.Root,
-                scripted ? null : NativeProcessTrace(fixture.Home, Entry(address.Agent), address.Root));
-            await reopened.StartAsync("read", ct);
-            await using var reader = await reopened.ClientAsync("read", false, ct);
-            await using (var editor = await reopened.ClientAsync("read", true, ct, requests: false))
-            {
-                await Task.WhenAll(reader.Resume(address.Root, ct), editor.Resume(address.Root, ct));
-                await reopened.CheckHostAsync(reader, 1, ct);
-                foreach (var client in new[] { reader, editor }) Check(client, path, key, original, prompt, true);
-            }
+            await ReadCold(recipient, (route, letter.Id, firstInput, start));
+            await ReadCold(origin, (back, result.Id, sentInput, send));
+        }
+
+        static JsonObject[] Prompts(ProcessLab lab, string root) => lab.Calls("session/prompt")
+            .Where(c => (string?)c["params"]?["sessionId"] == root).ToArray();
+
+        async Task ReadCold(PilotCase fixture, params (NativeMailRoute Path, string Key, string Original, string Prompt)[] turns)
+        {
+            var address = turns[0].Path.Target;
+            var read = shared ? PilotMode : "read";
+            // Keep the trace split by native address in both processes,
+            // even when we reopen the recipient before the sender.
+            var primary = shared ? senderId : address.Root;
+            await using var reopened = new ProcessLab(address.Agent, fixture.Home, primary,
+                scripted ? null : NativeProcessTrace(fixture.Home, Entry(address.Agent), primary, shared ? targetId : null));
+            if (shared) reopened.PilotViewers = [senderId, targetId];
+            await reopened.StartAsync(read, ct);
+            await using var reader = await reopened.ClientAsync(read, false, ct);
+            await using (var editor = await reopened.ClientAsync(read, true, ct, requests: false))
+                foreach (var (path, key, original, prompt) in turns)
+                {
+                    var id = path.Target.Root;
+                    await Task.WhenAll(reader.Resume(id, ct), editor.Resume(id, ct));
+                    await reopened.CheckHostAsync(reader, 1, ct);
+                    foreach (var client in new[] { reader, editor }) Check(client, path, key, original, prompt, true);
+                }
             await reopened.StopAsync(false);
-            if (existing)
-                CollectionAssert.AreEqual(new[] { "", address == to.Address ? to.Server : from.Server, "", "" },
-                    OpenServers(reopened, address.Root));
-            else Assert.HasCount(1, reopened.Calls("session/resume"));
-            Assert.HasCount(address == to.Address ? 1 : 2, reopened.Calls("session/prompt"));
-            Assert.HasCount(address == to.Address ? 1 : 0, reopened.Calls(GorynychProtocol.MethodSteering));
+            foreach (var (path, key, _, _) in turns)
+            {
+                var receiving = path.Target == to.Address;
+                if (existing)
+                    CollectionAssert.AreEqual(new[] { "", receiving ? to.Server : from.Server, "", "" },
+                        OpenServers(reopened, path.Target.Root));
+                else Assert.HasCount(1, reopened.Calls("session/resume"));
+                Assert.HasCount(receiving ? 1 : 2, Prompts(reopened, path.Target.Root));
+                reopened.CheckDisk(word, key, from.Token, to.Token);
+            }
+            Assert.HasCount(shared ? 3 : address == to.Address ? 1 : 2, reopened.Calls("session/prompt"));
+            Assert.HasCount(shared || address == to.Address ? 1 : 0, reopened.Calls(GorynychProtocol.MethodSteering));
             Assert.IsEmpty(reopened.Calls("session/cancel"));
-            reopened.CheckDisk(word, key, from.Token, to.Token);
         }
 
         void Check(ProcessReader client, NativeMailRoute path, string id, string original, string prompt, bool replay)
@@ -208,7 +239,9 @@ public sealed partial class ClientV2FaceTests
             Assert.IsFalse(events.Take(skip).Any(e => e.Address == path.Target.Root &&
                 (string?)e.Update["messageId"] == Input(id)));
             Assert.IsTrue(NativeMailboxEvidence.Matches(events.Skip(skip), path.Target.Root, Input(id), envelope, replay));
-            var rows = NativeMessages(client.Rows, trim: false);
+            var rows = NativeMessages(events.Where(e => e.Address == path.Target.Root).Select(e => e.Update), trim: false);
+            Assert.IsFalse(NativeMessages(events.Where(e => e.Address == path.Sender.Root).Select(e => e.Update), trim: false)
+                .Any(m => m.Kind == "user_message" && m.Text == envelope));
             var users = rows.Where(m => m.Kind == "user_message").ToArray();
             Assert.HasCount(existing ? 3 : 2, users);
             if (existing)
@@ -228,7 +261,7 @@ public sealed partial class ClientV2FaceTests
         {
             var id = prior?.Root ?? "";
             var service = scripted ? fixture.Prepare(agent) :
-                new ProcessLab(agent, fixture.Home, id, NativeProcessTrace(fixture.Home, Entry(agent), id));
+                new ProcessLab(agent, fixture.Home, id, NativeProcessTrace(fixture.Home, Entry(agent), id, shared ? second!.Root : null));
             if (scripted)
                 File.WriteAllText(Path.Combine(fixture.Home, "steering"), agent == "codex-acp" ? "chunk" : "ack-first");
             if (prior is not null)

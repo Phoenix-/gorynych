@@ -41,9 +41,10 @@ Keep the previous installation and its data available for rollback.
 - [x] On the scripted stand, [bind peer tools](native-peer-resume.md)
   to two existing writer roots on their current connections. Require
   fresh permission after service loss and check the linked reply.
-- [ ] Exercise the same path on isolated native writers. Reopen both
-  roots by machine, adapter and native session ID. Compare their history
-  and replies through the editor bridge.
+- [x] [Exercise isolated native writers](native-peer-resume.md#native-runs-on-windows).
+  Reopen both roots by machine, adapter and native session ID. Compare
+  their history and replies through the editor bridge. Use one Codex
+  host for two roots and separate services for the two mixed directions.
 - [x] Verify [Steer on the editor bridge and between fresh peers](native-steering.md).
   Check both adapter directions, linked replies and waking an idle sender.
   Match live inputs to replay by root, ID and complete text. Exercise

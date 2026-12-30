@@ -304,10 +304,11 @@ python -B research/probes/windows/native_steer_trace.py $user --check-guards
 python -B research/probes/windows/native_steer_trace.py $sender $recipient --check-guards
 ```
 
-These live checks created both roots with their peer servers. Existing
-sessions need a separate check. See [attaching peer tools](native-peer-resume.md)
-for the isolated pilot, including the distinction between an observer
-replaying the conversation and a supervisor explicitly enabling tools.
+These live checks created both roots with their peer servers. A
+[separate pilot run](native-peer-resume.md#native-runs-on-windows)
+attached the tools after an earlier turn and a complete host restart.
+An ordinary observer could replay the conversation before the
+supervisor enabled the tools.
 
 ## Replaying the live captures offline
 

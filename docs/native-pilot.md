@@ -3,7 +3,9 @@
 This profile combines [multi-session discovery](native-multi-session.md)
 and [plain text submission](native-process-integration.md) on one hosted
 ACP v2 connection. It is an experiment with a dedicated pipe, directory
-and adapter. The ordinary service and the peer tools are outside this run.
+and adapter. By default this profile has no peer tools. A separate
+[coordinator experiment](native-peer-resume.md) enables them for
+explicitly selected roots.
 See the [daily pilot TODO](native-pilot-todo.md) for the switch to two
 existing sessions and the deferred migration work.
 
@@ -249,7 +251,8 @@ restart](native-mailbox-recovery.md#mail-to-a-created-tab). Losing the
 host also requires the user to select that tab again. The
 [delegation test](native-delegation-client.md) adds an independent
 coordinator and retained report. Both use direct client connections.
-The pilot itself never offers peer tools.
+Neither the editor bridge nor an ordinary pilot opening grants access
+to the peer tools.
 
 For just the pilot on a managed build, run the following command at the
 repository root.
