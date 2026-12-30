@@ -98,6 +98,51 @@ public sealed partial class ClientV2FaceTests
         ingress.ReleaseRelay(Session, ct, repeat);
     }
 
+    [TestMethod]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    public async Task NativePilotPeerResetBindsToTheOrderedReply(bool confirmed, bool disconnect)
+    {
+        var ingress = new NativeIngress(12, 4096);
+        using var owner = new CancellationTokenSource();
+        var ct = owner.Token;
+        var id = Guid.NewGuid();
+        Assert.AreEqual(id, ingress.ReserveRelay(Session, id, ct, false));
+        var first = ingress.StartRelay(Session, id, false);
+        ingress.EndRelay(first, true);
+        ingress.ReleaseRelay(Session, ct, id);
+        var cursor = first.End!.Value;
+        id = Guid.NewGuid();
+        Assert.AreEqual(id, ingress.ReserveRelay(Session, id, ct, true, cursor));
+        var repeat = ingress.StartRelay(Session, id, true);
+        Assert.IsTrue(ingress.AdmitPeerRefresh(repeat));
+        var reset = FollowRow("""{"sessionUpdate":"state_update","state":"unknown","background":null}""");
+        await ingress.AppendAsync(new(Session, null, reset));
+        var during = ingress.Read(Session, cursor);
+        Assert.IsTrue(during.Updates.Single().PeerReset);
+        if (disconnect) owner.Cancel();
+        await ingress.AppendAsync(new(Session, null,
+            FollowRow("""{"sessionUpdate":"state_update","state":"idle","background":null}""")));
+        Assert.IsFalse(ingress.CoversInput(during.Next));
+        var idle = FollowRow("""{"sessionUpdate":"state_update","state":"idle","background":[]}""");
+        if (confirmed) await ingress.AppendAsync(new(Session, null, idle));
+        ingress.EndRelay(repeat, true);
+        ingress.ReleaseRelay(Session, ct, id);
+        if (!confirmed) await ingress.AppendAsync(new(Session, null, idle));
+        Assert.IsFalse(ingress.CoversInput(cursor), "A cursor before the reset cannot authorize input.");
+        var final = ingress.Read(Session, cursor);
+        Assert.AreEqual(!confirmed, final.Gap);
+        Assert.AreEqual(!confirmed || disconnect, repeat.Failed);
+        if (confirmed) Assert.IsTrue(ingress.CoversInput(final.Next));
+
+        // The adapter cannot claim the private transition in its payload.
+        var normal = new NativeTranscript(Session, follow: true, created: true, work: true, streaming: true);
+        reset["peerReset"] = true;
+        Assert.ThrowsExactly<JsonRpcException>(() => normal.Project(new(Session, null, reset)));
+    }
+
     static NativeSessionLab PeerSessionLab(params NativePeerCoordinator.Offer[] offers) =>
         new(existing: "codex-acp", pilot: true, process: true,
             peers: new(offers.Select(o => o.Pin("codex-acp", Session)))) { Steer = true };

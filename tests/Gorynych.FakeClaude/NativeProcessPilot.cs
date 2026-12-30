@@ -113,6 +113,22 @@ internal static partial class NativeProcessAgent
                         emit(new JsonObject { ["sessionUpdate"] = "replay_complete" }, child);
                     }
                     emit(new JsonObject { ["sessionUpdate"] = "replay_complete" }, root);
+                    var refresh = Path.Combine(home, "peer-refresh");
+                    if (File.Exists(refresh) && parameters["mcpServers"] is JsonArray { Count: > 0 })
+                    {
+                        var result = File.ReadAllText(refresh);
+                        // Codex can reset its projection while replacing the MCP set.
+                        // The first idle alone does not establish a quiet background.
+                        emit(new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "unknown", ["background"] = null }, root);
+                        emit(new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "idle", ["background"] = null }, root);
+                        await pause("hold-peer-reset");
+                        if (result != "complete")
+                        {
+                            reply([]);
+                            if (result == "late") State("idle");
+                            return;
+                        }
+                    }
                     if (Scenario == "resume-running" && !Messages().Any(r => (string?)r["messageId"] == "middle-0"))
                     {
                         awaiting.Add(root!);

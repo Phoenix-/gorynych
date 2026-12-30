@@ -121,12 +121,16 @@ internal static partial class NativeHostRead
     {
         var rows = new JsonArray();
         foreach (var row in updates)
-            rows.Add((JsonNode)new JsonObject
+        {
+            var envelope = new JsonObject
             {
                 ["sessionId"] = row.SessionId, ["history"] = row.History,
                 ["position"] = row.Position,
                 ["interval"] = row.ForegroundInterval?.ToString("D"), ["update"] = row.Update,
-            });
+            };
+            if (row.PeerReset) envelope["peerReset"] = true;
+            rows.Add(envelope);
+        }
         return rows;
     }
 
@@ -148,8 +152,12 @@ internal static partial class NativeHostRead
             long at = 0;
             if (row.ContainsKey("position") && (row["position"] is not JsonValue n ||
                 !n.TryGetValue<long>(out at) || at < 0)) return null;
+            var reset = row.ContainsKey("peerReset");
+            if (reset && (id != root || history || row["peerReset"] is not JsonValue flag ||
+                !flag.TryGetValue<bool>(out var marked) || !marked || UpdateMetadata.Text(patch["sessionUpdate"]) != "state_update" ||
+                UpdateMetadata.Text(patch["state"]) != "unknown")) return null;
             updates.Add(new(id, id == root ? null : root, patch.DeepClone().AsObject())
-                { History = history, ForegroundInterval = interval, Position = at });
+                { History = history, ForegroundInterval = interval, Position = at, PeerReset = reset });
         }
         return updates;
     }

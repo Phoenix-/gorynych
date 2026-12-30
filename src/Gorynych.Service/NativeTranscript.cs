@@ -25,6 +25,7 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
     readonly HashSet<string> marked = new(StringComparer.Ordinal);
     readonly Dictionary<string, string> parents = new(StringComparer.Ordinal);
     bool hasState, opened;
+    internal bool AwaitingQuiet { get; private set; }
     long bytes;
     int count;
 
@@ -33,7 +34,7 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
         // Every marker has a known, distinct session. Children can finish
         // earlier or later than their parent, including an empty replay.
         if (opened) return;
-        if (!isNew && (marked.Count != parents.Count + 1 || !hasState))
+        if (AwaitingQuiet || !isNew && (marked.Count != parents.Count + 1 || !hasState))
             throw Conductor.NativeHistoryUnavailable();
         opened = true;
         initialized.Clear();
@@ -69,8 +70,14 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
         }
         else if (kind == "state_update")
         {
-            CheckState(session, row);
-            if (session == root) hasState = true;
+            CheckState(session, row, peerReset: item.PeerReset);
+            if (session == root)
+            {
+                if (item.PeerReset) AwaitingQuiet = true;
+                else if (UpdateMetadata.Text(row["state"]) == "idle" && row["background"] is JsonArray { Count: 0 })
+                    AwaitingQuiet = false;
+                hasState = true;
+            }
         }
         else if (kind is not ("session_info_update" or "usage_update" or "config_option_update" or "available_commands_update"))
         {

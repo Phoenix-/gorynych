@@ -45,7 +45,7 @@ internal sealed partial class NativeTranscript
         else backgroundMirrors.Add(child);
     }
 
-    void CheckState(string session, JsonObject row, bool mirror = false)
+    void CheckState(string session, JsonObject row, bool mirror = false, bool peerReset = false)
     {
         var state = UpdateMetadata.Text(row["state"]);
         var key = (session, mirror);
@@ -54,7 +54,7 @@ internal sealed partial class NativeTranscript
             "idle" => true,
             "running" => follow,
             "requires_action" => includeWork && session == root,
-            "unknown" => session != root,
+            "unknown" => session != root || streaming && includeWork && !mirror && peerReset,
             _ => false,
         };
         if (!valid || !BackgroundWorkSnapshot.TryParse(row["background"], out var list) ||
@@ -97,6 +97,6 @@ internal sealed partial class NativeTranscript
     // On a live wire a child can be listed before its first state mirror,
     // or a terminal can exit just before the list changes. Neither interval
     // is a valid resume snapshot. Only the joining client must retry.
-    internal bool CanSnapshot => background.All(pair =>
+    internal bool CanSnapshot => !AwaitingQuiet && background.All(pair =>
         pair.Value.All(item => Listed(pair.Key.Session, item, replay: true)));
 }

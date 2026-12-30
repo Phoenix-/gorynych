@@ -89,6 +89,65 @@ public sealed partial class ClientV2FaceTests
         ingress.ReleaseRelay(Session, token, id);
     }
 
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", "complete")]
+    [DataRow("claude-acp", "complete")]
+    [DataRow("codex-acp", "absent")]
+    [DataRow("codex-acp", "late")]
+    public async Task NativeProcessPilotPeersRequireConfirmedIdleAfterReset(string name, string outcome)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        var offer = new NativePeerCoordinator.Offer(ToolPipe());
+        string root = sample.First;
+        await using var lab = sample.Prepare(name);
+        lab.PeerPins = [offer.Pin(name, root)];
+        File.WriteAllText(Path.Combine(sample.Home, "steering"), "chunk");
+        File.WriteAllText(Path.Combine(sample.Home, "peer-refresh"), outcome);
+        File.WriteAllText(Path.Combine(sample.Home, "hold-peer-reset"), "");
+        await lab.StartAsync(PilotMode, ct);
+        await using var editor = await lab.ClientAsync(PilotMode, false, ct);
+        await editor.Resume(root, ct);
+        await using var owner = await lab.ClientAsync(PilotMode, false, ct);
+        var refresh = Bind(owner, root, offer, ct);
+        try
+        {
+            await LinkHarness.Until(() => File.Exists(Path.Combine(sample.Home, "paused")) || refresh.IsCompleted,
+                "before the confirmed idle").WaitAsync(ct);
+            Assert.IsFalse(refresh.IsCompleted);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(editor, root, ct));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(owner, root, ct));
+            Assert.IsEmpty(lab.Calls("session/prompt"));
+        }
+        finally { File.WriteAllText(Path.Combine(sample.Home, "release"), ""); }
+        if (outcome == "complete")
+        {
+            await refresh;
+            await LinkHarness.Until(() => editor.Rows.Count(r => (string?)r["state"] == "idle") == 3,
+                "all state changes on first reader").WaitAsync(ct);
+            foreach (var reader in new[] { editor, owner })
+            {
+                var states = reader.Rows.Where(r => (string?)r["sessionUpdate"] == "state_update").TakeLast(3).ToArray();
+                CollectionAssert.AreEqual(new[] { "unknown", "idle", "idle" }, states.Select(r => (string?)r["state"]).ToArray());
+                Assert.IsTrue(states.Last()["background"] is JsonArray { Count: 0 });
+            }
+            Assert.AreEqual("input-2", await PilotSend(editor, root, ct));
+            await PilotWait(editor, root, "Amber reply 2", ct);
+            await PilotWait(owner, root, "Amber reply 2", ct);
+            Assert.HasCount(1, lab.Calls("session/prompt"));
+        }
+        else
+        {
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => refresh);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(owner, root, ct));
+            Assert.IsEmpty(lab.Calls("session/prompt"));
+        }
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+        await lab.StopAsync(false);
+        lab.CheckDisk(offer.Token);
+    }
+
     static string ToolPipe() => "gyn207-tools-" + Guid.NewGuid().ToString("N");
 
     static string PeerExecutable() => Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_EXE")

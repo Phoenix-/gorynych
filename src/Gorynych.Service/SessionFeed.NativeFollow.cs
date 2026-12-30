@@ -465,8 +465,8 @@ internal sealed partial class SessionFeed
                         if (!CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
                         if (tail) next = cursor;
                         paced = tail && pace;
-                        GuardsInput = tail && guarded;
-                        GuardsClose = tail && guardedClose;
+                        GuardsInput = tail && guarded && !transcript.AwaitingQuiet;
+                        GuardsClose = tail && guardedClose && !transcript.AwaitingQuiet;
                         Restriction = restriction;
                         if (restriction is not null && PeerOwner is not null) DropPeerUnderGate(disconnect: true);
                         if (rows.Count == 0 && !(initial && replay is not null))
@@ -487,14 +487,14 @@ internal sealed partial class SessionFeed
                             // As in the host projection, a foreground must
                             // precede idle. A stop reason alone cannot bind
                             // a stale snapshot to a newly submitted prompt.
-                            Idle = activity == "idle";
+                            Idle = activity == "idle" && !transcript.AwaitingQuiet;
                             if (!Idle) PublishedTerminal = null;
                             else if (feed.PendingAdapterPrompt is { Insertion.ForwardedForAcceptance: true } pending &&
                                 pending.Route == Link && (ForegroundActive == true ||
                                     rows.Any(f => f.Session == feed.SessionId && f.Kind == "state_update" &&
                                         UpdateMetadata.Text(f.Value["state"]) is "running" or "requires_action")))
                                 PublishedTerminal = pending.NativeTurn;
-                            ForegroundActive = activity is "running" or "requires_action";
+                            ForegroundActive = transcript.AwaitingQuiet ? null : activity is "running" or "requires_action";
                             SteerInterval = activity == "running" ? interval : null;
                         }
                         var busy = work && ForegroundActive == true;

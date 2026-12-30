@@ -91,6 +91,8 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
 internal readonly record struct NativeSessionUpdate(string SessionId, string? OwnerSessionId, JsonObject Update)
 {
     public bool History { get; init; }
+    // Only the host can identify a reset during an admitted tool refresh.
+    internal bool PeerReset { get; init; }
     internal long Position { get; init; }
     // A connection-local interval, never a durable execution ID. A gap breaks attribution.
     public Guid? ForegroundInterval { get; init; }

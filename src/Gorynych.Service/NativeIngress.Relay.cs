@@ -22,6 +22,7 @@ internal sealed partial class NativeIngress
         internal Cursor? Start, End;
         internal Cursor? Idle { get; init; }
         internal bool Failed, Released, Dispatched;
+        internal bool WaitingForQuiet;
         internal CancellationTokenRegistration Disconnect;
         internal bool Reading;
         internal long Page;
@@ -135,11 +136,18 @@ internal sealed partial class NativeIngress
             if (relay.Repeat && follows.GetValueOrDefault(relay.Root) is { } state && state.Refreshing == relay)
             {
                 state.Refreshing = null;
+                // The ordered answer is the boundary. An idle advertised
+                // after it cannot make this reset safe retrospectively.
+                if (relay.WaitingForQuiet)
+                {
+                    Forget(relay.Root);
+                    success = false;
+                }
                 // The answer belongs to the adapter session, even when
                 // the requesting client left or could not consume a page.
                 // Publish only its input restriction to existing readers.
                 // This also fences old cursors before any subsequent write.
-                if (restriction is not null)
+                else if (restriction is not null)
                 {
                     var meta = new JsonObject();
                     Conductor.DescribeNativeViewer(meta, restriction);
@@ -184,6 +192,22 @@ internal sealed partial class NativeIngress
             }
             relay = current;
             history = update.History || UpdateMetadata.Text(update.Update["sessionUpdate"]) == "replay_complete";
+            // Codex can reset the root between replay_complete and the
+            // response to a server replacement. Preserve both updates,
+            // including unknown. Only explicit idle with no background
+            // before the reply resolves that uncertainty.
+            if (relay.Dispatched && !history && update.OwnerSessionId is null &&
+                UpdateMetadata.Text(update.Update["sessionUpdate"]) == "state_update")
+            {
+                var state = UpdateMetadata.Text(update.Update["state"]);
+                if (state == "unknown")
+                {
+                    relay.WaitingForQuiet = true;
+                    update = update with { PeerReset = true };
+                }
+                else if (state == "idle" && update.Update["background"] is JsonArray { Count: 0 })
+                    relay.WaitingForQuiet = false;
+            }
             // Current state after a marker is live for existing readers too.
             // A second resume must never replay history to the first reader.
             if (!history) Append(update);
