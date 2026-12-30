@@ -73,9 +73,15 @@ IDs, titles, message bodies, tokens or local paths appear in the report.
   or conflicting delivery flags prevent the probe from giving counts.
   Keep all files and inspect how the copy was taken.
 * Open assignments, pending coordinator notices, report reservations
-  and producer acknowledgements are separate indicators. Counts can
-  overlap. The probe does not resolve report pins, check remote peers,
-  start services or decide that a message can be retried.
+  and producer acknowledgements are separate indicators. Even after the
+  producer confirms capture, delivery can be pending, claimed, accepted
+  or uncertain. Check each state in both directions. The report goes
+  from the worker to the original peer sender when a peer route is present,
+  otherwise to the parent. A retained peer report can still lack the
+  mailbox acknowledgement. A finished note can still require receipt
+  reconciliation on the host. The two directions count the same record.
+* Counts can overlap. The probe does not resolve report pins, check
+  remote peers, start services or decide that a message can be retried.
 
 A successful command means that the inventory could be read. Decide
 which roots to authorize only after comparing against live harness state,

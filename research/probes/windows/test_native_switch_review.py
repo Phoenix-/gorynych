@@ -26,10 +26,10 @@ class SwitchReview(unittest.TestCase):
                 CREATE TABLE mailbox_entries(sender, recipient, delivered, payload_json);
                 CREATE TABLE mailbox_assignments(child_id, status, payload_json);
                 CREATE TABLE spawn_assignments(child_id, status);
-                CREATE TABLE reports(child_id, status, producer_ack);
-                INSERT INTO reports VALUES ('one', 'reserved', 0);
+                CREATE TABLE reports(child_id, parent_id, status, producer_ack, payload_json);
                 INSERT INTO spawn_assignments VALUES ('two', 'open');
             """)
+            self.add_report(db, "reserved", ack=False)
             for root, agent, owner in (("one", "codex-acp", "user"), ("two", "claude-acp", "parent")):
                 data = dict(sessionId=root, agent=agent, hold=dict(owner=owner), title="Private title")
                 db.execute("INSERT INTO sessions VALUES (?,?,0,?,0,?)",
@@ -44,6 +44,16 @@ class SwitchReview(unittest.TestCase):
                         coordinatorPreviousNotice=dict(recipient="one", delivered=False))
             db.execute("INSERT INTO mailbox_assignments VALUES ('one','open',?)", (json.dumps(data),))
             db.commit()
+
+    @staticmethod
+    def add_report(db, status, ack=True, peer=False, **fields):
+        identity = dict(child="one", parent="two")
+        if peer:
+            identity["parent"] = "elsewhere"
+            identity["peerRoute"] = dict(sender="two", recipient="one")
+        row = dict(identity=identity, status=status, producerAck=ack, **fields)
+        db.execute("INSERT INTO reports VALUES ('one',?,?,?,?)",
+                   (identity["parent"], status, ack, json.dumps(row)))
 
     def run_cli(self, *roots):
         out = io.StringIO()
@@ -91,6 +101,50 @@ class SwitchReview(unittest.TestCase):
             _, _, (one, two) = inventory.review(self.folder, ("one", "two"))
             self.assertEqual(1, one["under an adapter or global stop"])
             self.assertEqual(int(all_stopped), two["under an adapter or global stop"])
+
+    def test_accepted_production_does_not_settle_delivery(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            for status in ("pending", "claimed", "accepted", "uncertain", "completed", "failed", "retained"):
+                self.add_report(db, status)
+            self.add_report(db, "retained", peer=True)
+            self.add_report(db, "retained", peer=True, peerMailboxAck=True)
+            db.commit()
+        _, total, (one, two) = inventory.review(self.folder, ("one", "two"))
+        for state in ("pending", "claimed", "accepted", "uncertain", "peer mailbox ACK pending"):
+            self.assertEqual(1, one["report out, " + state])
+            self.assertEqual(1, two["report in, " + state])
+            self.assertEqual(0, one["report in, " + state])
+        self.assertEqual(5, sum(v for k, v in total.items() if k.startswith("report out, ")))
+        self.assertEqual(1, total["reports awaiting producer acknowledgement"])
+
+    def test_note_receipts_need_matching_revision_and_release(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            for release in (None, "acknowledgedReceiptRevision", "hostExitReleasedRevision",
+                            "ledgerAbsentReleasedRevision"):
+                for revision in (2, 3):
+                    note = dict(route="note", settledReceiptRevision=2, nativeReceipt=dict(revision=revision))
+                    if release:
+                        note[release] = 2
+                    self.add_report(db, "completed", delivery=note)
+            db.commit()
+        _, total, (one, two) = inventory.review(self.folder, ("one", "two"))
+        self.assertEqual(5, one["report out, note receipt pending"])
+        self.assertEqual(5, two["report in, note receipt pending"])
+        self.assertEqual(5, total["report in, note receipt pending"])
+
+    def test_conflicting_report_index_and_peer_route(self):
+        for col, value in (("status", "completed"), ("producer_ack", 1), ("parent_id", "wrong"),
+                           ("child_id", "wrong"), ("payload_json", json.dumps(dict(
+                               identity=dict(child="one", parent="two", peerRoute=dict(sender="two", recipient="two")),
+                               status="reserved", producerAck=False)))):
+            with self.subTest(col=col), closing(sqlite3.connect(self.db)) as db:
+                original = db.execute("SELECT " + col + " FROM reports").fetchone()[0]
+                db.execute("UPDATE reports SET " + col + "=?", (value,))
+                db.commit()
+                code, out, _ = self.run_cli()
+                db.execute("UPDATE reports SET " + col + "=?", (original,))
+                db.commit()
+                self.assertEqual((2, ""), (code, out))
 
     def test_absence_does_not_report_zero(self):
         for roots in (("missing",), ("two", "two"), ("",)):

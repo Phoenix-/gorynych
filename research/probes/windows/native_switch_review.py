@@ -51,6 +51,60 @@ def maintenance(folder, files):
     return data["stoppedAll"], set(agents)
 
 
+def note_receipt_pending(delivery):
+    # ReportStore.DeliveryFrom compares the native revision separately
+    # from the three ways a host can release that same revision.
+    if delivery is None:
+        return False
+    require(isinstance(delivery, dict), "Invalid report delivery")
+    settled = delivery.get("settledReceiptRevision")
+    if delivery.get("route") != "note" or settled is None:
+        return False
+    receipt = delivery.get("nativeReceipt")
+    require(receipt is None or isinstance(receipt, dict), "Invalid report receipt")
+    native = (receipt or {}).get("revision")
+    releases = (delivery.get("acknowledgedReceiptRevision"), delivery.get("hostExitReleasedRevision"),
+                delivery.get("ledgerAbsentReleasedRevision"))
+    require(type(settled) is int and all(r is None or type(r) is int for r in (native, *releases)),
+            "Invalid report revision")
+    return native != settled or settled not in releases
+
+
+def review_reports(db, count):
+    for child, parent, status, ack, payload in db.execute(
+            "SELECT child_id, parent_id, status, producer_ack, payload_json FROM reports"):
+        data = record(payload)
+        identity = data.get("identity")
+        require(isinstance(identity, dict) and isinstance(child, str) and child
+                and identity.get("child") == child and identity.get("parent") == parent
+                and status in ("reserved", "pending", "claimed", "accepted", "uncertain",
+                               "completed", "failed", "retained")
+                and data.get("status") == status and ack in (0, 1)
+                and data.get("producerAck", False) is bool(ack), "Invalid report index")
+        peer = identity.get("peerRoute")
+        target = parent
+        if peer is not None:
+            require(isinstance(peer, dict) and peer.get("recipient") == child and peer.get("sender") != child
+                    and type(data.get("peerMailboxAck", False)) is bool, "Invalid peer report")
+            target = peer.get("sender")
+        require(isinstance(target, str) and target, "Missing report destination")
+
+        def delivery(field):
+            count(child, "report out, " + field)
+            count(target, "report in, " + field)
+
+        if not ack:
+            count(child, "reports awaiting producer acknowledgement")
+        if status == "reserved":
+            count(child, "reserved reports")
+        elif status in ("pending", "claimed", "accepted", "uncertain"):
+            delivery(status)
+        elif status == "retained" and peer is not None and not data.get("peerMailboxAck"):
+            delivery("peer mailbox ACK pending")
+        elif status in ("completed", "failed") and note_receipt_pending(data.get("delivery")):
+            delivery("note receipt pending")
+
+
 def review(folder, roots=()):
     require(len(set(roots)) == len(roots) and all(roots), "Expected distinct session IDs")
     files = snapshot(folder)
@@ -119,11 +173,7 @@ def review(folder, roots=()):
                 if claim.get("reservingReport") is not None or claim.get("pendingReport") is not None:
                     count(recipient, "mail retaining a report")
 
-        for child, status, ack in db.execute("SELECT child_id, status, producer_ack FROM reports"):
-            if status == "reserved":
-                count(child, "reserved reports")
-            if not ack:
-                count(child, "reports awaiting producer acknowledgement")
+        review_reports(db, count)
         for child, status in db.execute("SELECT child_id, status FROM spawn_assignments"):
             if status == "open":
                 count(child, "open spawn assignments")
