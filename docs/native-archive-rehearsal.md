@@ -97,12 +97,18 @@ probe counts those as candidates only.
 Exit 1 indicates an invalid snapshot. Exit 2 flags possible removals or
 restores. Any automatically imported, non-archived thread missing from a
 complete list is at risk of removal. Retaining a flag cannot recover an
-absent session. First check the source inventory. For a reviewed missing
-row, repeat the command with `--keep-local codex-acp $digest` or
+absent session. First check the source inventory. Add `--show-missing`
+to get `missingImportedSha256`, grouped by local provider. The default
+output contains counts only. The optional report lists only the IDs at
+risk of removal, hashed in the same way as the catalog. For a reviewed
+missing row, repeat the command with `--keep-local codex-acp $digest` or
 `--keep-local claude-acp $digest`, once per exact digest. This simulates
 clearing only the imported marker in both local import indexes on a second
 in-memory copy. It requires both indexes to agree, verifies the expected
 change, then rolls back. The real editor still has the original rows.
+With both switches the report lists remaining risks after the simulation.
+Zed can forget the import record while keeping the local card. If the
+same provider lists that ID again, it can match the surviving card.
 A local card alone cannot load missing history.
 
 ## Reproducible checks

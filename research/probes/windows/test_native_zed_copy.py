@@ -85,6 +85,39 @@ class ZedCopyTests(unittest.TestCase):
         self.assertEqual(start, zed.manifest(self.folder))
         self.assertEqual([], list(self.scratch.iterdir()))
 
+    def test_removal_report_only_names_remaining_local_imports_by_digest(self):
+        self.add("second missing card")
+        self.add("other missing card", server=CLAUDE)
+        self.db.commit()
+        first, second, other = map(zed.identity, ["missing", "second missing card", "other missing card"])
+        field = "missingImportedSha256"
+        self.assertNotIn(field, zed.compare_profile(self.db, self.lists, self.rows))
+        expected = {C: sorted([first, second]), A: [other]}
+        with zed.private_snapshot(self.folder, self.scratch) as db:
+            report = zed.rehearse_local_cards(db, self.lists, self.rows, [], show_missing=True)
+            self.assertEqual(report[field], expected)
+            partial = zed.rehearse_local_cards(db, self.lists, self.rows, [(C, first)], show_missing=True)
+            self.assertEqual(partial[field], {C: [second], A: [other]})
+            all_cards = [(C, first), (A, other), (C, second)]
+            final = zed.rehearse_local_cards(db, self.lists, self.rows, all_cards, show_missing=True)
+            self.assertEqual(final[field], {})
+            self.assertEqual(zed.compare_profile(db, self.lists, self.rows, True)[field], expected)
+        self.assertEqual(zed.compare_profile(self.db, self.lists, self.rows, True)[field], expected)
+
+    def test_returning_session_matches_retained_card_after_zed_forgets_import(self):
+        key = zed.identity("missing")
+        threads = {key: (False, True)}
+        retained = zed.plan(threads, {key: (False, False)}, set(), set())
+        self.assertEqual(retained["forgetKnown"], 1)
+        self.assertEqual(retained["preserveMissingThread"], 1)
+        # Zed forgets the known-session row after a complete absence. It
+        # can still match the surviving sidebar card by its original ID.
+        for hidden in (set(), {key}):
+            later = zed.plan(threads, {}, {key}, hidden)
+            self.assertEqual(later["matched"], 1)
+            self.assertEqual(later["newCandidate"] + later["newArchivedCandidate"], 0)
+            self.assertEqual(later["applyArchive" if hidden else "same"], 1)
+
     def test_wrong_local_card_selection(self):
         missing = (C, zed.identity("missing"))
         invalid = [[(A, missing[1])], [("omp", missing[1])], [missing, missing],

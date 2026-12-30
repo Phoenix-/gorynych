@@ -72,7 +72,7 @@ def reconcile(local, reported_before, reported):
     return "applyArchive" if reported else "applyRestore"
 
 
-def plan(threads, known, listed, hidden):
+def plan(threads, known, listed, hidden, removals=None):
     """Dry run one complete import with no open tabs or drafts.
 
     Hash-only lists cannot establish whether a new row has work_dirs.
@@ -101,12 +101,14 @@ def plan(threads, known, listed, hidden):
         if key in threads:
             if imported and not threads[key][0]:
                 counts["deleteImportedThread"] += 1
+                if removals is not None:
+                    removals.append(key)
             else:
                 counts["preserveMissingThread"] += 1
     return counts
 
 
-def compare_profile(db, lists, rows):
+def compare_profile(db, lists, rows, show_missing=False):
     threads = {a: {} for a in (*PROVIDERS, "omp")}
     known = {a: {} for a in threads}
     outside = Counter()
@@ -145,24 +147,31 @@ def compare_profile(db, lists, rows):
     empty = plan(threads["omp"], known["omp"], set(), set())
     outside["ompDeletedIfEmptySuccess"] = empty["deleteImportedThread"]
     providers = {}
+    removals = {}
     for agent in PROVIDERS:
         hidden = {identity(root) for provider, root in rows if provider == agent}
         local = {key for key, row in threads[agent].items() if row[0]}
-        facts = plan(threads[agent], known[agent], lists[agent], hidden)
+        missing = [] if show_missing else None
+        facts = plan(threads[agent], known[agent], lists[agent], hidden, missing)
+        if missing:
+            removals[agent] = sorted(missing)
         facts.update(localArchived=len(local), localOnlyArchived=len(local - hidden),
                      overlayOnlyArchived=len(hidden - local))
         providers[agent] = facts
-    return {"providers": providers, "outside": outside}
+    result = {"providers": providers, "outside": outside}
+    if show_missing:
+        result["missingImportedSha256"] = removals
+    return result
 
 
-def rehearse_local_cards(db, lists, rows, requested):
+def rehearse_local_cards(db, lists, rows, requested, show_missing=False):
     """Test a local-only transition against a second, in-memory database.
 
     Do not execute writes on the reviewed connection. Preserve every sidebar
     row, archived worktree association and remote entry. The local mirror for
     older Zed builds has to agree as well.
     """
-    before = compare_profile(db, lists, rows)
+    before = compare_profile(db, lists, rows, show_missing)
     unique = set(tuple(item) for item in requested)
     require(len(requested) == len(unique) and all(a in PROVIDERS for a, _ in unique),
             "Use unique local provider and digest pairs")
@@ -198,7 +207,7 @@ def rehearse_local_cards(db, lists, rows, requested):
                     "AND imported=1 AND archived IS ?" + scope, values)
                 require(result.rowcount == 1, "Import mirrors disagree")
         require(working.total_changes == 2 * len(match), "Unexpected writes in memory")
-        after = compare_profile(working, lists, rows)
+        after = compare_profile(working, lists, rows, show_missing)
         require(after["outside"] == before["outside"], "Non-local records affected")
         for agent in PROVIDERS:
             count = sum(1 for name, _ in unique if name == agent)
@@ -206,13 +215,18 @@ def rehearse_local_cards(db, lists, rows, requested):
             expected["deleteImportedThread"] -= count
             expected["preserveMissingThread"] += count
             require(after["providers"][agent] == expected, "Unexpected retention result")
+        if show_missing:
+            remaining = {(agent, key) for agent, keys in before["missingImportedSha256"].items() for key in keys}
+            remaining -= unique
+            require(remaining == {(a, k) for a, keys in after["missingImportedSha256"].items() for k in keys},
+                    "Unexpected removal list")
         working.rollback()
-        require(compare_profile(working, lists, rows) == before, "Rollback mismatch")
+        require(compare_profile(working, lists, rows, show_missing) == before, "Rollback mismatch")
     after["localCardsSimulated"] = len(match)
     return after
 
 
-def review(source, scratch, backup, catalog, seed, keep_local=()):
+def review(source, scratch, backup, catalog, seed, keep_local=(), show_missing=False):
     from native_archive import compare, collect
     for folder in (seed, backup, catalog):
         separate(folder, scratch)
@@ -221,7 +235,7 @@ def review(source, scratch, backup, catalog, seed, keep_local=()):
     compare(seed, values)
     require(lists == read_catalog(catalog), "Catalog changed during review")
     with private_snapshot(source, scratch) as db:
-        return rehearse_local_cards(db, lists, values[ARCHIVE]["roots"], keep_local)
+        return rehearse_local_cards(db, lists, values[ARCHIVE]["roots"], keep_local, show_missing)
 
 
 def main():
@@ -231,11 +245,14 @@ def main():
     parser.add_argument("--backup", type=Path, required=True, help="closed Gorynych copy")
     parser.add_argument("--catalog", type=Path, required=True)
     parser.add_argument("--seed", type=Path, required=True, help="verified native_archive.py rehearsal")
+    parser.add_argument("--show-missing", action="store_true",
+                        help="include only SHA-256 IDs of local cards the projected sync would remove")
     parser.add_argument("--keep-local", nargs=2, metavar=("AGENT", "SHA256"), action="append", default=[],
                         help="simulate retaining an absent imported row locally, in memory only")
     args = parser.parse_args()
     try:
-        result = review(args.zed_db_dir, args.scratch, args.backup, args.catalog, args.seed, args.keep_local)
+        result = review(args.zed_db_dir, args.scratch, args.backup, args.catalog, args.seed,
+                        args.keep_local, args.show_missing)
     except (OSError, sqlite3.Error, ValueError) as error:
         parser.exit(1, f"Could not review copied metadata ({type(error).__name__}). No profile changed.\n")
     print(json.dumps(result, sort_keys=True))
