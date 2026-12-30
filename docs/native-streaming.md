@@ -289,6 +289,67 @@ client after a crash, includes the accepted ID and the final reply.
 A second explicit prompt succeeds. Each of the four cases passed on
 both builds with exactly two resumes, two inputs and no cancellations.
 
+### Losing a long busy tab in Zed
+
+A service restart can leave the editor's stdio connection alive while
+a single `session/resume` inside the bridge fails. The pilot bridge
+marks that tab read-only using the existing
+[`session_info_update` metadata](https://agentclientprotocol.com/protocol/v2/extensibility).
+It reports [unknown activity](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
+without a stop reason or a background list. Other tabs can finish
+reattaching. A refusal of an explicit open goes to its caller as usual.
+These notifications are enabled only by the isolated pilot bridge.
+
+The host can still be finishing the accepted turn. Wait for it to finish,
+then choose **… → Reload Agent** in the affected Zed thread. If the
+adapter is still busy the fresh opening can also fail. Retry the opening
+later. Do not send the correction again. Switching tabs can reuse the
+same stale view. A successful new opening restores the history from the
+adapter and checks input rights again.
+
+#### Reproduce the scripted case
+
+In a Windows Release checkout with the service and test adapter built,
+run the [manual probe](../research/probes/windows/native_busy.py).
+It uses a fresh Zed Gorynych profile, a private pipe, a scripted
+`claude-acp` adapter and a test workspace. Use only the sample inputs.
+The fixture saves the scripted messages and the editor's ACP trace in
+its printed temporary directory.
+
+```powershell
+python -B research/probes/windows/native_busy.py --open
+```
+
+1. Stay in Restricted Mode. Open Amber under Gorynych Test 207.
+   Check the last line of the initial replay, `Amber history 640 of 640`.
+2. Send `start 207`. Queue `update 207` during that turn and select
+   **Steer** once. The probe waits for the correction and its receipt,
+   holds the turn open and restarts only the test service.
+3. Once Amber is read-only, the probe releases the adapter. Choose
+   **… → Reload Agent**. Look for each input once and a reply containing
+   `received` and the correction ID.
+4. Send `back 207`. Check for `Amber reply 4` and close the test window.
+   The probe waits for the bridges to leave before shutting down the
+   test service. Repeat the [offline checks](../research/probes/windows/native_busy_check.py)
+   with `native_busy.py --check <fixture-directory>`.
+
+On 2026-12-30 a manual run in Zed Gorynych completed these steps. The
+first open delivered 642 messages. The same adapter survived the service
+restart. The original editor connection received the lock and `unknown`.
+Visiting Locked and returning to Amber reused the view. Reload Agent
+started a new connection and delivered 645 messages before the replay
+marker, including the accepted correction with its original ID and the
+reply. The next input and reply brought the count to 647. The adapter saw
+two ordinary prompts, one Steer and zero cancellations. The hint initially
+said to close and reopen the tab. It now names the menu action.
+
+The [process test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessBusy.cs)
+also covers an abrupt service exit and both scripted adapter profiles.
+It closes the old bridge before the adapter may finish, refuses stale
+prompts and corrections, checks the replay against the source, then
+submits one explicit input. Real native writers on existing roots remain
+a separate check.
+
 ## Read-only comparison with Codex
 
 The [optional comparison](../research/probes/windows/native_stream_check.js)

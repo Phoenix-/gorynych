@@ -33,9 +33,11 @@ Keep the previous installation and its data available for rollback.
   between concurrent pilot bridges. Confirm a single adapter host after
   reconnecting and check that shutdown leaves no waiting service able
   to take over. Cover a cold start, a crash and a planned restart.
-- [ ] Repeat the busy transition on isolated native writers. Verify that
-  Zed makes the failed reattachment visible and can reopen after idle.
-  A read-only native snapshot cannot verify this transition.
+- [x] [Recover a long busy Zed tab](native-streaming.md#losing-a-long-busy-tab-in-zed)
+  after a scripted Steer and service restart. Check the visible loss of
+  updates, a fresh replay through Reload Agent and the next input.
+- [ ] Repeat the busy transition on isolated native writers. The scripted
+  adapter and read-only native snapshots cannot verify this transition.
 - [ ] Reopen the same two roots by machine, adapter and native session ID.
   Compare history and replies in Zed. Grant the two peers communication
   explicitly on their current connections. Exercise reconnection with
