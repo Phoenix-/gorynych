@@ -19,6 +19,7 @@ internal sealed partial class NativeIngress
         internal readonly Guid Id = id;
         internal readonly CancellationToken Owner = owner;
         internal readonly bool Repeat = repeat;
+        internal bool Automatic { get; init; }
         internal Cursor? Start, End;
         internal Cursor? Idle { get; init; }
         internal bool Failed, Released, Dispatched;
@@ -52,7 +53,16 @@ internal sealed partial class NativeIngress
 
     readonly Dictionary<string, Relay> relays = new(StringComparer.Ordinal);
 
-    internal Guid? ReserveRelay(string root, Guid id, CancellationToken owner, bool repeat, Cursor? idle = null)
+    // A surviving host is the only witness to activity between service
+    // generations. An earlier editor's idle state is not sufficient.
+    internal Cursor? PeerCheckpoint(string root)
+    {
+        lock (gate) return FullCatalog && follows.GetValueOrDefault(root) is
+            { PeerQuiet: true, Refreshing: null, Pending: null } ? new(connection, root, position) : null;
+    }
+
+    internal Guid? ReserveRelay(string root, Guid id, CancellationToken owner, bool repeat, Cursor? idle = null,
+        bool automatic = false)
     {
         lock (gate)
         {
@@ -60,7 +70,8 @@ internal sealed partial class NativeIngress
                 relays.ContainsKey(root) || repeat && !follows.ContainsKey(root)) return null;
             if (idle is { } cursor && (!repeat || cursor.Root != root || !CoversUnderGate(cursor, unchanged: true)))
                 return null;
-            var relay = new Relay(root, id, owner, repeat) { Idle = idle };
+            if (automatic && (!FullCatalog || repeat != (idle is not null))) return null;
+            var relay = new Relay(root, id, owner, repeat) { Idle = idle, Automatic = automatic };
             relays.Add(root, relay);
             relay.Disconnect = owner.Register(() => ReleaseRelay(root, owner, relay.Id));
             return owner.IsCancellationRequested ? null : relay.Id;
@@ -109,7 +120,8 @@ internal sealed partial class NativeIngress
         lock (gate)
         {
             if (!relays.TryGetValue(root, out var relay) || relay.Id != id || relay.Failed ||
-                relay.Start is not null || relay.Owner.IsCancellationRequested || relay.Repeat && !active)
+                relay.Start is not null || relay.Owner.IsCancellationRequested || relay.Repeat && !active ||
+                relay.Automatic && !relay.Repeat && active)
                 throw Conductor.NativeHistoryUnavailable();
             if (!relay.Repeat)
             {

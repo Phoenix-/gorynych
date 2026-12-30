@@ -32,6 +32,7 @@ internal sealed partial class NativeIngress
         internal bool AcceptedReplay;
         internal bool RestrictsInput { get; init; }
         internal bool PeerReset { get; init; }
+        internal bool? PeerQuiet { get; init; }
         internal NativeSessionUpdate Decode() => new(Session, Owner, JsonNode.Parse(Json!)!.AsObject())
             { History = this.History, ForegroundInterval = Interval, PeerReset = this.PeerReset };
     }
@@ -160,7 +161,18 @@ internal sealed partial class NativeIngress
                 Evicted(old, position - retained.Count);
             }
             var entry = new Entry(update.SessionId, update.OwnerSessionId, update.History,
-                update.ForegroundInterval, json, (int)size) { RestrictsInput = restrictsInput || update.PeerReset, PeerReset = update.PeerReset };
+                update.ForegroundInterval, json, (int)size)
+            {
+                RestrictsInput = restrictsInput || update.PeerReset, PeerReset = update.PeerReset,
+                PeerQuiet = FullCatalog && !update.History && update.OwnerSessionId is null
+                    ? UpdateMetadata.Text(update.Update["sessionUpdate"]) switch
+                    {
+                        "state_update" => UpdateMetadata.Text(update.Update["state"]) == "idle" &&
+                            update.Update["background"] is JsonArray { Count: 0 },
+                        "user_message" or "user_message_chunk" => false,
+                        _ => null,
+                    } : null,
+            };
             retained.Enqueue(entry);
             bytes += size;
             position++;

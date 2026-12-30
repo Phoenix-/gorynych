@@ -20,6 +20,7 @@ public sealed partial class Conductor
         var epoch = feed.RouteEvidenceEpoch;
         var on = host.RouteOf(root);
         var rpc = on?.Rpc ?? await host.OpenTargetAsync(root, ct, timing);
+        NativeSessionPeers? offered = null;
         try
         {
             var refresh = previous is null ? null : await feed.PreparePeersAsync(previous, peer, ct);
@@ -33,18 +34,26 @@ public sealed partial class Conductor
 
             var id = Guid.NewGuid();
             var work = options.ReplayNativeWork;
-            var transfer = new SessionFeed.NativeTransfer(feed, work);
+            if (previous is null && options.NativeSelection?.CanWrite(root) == true)
+                offered = OfferAutomatic(host.Name, root);
+            var transfer = new SessionFeed.NativeTransfer(feed, work) { Automatic = offered ?? refresh?.Automatic };
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
             Task<JsonNode?>? response = null;
             Task? pages = null;
             try
             {
-                await NativeHostRead.ReserveRelayAsync(link, root, id, previous is not null, ct, refresh?.After);
+                var approved = await NativeHostRead.ReserveRelayAsync(link, root, id, previous is not null, ct,
+                    refresh?.After, automatic: offered is not null);
+                if (offered is not null && !approved)
+                {
+                    offered.Dispose();
+                    transfer.Automatic = offered = null;
+                }
                 if (!Current() || !ready()) throw NativeHistoryUnavailable();
                 var load = new LoadSessionRequest
                 {
                     SessionId = root, Cwd = use.Record.Cwd,
-                    McpServers = refresh?.Server is { } server ? [server] : [],
+                    McpServers = (refresh?.Server ?? offered?.Server) is { } server ? [server] : [],
                     Meta = new() { [NativeHostRead.Key] = NativeHostRead.RelayOption(id) },
                 };
                 response = SendOpenRequestAsync(host, rpc, AcpMethods.Agent.SessionLoad,
@@ -66,6 +75,15 @@ public sealed partial class Conductor
                     else if (!transfer.Transcript.ExplicitIdle || transfer.Restriction is not null ||
                         ReadOnlyOf(result["_meta"]) is not null) throw NativeHistoryUnavailable();
                 }
+                if (offered is not null && (!transfer.Transcript.ExplicitIdle ||
+                    transfer.Restriction is not null || ReadOnlyOf(result["_meta"]) is not null))
+                {
+                    // The ordinary transcript remains readable. A late idle
+                    // cannot authorize an ambiguous peer opening.
+                    offered.Dispose();
+                    transfer.Automatic = offered = null;
+                }
+                transfer.Automatic?.Configuration(result);
                 transfer.Result = result;
             }
             finally
@@ -75,9 +93,15 @@ public sealed partial class Conductor
                 Observe(response);
                 Observe(pages);
             }
-            return await feed.AcceptTransferAsync(client, link, epoch, transfer, previous, work, ct);
+            var reader = await feed.AcceptTransferAsync(client, link, epoch, transfer, previous, work, ct);
+            offered = null;
+            return reader;
         }
-        finally { if (on is null) host.DoneOpening(rpc); }
+        finally
+        {
+            offered?.Dispose();
+            if (on is null) host.DoneOpening(rpc);
+        }
 
         static void Observe(Task? pending)
         {

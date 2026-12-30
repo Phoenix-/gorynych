@@ -106,6 +106,7 @@ internal sealed partial class SessionFeed
             if (NativeViewerUnderGate || native?.Readers.GetValueOrDefault(client) is not { Active: true } active)
                 return Task.CompletedTask;
             reader = active;
+            if (origin == "client" && reader.CurrentUnderGate) native.Automatic?.Cancel();
         }
         return reader.CancelAsync(origin);
     }
@@ -261,13 +262,14 @@ internal sealed partial class SessionFeed
             first: true, ct);
 
     internal async Task AttachNewNativeAsync(ClientConnection client, HostLink link, NativeHostRead.NewStart start,
-        CancellationToken ct, Action<Func<Task>> afterAnswer, bool work, ReadOnlyState? restriction)
+        CancellationToken ct, Action<Func<Task>> afterAnswer, bool work, ReadOnlyState? restriction,
+        NativeSessionPeers? automatic = null)
     {
         if (start.Link != link || start.Connection == Guid.Empty || start.Position < 0)
             throw Conductor.NativeHistoryUnavailable();
         var stream = new NativeStream(this, link, RouteEvidenceEpoch,
             new(start.Connection, SessionId, start.Position), new() { ["sessionId"] = SessionId }, created: true, work)
-            { KeyOpening = start.KeyOpening, Restriction = restriction, PriorReply = start.PilotThrough };
+            { KeyOpening = start.KeyOpening, Restriction = restriction, PriorReply = start.PilotThrough, Automatic = automatic };
         var reader = await RegisterNativeAsync(client, stream, first: true, ct);
         // No replay marker on session/new. Drain from index zero, including
         // notifications the host observed before we even knew the new ID.
@@ -346,6 +348,7 @@ internal sealed partial class SessionFeed
         internal NativeIngress.Cursor LastReadUnderGate => next;
         internal bool AwaitingCreator = created, InputRetired;
         internal bool GuardsInput, GuardsClose, HadActiveReader, UncertainInput;
+        internal bool VerifiedIdleReplay;
         internal ReadOnlyState? Restriction = Conductor.ReadOnlyOf(result["_meta"]);
         internal readonly HostLink Link = link;
         internal readonly bool Created = created;
@@ -394,7 +397,8 @@ internal sealed partial class SessionFeed
         internal void StopUnderGate(bool failed)
         {
             if (feed.native != this) return;
-            if (!failed && work && GuardsClose && HadActiveReader && !UncertainInput &&
+            RevokeAutomatic();
+            if (!failed && work && GuardsClose && (HadActiveReader || VerifiedIdleReplay) && !UncertainInput &&
                 CurrentUnderGate && UnusedUnderGate && ForegroundActive == false &&
                 (feed.NativeSelection?.FullCatalog != true || Idle) &&
                 (KeyWrites is null || KeyWrites.CanClose(feed.SessionId, Frames)))
@@ -470,6 +474,7 @@ internal sealed partial class SessionFeed
                                 throw Conductor.NativeHistoryUnavailable();
                             last = item.Position;
                             if (feed.ProjectNative(transcript, item, ref restriction) is not { } frame) continue;
+                            if (frame.Session == feed.SessionId) Volatile.Read(ref Automatic)?.Observe(item);
                             rows.Add(frame);
                             if (frame.Session == feed.SessionId && frame.Kind == "state_update")
                                 interval = item.ForegroundInterval;
@@ -505,6 +510,7 @@ internal sealed partial class SessionFeed
                         GuardsClose = tail && guardedClose && !transcript.AwaitingQuiet;
                         Restriction = restriction;
                         if (restriction is not null && PeerOwner is not null) DropPeerUnderGate(disconnect: true);
+                        if (restriction is not null) RevokeAutomatic();
                         if (rows.Count == 0 && !(initial && replay is not null))
                         {
                             if (tail && SteeringInputs.Count > 0) SignalUnderGate();
@@ -703,6 +709,13 @@ internal sealed partial class SessionFeed
                 if (!Current()) throw Conductor.NativeHistoryUnavailable();
                 var result = (Result ?? stream.Result).DeepClone().AsObject();
                 if (peer is not null) feed.EnrollPeer(stream, this, peer);
+                // The client may leave as soon as the reply is readable,
+                // before AfterResult gets a turn. Retain the proven host
+                // position for a guarded close only. This grants no input.
+                if (feed.NativeSelection is { FullCatalog: true } && !stream.Created)
+                    lock (feed.clientsGate)
+                        if (CurrentUnderGate && stream.GuardsClose && stream.Idle && stream.ExplicitIdle)
+                            stream.VerifiedIdleReplay = true;
                 afterAnswer(ActivateAsync);
                 return result;
             }

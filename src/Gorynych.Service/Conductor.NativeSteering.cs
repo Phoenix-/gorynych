@@ -26,7 +26,7 @@ public sealed partial class Conductor
     // Isolated profiles only. Keep the original turn's owner, cancellation and terminal.
     // A client which wants an idle fallback must own that separate prompt.
     internal async Task<JsonObject> SteerNativeAsync(ClientConnection client, JsonRpcRequest request,
-        bool returnId, CancellationToken ct)
+        bool returnId, CancellationToken ct, NativeDispatch? dispatch = null)
     {
         if (Draining) throw Restarting();
         var steer = AcpSteering.Parse(request.Params);
@@ -41,7 +41,7 @@ public sealed partial class Conductor
             parameters["prompt"] is not JsonArray { Count: 1 } blocks || blocks[0] is not JsonObject { Count: 2 })
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Expected one plain text block without a key.");
 
-        var cancelled = client.PromptCancellation(root, request.Sequence);
+        Func<bool> cancelled = dispatch is null ? client.PromptCancellation(root, request.Sequence) : dispatch.Withdrawn;
         var interval = feed.NativeSteerInterval(client, sender);
         using var use = await UseAsync(root, ct, nativeStart: true);
         var host = HostOf(use.Record);
@@ -68,12 +68,13 @@ public sealed partial class Conductor
                 guard["interval"] = current.Value.ToString("D");
                 bool Admit() => !IsStopping(host.Name) && host.OnCurrentRoute(root, link.Rpc, route =>
                     route == link && !route.Stopping && !cancelled() && !Draining &&
-                    (attempt = feed.BeginNativeSteer(client, sender, current.Value, text)) is not null, false);
+                    (attempt = feed.BeginNativeSteer(client, sender, current.Value, text)) is not null &&
+                    (dispatch is null || dispatch.Commit()), false);
                 response = await link.Rpc.StartForwardRequestAsync(GorynychProtocol.MethodSteering, new JsonObject
                 {
                     ["sessionId"] = root, ["prompt"] = blocks.DeepClone(),
                     ["_meta"] = new JsonObject { [NativeHostRead.Key] = guard },
-                }, Admit, ct, canWithdraw: () => !client.Rpc.IsClosed);
+                }, Admit, ct, canWithdraw: () => dispatch is null && !client.Rpc.IsClosed);
             }
             finally { feed.ForwardGate.Release(); }
 

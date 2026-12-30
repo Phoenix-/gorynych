@@ -1,0 +1,105 @@
+using System.Text.Json.Nodes;
+using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
+
+namespace Gorynych.Service;
+
+// This grant follows one adapter opening. It owns neither a connection
+// nor a client lease. The coordinator sees only ordered root updates.
+internal sealed class NativeSessionPeers(INativePeerOpening opening, string agent) : IDisposable
+{
+    internal string Agent => agent;
+    internal McpServerStdio Server => opening.Server;
+    internal bool Published { get; private set; }
+    internal bool FullAccess => Volatile.Read(ref elevated);
+    bool elevated;
+    int disposed;
+
+    internal void Configuration(JsonObject value)
+    {
+        if (value["configOptions"] is not JsonArray && value["modes"] is null) return;
+        // The compatibility state reducer is not populated for native readers.
+        // Mark a private copy without modifying the adapter's original patch.
+        var state = new JsonObject
+        {
+            ["configOptions"] = value["configOptions"]?.DeepClone(),
+            ["modes"] = value["modes"]?.DeepClone(),
+        };
+        UpstreamAcp.MarkFullAccess(agent, state);
+        Volatile.Write(ref elevated, Conductor.IsFullAccess(state));
+    }
+
+    internal void Observe(NativeSessionUpdate item)
+    {
+        if (Volatile.Read(ref disposed) != 0) return;
+        if (!item.History && UpdateMetadata.Text(item.Update["sessionUpdate"]) == "config_option_update")
+            Configuration(item.Update);
+        opening.Observe(item.Update, item.History);
+    }
+
+    internal void Cancel() => opening.Cancel();
+
+    internal bool Publish(SessionRecord record, NativePeerSubmit submit) =>
+        Published = Volatile.Read(ref disposed) == 0 && record.Agent == agent &&
+            opening.Publish(record.SessionId, record.Cwd, record.Title, submit);
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref disposed, 1) == 0) opening.Dispose();
+    }
+}
+
+internal sealed partial class SessionFeed
+{
+    internal sealed partial class NativeStream
+    {
+        internal NativeSessionPeers? Automatic;
+        internal void RevokeAutomatic()
+        {
+            Interlocked.Exchange(ref Automatic, null)?.Dispose();
+        }
+    }
+
+    internal void PublishAutomatic(ClientConnection client, SessionRecord record,
+        Func<NativeSessionPeers, NativePeerSubmit> bind)
+    {
+        lock (clientsGate)
+        {
+            if (native is not { Automatic: { Published: false } opening } stream ||
+                stream.Readers.GetValueOrDefault(client) is not { } reader || !PublishedReader(reader))
+                return;
+            if (stream.AwaitingCreator || stream.InputRetired || !stream.GuardsInput || stream.Restriction is not null ||
+                NativeViewerUnderGate || NativeSelection?.CanWrite(SessionId) != true ||
+                !opening.Publish(record, bind(opening)))
+                stream.RevokeAutomatic();
+        }
+    }
+
+    internal NativeReader? BorrowNativeReader(NativeSessionPeers opening)
+    {
+        lock (clientsGate)
+            return native is { Automatic: { Published: true } current, InputRetired: false,
+                    CurrentUnderGate: true, AwaitingCreator: false, Restriction: null, GuardsInput: true } stream &&
+                current == opening && !NativeViewerUnderGate && NativeSelection?.CanWrite(SessionId) == true
+                ? stream.Readers.Values.FirstOrDefault(PublishedReader) : null;
+    }
+
+    internal NativeSessionPeers? CurrentAutomatic()
+    {
+        lock (clientsGate)
+            return native is { Automatic: { Published: true } opening, InputRetired: false,
+                    CurrentUnderGate: true, AwaitingCreator: false, Restriction: null } stream &&
+                !NativeViewerUnderGate && stream.Readers.Values.Any(PublishedReader) ? opening : null;
+    }
+}
+
+public sealed partial class Conductor
+{
+    NativeSessionPeers? OfferAutomatic(string agent, string? root) =>
+        NativeCatalog && options.NativePeers?.Offer(agent, root) is { } opening ? new(opening, agent) : null;
+
+    // Run after the successful downstream response and reader activation.
+    // The delegate must not retain the client that happened to open first.
+    void PublishAutomatic(SessionFeed feed, ClientConnection client, SessionRecord record) =>
+        feed.PublishAutomatic(client, record, opening => (input, ct) => SubmitNativePeerAsync(feed, opening, input, ct));
+}

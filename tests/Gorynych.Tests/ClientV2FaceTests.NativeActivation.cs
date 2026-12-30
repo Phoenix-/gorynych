@@ -7,6 +7,7 @@ namespace Gorynych.Tests;
 public sealed partial class ClientV2FaceTests
 {
     [TestMethod]
+    [DataRow("resume", "detach")]
     [DataRow("resume", "early")]
     [DataRow("new", "early")]
     [DataRow("key", "early")]
@@ -29,7 +30,7 @@ public sealed partial class ClientV2FaceTests
         var ct = limit.Token;
         bool existing = opening == "resume";
         await using var lab = new NativeSessionLab(existing: existing ? "codex-acp" : null, process: true,
-            keys: opening == "key");
+            keys: opening == "key", catalog: next == "detach");
         lab.Answer = async (_, _) =>
         {
             await lab.State("idle");
@@ -95,6 +96,18 @@ public sealed partial class ClientV2FaceTests
             await paused.Task.WaitAsync(ct);
             if (!early) await open.WaitAsync(ct);
             Assert.IsEmpty(lab.Feed.Clients());
+            if (next == "detach")
+            {
+                // A bridge can disappear immediately after reading the
+                // reply delimiter, before the service activates the reader.
+                var link = lab.Host.RouteOf(Session)!;
+                lab.Feed.Detach(connection, notify: false);
+                Assert.IsNull(lab.Feed.ActiveNativeReader(connection));
+                Assert.IsNull(lab.Feed.CurrentAutomatic());
+                Assert.IsNotNull(lab.Feed.NativeStopPosition(link));
+                Assert.IsEmpty(lab.Calls);
+                return;
+            }
             using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var request = next == "close"
                 ? client.SendRequestAsync("session/close", new JsonObject { ["sessionId"] = Session }, ct)

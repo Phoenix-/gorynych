@@ -96,3 +96,25 @@ element names an exact adapter and native ID, e.g.
 An explicit selection excludes new sessions whose IDs are unknown at
 creation. Omit the selection for both providers. This only controls
 peer tools. Editor access to the adapter catalogs is independent.
+
+A fresh new or resume carries a private MCP descriptor to the upstream
+adapter. Only a writable opening acknowledged to an editor can activate
+it. A resumed root also needs an explicit idle state and an empty
+background list at the response boundary. A reset to unknown without
+a subsequent valid state and background list makes the replay incomplete.
+The same user reader supplies ordered input and state updates. Peer
+tools neither need their own replay nor keep an unused session loaded.
+A new service cannot reuse an old tool token.
+
+Queue and Steer share the editor's route and input checks. Steer targets
+one current foreground turn. It never falls back to a new prompt. Sending
+to a full-access session from a less privileged one requires an explicit
+one-time approval at the sender. Cancelling work holds queued mail until
+a new manual input in that same session.
+
+The admission deadline ends when the letter has a durable write claim.
+A live adapter can spend minutes compacting context before reporting its
+message ID. Delivery requires both the receipt and matching user input.
+If the opening disappears after dispatch, uncertainty stays local to the
+destination. No automatic retry follows. See the [coordination notes](native-automatic-coordination.md)
+for recovery, scope and failure cases.

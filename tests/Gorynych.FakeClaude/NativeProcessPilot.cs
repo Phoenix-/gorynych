@@ -25,6 +25,26 @@ internal static partial class NativeProcessAgent
                 ["error"] = new JsonObject { ["code"] = code, ["message"] = "Invalid pilot request." },
             }.ToJsonString());
 
+            async Task ObserveToolsAsync()
+            {
+                if (parameters["mcpServers"] is JsonArray { Count: 1 } servers &&
+                    File.Exists(Path.Combine(home, "pair-observer")))
+                {
+                    // Only the synthetic adapter uses this local handoff.
+                    // Never put a server declaration or token on disk.
+                    var channel = Guid.ParseExact(File.ReadAllText(Path.Combine(home, "pair-observer")), "N");
+                    await using var port = new System.IO.Pipes.NamedPipeClientStream(".", "pair-" + channel.ToString("N"),
+                        System.IO.Pipes.PipeDirection.Out, System.IO.Pipes.PipeOptions.Asynchronous |
+                        System.IO.Pipes.PipeOptions.CurrentUserOnly);
+                    await port.ConnectAsync(10000);
+                    await using var writer = new StreamWriter(port);
+                    await writer.WriteLineAsync(new JsonObject
+                    {
+                        ["root"] = root, ["server"] = servers[0]!.DeepClone(),
+                    }.ToJsonString());
+                }
+            }
+
             void State(string state, string? stop = null)
             {
                 var update = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state, ["background"] = new JsonArray() };
@@ -65,6 +85,7 @@ internal static partial class NativeProcessAgent
                         return;
                     }
                     root = Guid.NewGuid().ToString();
+                    await ObserveToolsAsync();
                     sessions.Add(new JsonObject { ["sessionId"] = root, ["cwd"] = (string?)parameters["cwd"] ?? cwd,
                         ["title"] = "New sample " + (sessions.Count + 1) });
                     File.WriteAllText(catalog, sessions.ToJsonString());
@@ -77,22 +98,7 @@ internal static partial class NativeProcessAgent
                     NewChild("after-child");
                     return;
                 case "session/resume" when selected is not null:
-                    if (parameters["mcpServers"] is JsonArray { Count: 1 } servers &&
-                        File.Exists(Path.Combine(home, "pair-observer")))
-                    {
-                        // Only the synthetic adapter uses this local handoff.
-                        // Never put a server declaration or token on disk.
-                        var channel = Guid.ParseExact(File.ReadAllText(Path.Combine(home, "pair-observer")), "N");
-                        await using var port = new System.IO.Pipes.NamedPipeClientStream(".", "pair-" + channel.ToString("N"),
-                            System.IO.Pipes.PipeDirection.Out, System.IO.Pipes.PipeOptions.Asynchronous |
-                            System.IO.Pipes.PipeOptions.CurrentUserOnly);
-                        await port.ConnectAsync(10000);
-                        await using var writer = new StreamWriter(port);
-                        await writer.WriteLineAsync(new JsonObject
-                        {
-                            ["root"] = root, ["server"] = servers[0]!.DeepClone(),
-                        }.ToJsonString());
-                    }
+                    await ObserveToolsAsync();
                     if (parameters["mcpServers"] is JsonArray { Count: > 0 }) await pause("hold-peer");
                     var opening = Path.Combine(home, "peer-opening.jsonl");
                     if (File.Exists(opening))
@@ -147,6 +153,7 @@ internal static partial class NativeProcessAgent
                             if (stage == "overwritten") State("idle");
                             emit(new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "idle", ["background"] = null }, root);
                             reply([]);
+                            if (stage == "late-idle") State("idle");
                             return;
                         }
                     }
@@ -172,6 +179,22 @@ internal static partial class NativeProcessAgent
                         State("running");
                     }
                     else State("idle");
+                    var replyMode = Path.Combine(home, "peer-mode");
+                    if (File.Exists(replyMode) && File.ReadAllLines(replyMode) is [var who, var mode, var source] && who == root)
+                    {
+                        var configuration = new JsonObject
+                        {
+                            ["configOptions"] = new JsonArray(new JsonObject
+                            {
+                                ["type"] = "select", ["configId"] = "mode", ["category"] = "mode", ["name"] = "Mode",
+                                ["currentValue"] = mode,
+                                ["options"] = new JsonArray(new JsonObject { ["value"] = mode, ["name"] = "Elevated" }),
+                            }),
+                        };
+                        if (source == "reply") { reply(configuration); return; }
+                        configuration["sessionUpdate"] = "config_option_update";
+                        emit(configuration, root);
+                    }
                     reply([]);
                     return;
                 case "session/prompt" when selected is not null:
