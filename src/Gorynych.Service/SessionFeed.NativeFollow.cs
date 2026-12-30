@@ -326,7 +326,7 @@ internal sealed partial class SessionFeed
         internal bool? ForegroundActive;
         internal Guid? SteerInterval;
         internal readonly HashSet<NativeSteer> SteeringInputs = [];
-        internal bool Idle;
+        internal bool Idle, ExplicitIdle;
         internal Task? PublishedTerminal; // clientsGate, set only by a root terminal
         internal bool CanSnapshot;
         internal readonly JsonObject Result = result;
@@ -465,6 +465,9 @@ internal sealed partial class SessionFeed
                         if (!CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
                         if (tail) next = cursor;
                         paced = tail && pace;
+                        // Publish alongside the cursor. A concurrent pull can
+                        // already be decoding a newer state outside this gate.
+                        ExplicitIdle = transcript.ExplicitIdle;
                         GuardsInput = tail && guarded && !transcript.AwaitingQuiet;
                         GuardsClose = tail && guardedClose && !transcript.AwaitingQuiet;
                         Restriction = restriction;

@@ -113,6 +113,18 @@ internal static partial class NativeProcessAgent
                         emit(new JsonObject { ["sessionUpdate"] = "replay_complete" }, child);
                     }
                     emit(new JsonObject { ["sessionUpdate"] = "replay_complete" }, root);
+                    var background = Path.Combine(home, "peer-background");
+                    if (File.Exists(background))
+                    {
+                        var stage = File.ReadAllText(background);
+                        if ((stage == "opening") == (parameters["mcpServers"] is not JsonArray { Count: > 0 }))
+                        {
+                            if (stage == "overwritten") State("idle");
+                            emit(new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "idle", ["background"] = null }, root);
+                            reply([]);
+                            return;
+                        }
+                    }
                     var refresh = Path.Combine(home, "peer-refresh");
                     if (File.Exists(refresh) && parameters["mcpServers"] is JsonArray { Count: > 0 })
                     {

@@ -63,7 +63,7 @@ public sealed partial class Conductor
                 if (refresh is not null)
                 {
                     if (refresh.Server is null) feed.ClearedPeers(previous!);
-                    else if (transfer.Activity != "idle" || transfer.Restriction is not null ||
+                    else if (!transfer.Transcript.ExplicitIdle || transfer.Restriction is not null ||
                         ReadOnlyOf(result["_meta"]) is not null) throw NativeHistoryUnavailable();
                 }
                 transfer.Result = result;

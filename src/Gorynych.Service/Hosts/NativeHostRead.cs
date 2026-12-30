@@ -129,7 +129,7 @@ internal static partial class NativeHostRead
                 ["interval"] = row.ForegroundInterval?.ToString("D"), ["update"] = row.Update,
             };
             if (row.PeerReset) envelope["peerReset"] = true;
-            rows.Add(envelope);
+            rows.Add((JsonNode)envelope);
         }
         return rows;
     }

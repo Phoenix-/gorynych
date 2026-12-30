@@ -78,6 +78,7 @@ TRANSPORT = {
     "NativePilotPeerCleansFailedUpstreamOpens": 2,
     "NativePilotPeerResetBindsToTheOrderedReply": 4,
     "NativeProcessPilotPeersRequireConfirmedIdleAfterReset": 4,
+    "NativeProcessPilotPeersRequireReportedBackground": 6,
     "NativeProcessPilotPeersRequireFreshIdleBinding": 4,
     "NativeProcessPilotPeersRejectUnsignedOrMisaddressedServers": 2,
     "NativeProcessPilotPeersRequireOneDedicatedConnection": 2,

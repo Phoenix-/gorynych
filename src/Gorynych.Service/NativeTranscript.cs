@@ -26,6 +26,7 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
     readonly Dictionary<string, string> parents = new(StringComparer.Ordinal);
     bool hasState, opened;
     internal bool AwaitingQuiet { get; private set; }
+    internal bool ExplicitIdle { get; private set; }
     long bytes;
     int count;
 
@@ -73,9 +74,9 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
             CheckState(session, row, peerReset: item.PeerReset);
             if (session == root)
             {
+                ExplicitIdle = UpdateMetadata.Text(row["state"]) == "idle" && row["background"] is JsonArray { Count: 0 };
                 if (item.PeerReset) AwaitingQuiet = true;
-                else if (UpdateMetadata.Text(row["state"]) == "idle" && row["background"] is JsonArray { Count: 0 })
-                    AwaitingQuiet = false;
+                else if (ExplicitIdle) AwaitingQuiet = false;
                 hasState = true;
             }
         }

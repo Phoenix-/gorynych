@@ -148,6 +148,40 @@ public sealed partial class ClientV2FaceTests
         lab.CheckDisk(offer.Token);
     }
 
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", "opening")]
+    [DataRow("claude-acp", "opening")]
+    [DataRow("codex-acp", "binding")]
+    [DataRow("claude-acp", "binding")]
+    [DataRow("codex-acp", "overwritten")]
+    [DataRow("claude-acp", "overwritten")]
+    public async Task NativeProcessPilotPeersRequireReportedBackground(string name, string stage)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        var offer = new NativePeerCoordinator.Offer(ToolPipe());
+        string root = sample.First;
+        await using var lab = sample.Prepare(name);
+        lab.PeerPins = [offer.Pin(name, root)];
+        File.WriteAllText(Path.Combine(sample.Home, "peer-background"), stage);
+        await lab.StartAsync(PilotMode, ct);
+        await using var editor = await lab.ClientAsync(PilotMode, false, ct);
+        await editor.Resume(root, ct);
+        var idle = editor.Rows.Last(r => (string?)r["sessionUpdate"] == "state_update");
+        Assert.AreEqual("idle", (string?)idle["state"]);
+        Assert.AreEqual(stage == "opening", idle["background"] is null);
+        await using var owner = await lab.ClientAsync(PilotMode, false, ct);
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => owner.Rpc.SendRequestAsync("session/resume",
+            offer.Resume(root, PeerExecutable()), ct));
+        CollectionAssert.AreEqual(stage == "opening" ? new[] { "" } : new[] { "", offer.Server }, OpenServers(lab, root));
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(owner, root, ct));
+        Assert.IsEmpty(lab.Calls("session/prompt"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+        await lab.StopAsync(false);
+        lab.CheckDisk(offer.Token);
+    }
+
     static string ToolPipe() => "gyn207-tools-" + Guid.NewGuid().ToString("N");
 
     static string PeerExecutable() => Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_EXE")

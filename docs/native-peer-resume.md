@@ -17,6 +17,9 @@ before the coordinator has any authority to send on its behalf.
 2. Open the root with an ordinary reader. Wait for a complete history,
    idle foreground, no background work and a live, writable route. A
    name in the catalog or a historical message cannot establish this.
+   For a tool change both the current reader and the new opening must
+   have an explicit empty background on the latest root idle. Missing
+   or null means unreported, even after an earlier complete snapshot.
 3. On a dedicated direct connection, request
    [ACP v2 session/resume](https://agentclientprotocol.com/protocol/v2/session-setup)
    with `replayFrom.type` set to `start` and a single

@@ -29,7 +29,7 @@ internal sealed partial class SessionFeed
         reader.CurrentUnderGate && !reader.Client.IsClosingV2(SessionId);
 
     bool MayChangePeersUnderGate(NativeStream stream, bool clearing = false) =>
-        stream.CurrentUnderGate && stream.Idle && stream.ForegroundActive == false && !stream.UncertainInput &&
+        stream.CurrentUnderGate && stream.ExplicitIdle && stream.ForegroundActive == false && !stream.UncertainInput &&
         (clearing ? stream.GuardsClose :
             stream.GuardsInput && !stream.InputRetired && stream.Restriction is null && !NativeViewerUnderGate) &&
         !stream.AwaitingCreator && stream.KeyOpening is null && !HasNativeWork && !HasBackgroundWork &&
