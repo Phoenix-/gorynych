@@ -135,6 +135,33 @@ $env:GORYNYCH_RECORDED_PEER_CLAUDE = @($claudeSender, $claudeRecipient) -join [I
 dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeProcessRecordedPeerOpenings'
 ```
 
+## Observing two roots on one connection
+
+The Windows runner below opens both roots from the catalog on one
+additional stdio connection. Its only outbound requests are initialize,
+list and resume. The test pauses before the exchange until this observer
+has received both previous turns, both replay boundaries and explicit
+idle states. Only the two dedicated connections can run the scripted
+exchange. The observer must see one completed turn at the recipient
+and two at the sender. The runner compares all message IDs and texts
+to the independent adapter trace and checks the reply link.
+
+```powershell
+python -B research/probes/windows/native_pilot_editor.py
+python -B research/probes/windows/native_pilot_editor.py --check $observation
+```
+
+The default run uses the scripted adapter and no GUI. Pass `--open` to
+use an isolated Zed profile instead. Stay in Restricted Mode. Open both
+existing threads on **207 reopened pair**, leave the input boxes empty
+and close only the test window once both replies are visible. The runner checks
+that the observer is still attached before releasing the exchange.
+Failure or timeout withdraws the bridge. The observer never receives either peer token.
+
+The separate `--live` option requires `GORYNYCH_LIVE=1` and an explicit
+`GORYNYCH_CODEX_DIALOGUE_ENTRY`. It incurs model calls on two new
+test roots and accepts no session IDs. Omit it for scripted checks.
+
 ## Native runs on Windows
 
 All three pairs passed with private native conversations. Codex used

@@ -31,7 +31,9 @@ public sealed partial class ClientV2FaceTests
         var scripted = claude is null && codex is null;
         Assert.IsTrue(!shared || existing);
         var target = shared ? sender : sender == "codex-acp" ? "claude-acp" : "codex-acp";
-        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(scripted ? 2 : existing ? 8 : 5));
+        var windows = shared && sender == "codex-acp" ? PeerWindows.Requested("codex-pair") : null;
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(
+            windows is not null ? 12 : scripted ? 2 : existing ? 8 : 5));
         var ct = limit.Token;
         var origin = new PilotCase();
         var recipient = shared ? origin : new PilotCase();
@@ -94,6 +96,15 @@ public sealed partial class ClientV2FaceTests
             $"Call send_message once with session_id {targetId}, delivery steer and this exact text (no quotes)\n{body}\n" +
             "On acceptance say only SENT and finish. When the reply arrives in your next turn repeat its " +
             "OK- code as plain text. No other calls, shell, files or messages.";
+        // Optional external observer. Both roots belong to one service
+        // and one workspace. Publish no MCP descriptors or message bodies.
+        await using var observation = windows is null ? null : new PeerWindows.Lifetime(windows, "pilot");
+        if (windows is not null)
+        {
+            windows.Describe("pilot", "parent", sender, a, senderId);
+            windows.Describe("pilot", "child", target, b, targetId);
+            await windows.PauseAsync("pilot", "open", ct);
+        }
         bus.AuthorizeConversation(body, answer);
         await using var sendTool = scripted ? new IsolatedTools(bus, from) : null;
         await using var receiveTool = scripted ? new IsolatedTools(bus, to) : null;
@@ -152,6 +163,7 @@ public sealed partial class ClientV2FaceTests
         await LinkHarness.Until(() => left.Rows.Skip(offset).Any(TurnEnd), "sender woke", 90000).WaitAsync(ct);
         Console.WriteLine($"reply={result.Id} native={Input(result.Id)}");
         bus.Revoke();
+        if (windows is not null) await windows.PauseAsync("pilot", "done", ct);
         Check(right, route, letter.Id, firstInput, start, false);
         Check(left, back, result.Id, sentInput, send, false);
         if (existing)
