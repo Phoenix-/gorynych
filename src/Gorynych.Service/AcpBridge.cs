@@ -69,9 +69,12 @@ public static class AcpBridge
     /// The bridge's link: it scopes the client's <c>initialize</c> to its agent, says on stderr what
     /// happens to the connection, and gives up when no service is back within 60 seconds.
     /// </summary>
-    internal static ResumableLinkOptions LinkOptions(string agent, bool streamReplay = false) => new()
+    internal static ResumableLinkOptions LinkOptions(string agent, bool nativePilot = false) => new()
     {
-        CountV2ReplayProgress = streamReplay,
+        CountV2ReplayProgress = nativePilot,
+        V2ResumeLossReason = nativePilot
+            ? "Updates stopped. The agent may still be working. In Zed, choose … → Reload Agent to reopen this thread."
+            : null,
         Log = m => Console.Error.WriteLine($"gorynych acp: {m}"),
         InitializeMeta = new JsonObject { [GorynychProtocol.MetaAgent] = agent },
     };
