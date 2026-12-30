@@ -142,6 +142,8 @@ AUTOMATIC = {
     "NativeProcessCatalogUsesTheEditorsTwoOpeningsForPeers": 2,
     "NativeProcessCatalogRoutesBetweenEditorsOnDifferentAdapters": 2,
     "NativeProcessCatalogKeepsMailOnHoldAcrossUserCancellation": 2,
+    "NativeProcessCatalogKeepsBothToolsDuringDelayedSteer": 2,
+    "NativeProcessCatalogIsolatesALostSteerReceiptAcrossServiceExit": 4,
     "NativeProcessCatalogChecksFullAccessForEachLetter": 2,
     "NativeProcessZedCopyProjectsBothCatalogsWithoutOpeningAnyRoot": 1,
     "NativeProcessZedCopyChecksTheSenderBeforeAskingForDelayedPermission": 10,
