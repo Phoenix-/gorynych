@@ -13,10 +13,11 @@ public sealed partial class ClientV2FaceTests
 {
     // One workspace, one named pipe, and a service directory that starts empty.
     // The test talks ACP to the executable. It never primes the service catalog.
-    sealed class ProcessLab(string name, string home, string root, string? entry = null, string? cwd = null) : IAsyncDisposable
+    sealed class ProcessLab(string name, string home, string root, string? entry = null, string? cwd = null,
+        string dataFolder = "service") : IAsyncDisposable
     {
         internal readonly string Pipe = "gyn207-" + Guid.NewGuid().ToString("N");
-        internal readonly string Data = Directory.CreateDirectory(Path.Combine(home, "service")).FullName;
+        internal readonly string Data = Directory.CreateDirectory(Path.Combine(home, dataFolder)).FullName;
         internal readonly string Workspace = cwd ?? Directory.CreateDirectory(Path.Combine(home, "workspace")).FullName;
         internal readonly string Root = root;
         internal bool ScriptedPeers { get; init; }
@@ -30,7 +31,7 @@ public sealed partial class ClientV2FaceTests
         Process? service;
         Task<string>? stderr;
         string? slot;
-        bool detached;
+        bool detached, ordinary;
         readonly HashSet<string> hosts = new(StringComparer.Ordinal);
 
         internal async Task CheckHostAsync(ProcessReader reader, int expected, CancellationToken ct)
@@ -42,7 +43,12 @@ public sealed partial class ClientV2FaceTests
             while (true)
             {
                 status = (await reader.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), timeout.Token))!;
-                attached = status["agents"]!.AsArray().Single()!["hosts"]!.AsArray();
+                var catalog = status["agents"]!.AsArray();
+                if (ordinary)
+                    Assert.IsFalse(catalog.Any(agent => (string?)agent!["name"] != name &&
+                        agent?["hosts"] is JsonArray { Count: > 0 }));
+                var selected = ordinary ? catalog.Single(agent => (string?)agent!["name"] == name) : catalog.Single();
+                attached = selected!["hosts"]!.AsArray();
                 if (attached.Count > 0) break;
                 await Task.Delay(50, timeout.Token);
             }
@@ -61,8 +67,12 @@ public sealed partial class ClientV2FaceTests
         {
             string[] args = [command, "--pipe", Pipe, "--data", Data, "--agents", name, "--default-agent", name,
                 "--hosts", "on", "--upstream-acp-v2", name, "--no-peers", "--no-channel",
-                $"--{name}-executable", entry ?? ClaudeHeadlessTests.FakeClaude(), "--native-test-mode", mode];
-            var info = new ProcessStartInfo(exe, args)
+                $"--{name}-executable", entry ?? ClaudeHeadlessTests.FakeClaude()];
+            if (mode == OrdinaryFixture)
+                Assert.IsNull(entry, "A rollback rehearsal can only open the synthetic adapter.");
+            else args = [.. args, "--native-test-mode", mode];
+            var binary = mode == OrdinaryFixture ? Environment.GetEnvironmentVariable("GORYNYCH_TEST_ORDINARY_EXE") ?? exe : exe;
+            var info = new ProcessStartInfo(binary, args)
             {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
                 RedirectStandardInput = command == "acp", RedirectStandardOutput = command == "acp",
@@ -119,6 +129,7 @@ public sealed partial class ClientV2FaceTests
         internal async Task<int> StartAsync(string mode, CancellationToken ct)
         {
             Assert.IsNull(service);
+            ordinary = mode == OrdinaryFixture;
             service = Process.Start(Command("serve", mode))!;
             detached = false;
             stderr = service.StandardError.ReadToEndAsync();
@@ -196,6 +207,11 @@ public sealed partial class ClientV2FaceTests
                     ["_meta"] = requests ? null : new JsonObject { [GorynychProtocol.MetaRequests] = false },
                 }, ct);
                 Assert.AreEqual(2, (int?)response?["protocolVersion"]);
+                if (mode == OrdinaryFixture)
+                {
+                    Assert.AreEqual(true, (bool?)response?["_meta"]?[GorynychProtocol.MetaArchive]);
+                    return reader;
+                }
                 Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.CapPromptReceipt]);
                 Assert.IsNull(response?["_meta"]?[GorynychProtocol.MetaArchive]);
                 if (mode == PilotMode || mode == "new" && steeringIds && !bridge)

@@ -6,11 +6,11 @@ Keep the previous installation and its data available for rollback.
 
 ## Before switching the first machine
 
-- [ ] Rehearse a switch and a rollback on isolated copies. Quiesce the
-  old clients and auto-reconnecting bridges before stopping the service.
-  Verify the backup can be restored. Give the pilot its own pipe and data
-  directory. Allow only one writer per native session and account for work
-  accepted during the pilot before switching back.
+- [x] [Rehearse a switch and rollback](native-switch-rehearsal.md) on
+  isolated copies. Close auto-reconnecting bridges before the service,
+  restore the backup to a separate directory and check that both pilot
+  turns are visible. Use separate pipes and data directories and allow
+  only one active writer per native root.
 - [ ] Recheck pending mail, unfinished handoffs, report reservations and
   explicit user and parent stops at the switch. Keep held sessions out of
   automatic wake-up until explicitly released. Preserve external replies
