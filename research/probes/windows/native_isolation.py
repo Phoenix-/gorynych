@@ -85,6 +85,7 @@ TRANSPORT = {
     "NativeProcessPilotPeersLeaveActiveTurnAlone": 2,
     "NativeProcessPilotPeersDisconnectWithoutInterruptingTheEditor": 4,
     "NativeProcessPilotPeersNeedFreshGrantsOnReturn": 4,
+    "NativeProcessPilotPeersRequireFreshGrantsAfterClose": 2,
 }
 COORDINATION = {
     "NativeProcessMailboxSurvivesFreshRuntime": 6,

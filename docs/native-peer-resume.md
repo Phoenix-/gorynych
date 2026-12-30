@@ -112,6 +112,25 @@ successful trace must fail, including a missing receipt and an early
 reply. No token, server arguments or session catalog is needed for the
 comparison.
 
+## Closing one peer
+
+`NativeProcessPilotPeersRequireFreshGrantsAfterClose` keeps a second
+writer on the same host. The first peer disconnects, then the last
+ordinary reader closes its root. The remaining peer sends one input.
+Reopening the closed root requires an ordinary resume without servers
+before a new grant works. The old grant stays spent. The two writers
+receive distinct answers even when the adapter assigns the same message
+ID to both inputs.
+
+The optional timer exercises the same sequence after a disconnect
+without an explicit close. It uses both scripted profiles, a real
+ten-minute deadline and no live agent.
+
+```powershell
+$env:GORYNYCH_TEST_NATIVE_IDLE = '1'
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeProcessPilotPeersAfterIdleUnload'
+```
+
 ## Replaying the four openings
 
 `NativeProcessRecordedPeerOpenings` reads only saved updates, the
@@ -148,16 +167,25 @@ to the independent adapter trace and checks the reply link.
 
 ```powershell
 python -B research/probes/windows/native_pilot_editor.py
-python -B research/probes/windows/native_pilot_editor.py --check $observation
+python -B research/probes/windows/native_pilot_editor.py --check $observation --check-guards
 ```
 
-The default run uses the scripted adapter and no GUI. Pass `--open` to
-use an isolated Zed profile instead. Stay in Restricted Mode. Open the
-first existing thread on **207 reopened pair**, then the second. Leave
-both inputs empty and close only the test window after checking both
-replies. The runner checks that the observer is still attached before
-releasing the exchange. Failure or timeout withdraws the bridge.
-The observer never receives either peer token.
+The default run uses the scripted adapter and no GUI. Its observer reads
+the full [ACP v2 catalog](https://agentclientprotocol.com/protocol/v2/session-list)
+before opening either thread. An empty page can have a successor. Only
+an absent or null `nextCursor` ends the list. A failed page, repeated
+cursor, missing root or wrong workspace prevents both opens. The
+optional offline guard check splits discovery across three pages with
+an empty cursor and an empty middle page. It also checks that nine
+corrupted copies of the trace fail. The original files stay unchanged.
+
+Pass `--open` to use an isolated Zed profile. Stay in Restricted Mode.
+Open the first existing thread on **207 reopened pair**, then the
+second. Leave both inputs empty and close only the test window after
+checking both replies. The runner checks the order of the catalog pages
+and the observer connection before releasing the exchange.
+Failure or timeout withdraws the bridge. The observer never receives
+either peer token.
 
 The separate `--live` option requires `GORYNYCH_LIVE=1` and an explicit
 `GORYNYCH_CODEX_DIALOGUE_ENTRY`. It incurs model calls on two new
@@ -198,9 +226,11 @@ the two threads in sequence. Zed displayed one thread at a time and
 kept both subscriptions on a single stdio connection.
 
 Zed sent one `initialize`, 24 `session/list` requests and two
-`session/resume` requests. It sent no prompts, corrections, cancellations
-or tool replies. The observer forwarded 101 updates. Both histories
-arrived before the coordinator started the exchange.
+`session/resume` requests. Both roots appeared on the first page. All
+23 later pages had different cursor positions and no selected roots.
+Zed sent no prompts, corrections, cancellations or tool replies. The
+observer forwarded 101 updates. Both histories arrived before the
+coordinator started the exchange.
 
 The sender displayed the accepted Steer, the linked return envelope
 and the expected final code. The recipient displayed the injected letter,

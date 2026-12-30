@@ -193,26 +193,49 @@ def exercise_opens(command, targets):
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
 
     def send():
+        counter = 0
+
+        def call(method, params):
+            nonlocal counter
+            key, counter = counter, counter + 1
+            request = dict(jsonrpc="2.0", method=method, params=params, id=key)
+            process.stdin.write((json.dumps(request) + "\n").encode())
+            process.stdin.flush()
+            while True:
+                line = process.stdout.readline()
+                require(line, "Editor command quit before answering.")
+                frame = json.loads(line)
+                if "id" in frame:
+                    require(frame["id"] == key and "result" in frame, "Editor RPC failed.")
+                    return frame["result"]
+
         try:
-            for n, (method, params) in enumerate((
-                    ("initialize", {"protocolVersion": 2, "info": {"name": "pair-check", "version": "1"},
-                                    "capabilities": {}}),
-                    ("session/list", {}),
-                    *(("session/resume", {"sessionId": target["root"], "cwd": target["workspace"],
-                                          "replayFrom": {"type": "start"}}) for target in targets))):
-                request = dict(jsonrpc="2.0", method=method, params=params, id=n)
-                process.stdin.write((json.dumps(request) + "\n").encode())
-                process.stdin.flush()
-                while True:
-                    line = process.stdout.readline()
-                    require(line, "Editor command quit before answering.")
-                    frame = json.loads(line)
-                    if "id" in frame:
-                        require(frame["id"] == n and "result" in frame, "Editor RPC failed.")
-                        break
+            call("initialize", {"protocolVersion": 2, "info": {"name": "pair-check", "version": "1"},
+                                "capabilities": {}})
+            # Filtering a native catalog can leave whole pages empty.
+            # Only a missing or null nextCursor finishes the scan.
+            expected = {target["root"]: Path(target["workspace"]) for target in targets}
+            listed, used = set(), set()
+            params = {}
+            while True:
+                page = call("session/list", params)
+                for item in page["sessions"]:
+                    root = item["sessionId"]
+                    require(root in expected and Path(item["cwd"]) == expected[root], "Unexpected thread.")
+                    listed.add(root)
+                cursor = page.get("nextCursor")
+                if cursor is None:
+                    break
+                require(isinstance(cursor, str) and cursor not in used, "Invalid or repeated list cursor.")
+                used.add(cursor)
+                params = {"cursor": cursor}
+            require(listed == set(expected), "Missing thread.")
+            for target in targets:
+                call("session/resume", {"sessionId": target["root"], "cwd": target["workspace"],
+                                        "replayFrom": {"type": "start"}})
             for _ in process.stdout:
                 pass
-        except (OSError, ValueError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             process.stdin.close()
 
     threading.Thread(target=send, daemon=True).start()

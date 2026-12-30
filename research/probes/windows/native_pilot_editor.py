@@ -1,6 +1,7 @@
 """Observe a Steer and its linked reply in two pilot tabs using one editor connection."""
 
 import argparse
+import copy
 import json
 import os
 from pathlib import Path
@@ -62,13 +63,16 @@ def records(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8-sig").splitlines()]
 
 
-def check(home, client=None, *, before_input=False):
+def check(home, client=None, *, before_input=False, events=None):
     pair, fixture, workspace = targets(home)
     roots = [t["root"] for t in pair]
-    calls, opened, seen, pages = {}, {}, {k: [] for k in roots}, []
+    calls, opened, seen = {}, {}, {k: [] for k in roots}
+    cursors, page_roots = set(), set()
+    successor, page_end, scope = None, -1, None
     name = ready = listed = None
     ids = set()
-    for pos, event in enumerate(records(home / "pilot-parent.jsonl")):
+    wire = records(home / "pilot-parent.jsonl") if events is None else events
+    for pos, event in enumerate(wire):
         frame = event["rpc"]
         require(frame.get("jsonrpc") == "2.0" and "error" not in frame, "Blocked or failed RPC.")
         method, key = frame.get("method"), frame.get("id")
@@ -90,9 +94,25 @@ def check(home, client=None, *, before_input=False):
                 ready = pos
             elif previous == "session/list":
                 require(ready is not None and ready < start, "Discovery before initialize.")
-                pages.extend(result["sessions"])
-                if listed is None and {s["sessionId"] for s in pages} == set(roots):
-                    listed = pos
+                require(page_end < start and request.get("cursor") == successor, "Wrong page position.")
+                if successor is None:
+                    scope = request.get("cwd")
+                    cursors.clear()
+                    page_roots.clear()
+                require(scope == request.get("cwd"), "Workspace changed during discovery.")
+                for item in result["sessions"]:
+                    root = item["sessionId"]
+                    require(root in roots and Path(item["cwd"]) == workspace, "Unexpected thread.")
+                    page_roots.add(root)
+                page_end = pos
+                successor = result.get("nextCursor")
+                if successor is None:
+                    require(page_roots == set(roots), "Missing thread.")
+                    if listed is None:
+                        listed = pos
+                else:
+                    require(isinstance(successor, str) and successor not in cursors, "Invalid list cursor.")
+                    cursors.add(successor)
             elif previous == "session/resume":
                 root = request["sessionId"]
                 require(root in roots and root not in opened and result["sessionId"] == root and
@@ -107,8 +127,7 @@ def check(home, client=None, *, before_input=False):
     require((not calls or before_input and all(q[0] == "session/list" for q in calls.values())) and
             set(opened) == set(roots) and name in ("zed", "pair-check") and
             (client is None or name == client), "Incomplete observer.")
-    require({item["sessionId"] for item in pages} == set(roots) and
-            all(Path(item["cwd"]) == workspace for item in pages), "Wrong discovery.")
+    require(listed is not None and (before_input or successor is None), "Incomplete discovery.")
     scripted = (fixture / "pilot.json").exists()
     inputs = []
     for i, root in enumerate(roots):
@@ -117,7 +136,7 @@ def check(home, client=None, *, before_input=False):
         marker, = [p for p, r in seen[root] if r["sessionUpdate"] == "replay_complete"]
         history = [r for p, r in seen[root] if p < marker]
         states = [r for p, r in seen[root] if marker < p < end and r["sessionUpdate"] == "state_update"]
-        require(listed is not None and listed < start < marker < end and all(p > start for p, _ in seen[root])
+        require(listed < start < marker < end and all(p > start for p, _ in seen[root])
                 and [role for role, _, _ in transcript(history)] == ["user_message", "agent_message"],
                 "Missing previous turn or late marker.")
         require(states and states[-1]["state"] == "idle" and states[-1]["background"] == [],
@@ -147,7 +166,53 @@ def check(home, client=None, *, before_input=False):
     require(letter and f"from session_id {roots[0]} " in inputs[1] and
             f"from session_id {roots[1]} " in inputs[0] and f"reply_to {letter[1]}]" in inputs[0],
             "Unlinked reply.")
-    print(f"{name} saw both earlier turns, one Steer and a linked reply over one stdio connection.", flush=True)
+    if events is None:
+        print(f"{name} saw both earlier turns, one Steer and a linked reply over one stdio connection.", flush=True)
+
+
+def check_guards(home):
+    # Exercise the observer using private, in-memory changes only. A
+    # script with both roots on one page also checks a split catalog.
+    events = records(home / "pilot-parent.jsonl")
+    ids = {e["rpc"]["id"] for e in events if e["rpc"].get("method") == "session/list"}
+    items = {s["sessionId"]: s for e in events for s in e["rpc"].get("result", {}).get("sessions", [])}
+    first, second = items.values()
+    start = next(i for i, e in enumerate(events) if e["rpc"].get("method") == "session/list")
+    split = events[:start]
+    for key, cursor, successor, page in (("first-page", None, "", [first]), ("middle-page", "", "p/2+", []),
+                                         ("last-page", "p/2+", None, [second])):
+        args = {} if cursor is None else {"cursor": cursor}
+        query = dict(jsonrpc="2.0", id=key, method="session/list", params=args)
+        result = {"sessions": page, "nextCursor": successor}
+        split.append({"direction": "request", "rpc": query})
+        split.append({"direction": "response", "rpc": dict(jsonrpc="2.0", id=key, result=result)})
+    split.extend(e for e in events[start:] if e["rpc"].get("id") not in ids)
+    check(home, events=split)
+
+    def rejected(alter):
+        frames = copy.deepcopy(split)
+        requests = {e["rpc"]["id"]: e["rpc"] for e in frames if e["direction"] == "request"}
+        resumes = [r for r in requests.values() if r["method"] == "session/resume"]
+        pages = [r["rpc"]["result"] for r in frames if "sessions" in r["rpc"].get("result", {})]
+        updates = [e["rpc"]["params"]["update"] for e in frames if e["rpc"].get("method") == "session/update"]
+        alter(requests["middle-page"]["params"], pages, resumes, updates)
+        try:
+            check(home, events=frames)
+        except (ValueError, KeyError, TypeError, IndexError):
+            return
+        raise AssertionError("Corrupt editor trace passed.")
+
+    rejected(lambda c, p, r, u: c.update(cursor="wrong"))
+    rejected(lambda c, p, r, u: p[1].update(nextCursor=""))
+    rejected(lambda c, p, r, u: p[-1].update(nextCursor="missing"))
+    rejected(lambda c, p, r, u: p[-1]["sessions"].clear())
+    rejected(lambda c, p, r, u: r[-1].update(method="session/prompt"))
+    rejected(lambda c, p, r, u: r[-1]["params"].update(sessionId=r[0]["params"]["sessionId"]))
+    rejected(lambda c, p, r, u: next(x for x in u if x["sessionUpdate"] == "replay_complete")
+             .update(sessionUpdate="session_info_update"))
+    rejected(lambda c, p, r, u: next(x for x in u if x.get("stopReason") == "end_turn").update(stopReason="cancelled"))
+    rejected(lambda c, p, r, u: next(x for x in u if x.get("messageId")).update(messageId="changed"))
+    print("Verified a split catalog and rejected nine altered observer traces.")
 
 
 def observe(home, test, gui):
@@ -251,13 +316,18 @@ def main():
     parser.add_argument("--open", action="store_true", help="Open a disposable Zed window.")
     parser.add_argument("--live", action="store_true", help="Create two new isolated native Codex test conversations.")
     parser.add_argument("--check", type=Path, help="Check a previous observation offline.")
+    parser.add_argument("--check-guards", action="store_true", help="Test the recorded trace with --check.")
     parser.add_argument("--bridge", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.check_guards and args.check is None:
+        parser.error("--check-guards requires --check.")
     if args.check or args.bridge:
         require(not (args.open or args.live or args.check and args.bridge), "Conflicting options.")
         if args.check:
             require(args.check.resolve() == run_folder(args.check.name), "Use a private test folder.")
             check(args.check.resolve())
+            if args.check_guards:
+                check_guards(args.check.resolve())
         else:
             bridge(run_folder(args.bridge))
     else:
