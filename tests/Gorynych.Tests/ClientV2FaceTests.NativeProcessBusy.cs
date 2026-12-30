@@ -26,8 +26,7 @@ public sealed partial class ClientV2FaceTests
         File.WriteAllText(Marker("await-cancel"), root);
         File.WriteAllText(Marker("hold-steered-turn"), "");
         await lab.StartAsync(PilotMode, ct);
-        string id;
-        try
+        async Task<string> LoseOpeningAsync()
         {
             await using var user = await lab.ClientAsync(PilotMode, true, ct);
             await user.Resume(root, ct);
@@ -40,7 +39,7 @@ public sealed partial class ClientV2FaceTests
             await LinkHarness.Until(() => File.Exists(Marker("paused")), "paused after Steer").WaitAsync(ct);
             var inputs = NativeMessages(user.Rows, trim: false);
             Assert.AreEqual(LongOpeningRows + 4, inputs.Length);
-            id = inputs[^1].Id;
+            var id = inputs[^1].Id;
             Assert.IsTrue(Guid.TryParse(id, out _));
             Assert.AreEqual(("user_message", id, "update 207"), inputs[^1]);
             if (crash) await lab.CrashServiceAsync();
@@ -56,7 +55,32 @@ public sealed partial class ClientV2FaceTests
             // the unobserved turn, including via the steering extension.
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(user, root, ct));
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotInject(user, root, ct));
+            await user.Rpc.SendNotificationAsync("session/cancel", new JsonObject { ["sessionId"] = root });
+            Assert.AreEqual(1, await NativeHostTurns(user, ct));
+            return id;
+        }
+
+        string id;
+        try
+        {
+            id = await LoseOpeningAsync();
+            // The editor can reload immediately, before the answer is ready.
+            // A new connection cannot seize the busy turn or retry the Steer.
+            await using var early = await lab.ClientAsync(PilotMode, true, ct);
+            await lab.CheckHostAsync(early, 1, ct);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
+                early.Resume(root, ct).WaitAsync(TimeSpan.FromSeconds(10), ct));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(early, root, ct));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotInject(early, root, ct));
+            await early.Rpc.SendNotificationAsync("session/cancel", new JsonObject { ["sessionId"] = root });
+            await DiscoveryClose(early, root, ct);
+            Assert.IsEmpty(early.Routed);
+            Assert.AreEqual(1, await NativeHostTurns(early, ct));
             Assert.HasCount(1, lab.Calls("session/resume"));
+            Assert.HasCount(1, lab.Calls("session/prompt"));
+            Assert.HasCount(1, lab.Calls(GorynychProtocol.MethodSteering));
+            Assert.IsEmpty(lab.Calls("session/close"));
+            Assert.IsEmpty(lab.Calls("session/cancel"));
         }
         finally
         {
