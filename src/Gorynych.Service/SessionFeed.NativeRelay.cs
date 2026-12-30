@@ -59,6 +59,7 @@ internal sealed partial class SessionFeed
         internal string? Activity;
         internal Guid? Interval;
         internal ReadOnlyState? Restriction;
+        internal NativeSessionPeers? Automatic;
 
         internal async Task ReceiveAsync(ClientConnection client, HostLink link, Guid id, Task load,
             Func<bool> current, CancellationToken ct)
@@ -79,6 +80,10 @@ internal sealed partial class SessionFeed
                 foreach (var item in page.Rows)
                 {
                     if (feed.ProjectNative(Transcript, item, ref Restriction) is not { } row) continue;
+                    // During a refetch the original pump receives live
+                    // updates. Only the new history belongs to this reader.
+                    if (row.Session == feed.SessionId && Automatic is { } peers && (!peers.Published || item.History))
+                        peers.Observe(item);
                     if (row.Session == feed.SessionId && row.Kind == "state_update")
                     {
                         Activity = UpdateMetadata.Text(row.Value["state"]);
@@ -129,6 +134,7 @@ internal sealed partial class SessionFeed
         var stream = new NativeStream(this, link, epoch, transfer.Through, transfer.Result, created: false, work,
             replay: transfer.Transcript)
         {
+            Automatic = transfer.Automatic,
             Partial = transfer.Shared is null, Idle = transfer.Activity == "idle",
             ActivityName = transfer.Activity ?? "unknown",
             ForegroundActive = transfer.Activity is "running" or "requires_action",

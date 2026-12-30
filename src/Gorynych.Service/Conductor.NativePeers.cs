@@ -23,7 +23,16 @@ internal sealed class NativePeerApprovals(IEnumerable<string> pins)
 
     internal Offer Check(string adapter, string root, JsonNode servers)
     {
-        const string prefix = "gyn207-tools-";
+        var descriptor = Validate(servers, "gyn207-tools-");
+        string pin = Fingerprint(adapter, root, descriptor.Name, descriptor.Args[2], descriptor.Args[4]);
+        lock (gate) if (!pending.Contains(pin)) throw Conductor.NativeHistoryUnavailable();
+        return new(pin, descriptor);
+    }
+
+    internal static McpServerStdio Automatic(JsonNode servers) => Validate(servers, "gyn-native-peers-");
+
+    static McpServerStdio Validate(JsonNode servers, string prefix)
+    {
         if (servers is not JsonArray { Count: 1 } list || list[0] is not JsonObject { Count: 5 } server ||
             UpdateMetadata.Text(server["type"]) != "stdio" ||
             UpdateMetadata.Text(server["name"]) is not { Length: 15 } name ||
@@ -36,10 +45,8 @@ internal sealed class NativePeerApprovals(IEnumerable<string> pins)
             UpdateMetadata.Text(args[3]) != "--token" || UpdateMetadata.Text(args[4]) is not { } token ||
             !Guid.TryParseExact(token, "N", out _))
             throw Conductor.NativeHistoryUnavailable();
-        string pin = Fingerprint(adapter, root, name, pipe, token);
-        lock (gate) if (!pending.Contains(pin)) throw Conductor.NativeHistoryUnavailable();
         // Rebuild the declaration, never pass through extension fields or environment.
-        return new(pin, new() { Name = name, Command = executable, Args = ["peers", "--pipe", pipe, "--token", token] });
+        return new() { Name = name, Command = executable, Args = ["peers", "--pipe", pipe, "--token", token] };
     }
 
     internal void Take(Offer offer)

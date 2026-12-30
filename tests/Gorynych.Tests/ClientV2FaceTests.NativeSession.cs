@@ -34,10 +34,10 @@ public sealed partial class ClientV2FaceTests
         internal NativeSessionLab(string name = "codex-acp", int ring = 128, Func<string, Task>? answering = null,
             string? existing = null, bool work = true, bool keys = false, NativeIngress? keySource = null,
             bool process = false, bool viewer = false, ManualTime? idleClock = null, TimeSpan? unloadAfter = null,
-            bool pilot = false, NativePeerApprovals? peers = null)
+            bool pilot = false, NativePeerApprovals? peers = null, bool catalog = false)
         {
             Name = name;
-            Ingress = new NativeIngress(ring, 128 * 1024);
+            Ingress = new NativeIngress(ring, 128 * 1024, fullCatalog: catalog);
             var source = new ScriptedAdapter(name, async (peer, req, token) =>
             {
                 Source = peer.Rpc;
@@ -51,7 +51,7 @@ public sealed partial class ClientV2FaceTests
                                 ["steering"] = new JsonObject { ["supported"] = true }, [SteeringId] = true,
                             };
                         return init;
-                    case "session/list" when pilot:
+                    case "session/list" when pilot || catalog:
                         return new JsonObject { ["sessions"] = new JsonArray(new JsonObject
                         {
                             ["sessionId"] = Session, ["cwd"] = Dir, ["title"] = "One pilot root",
@@ -87,7 +87,8 @@ public sealed partial class ClientV2FaceTests
                 NativeNewAdapterForTests = existing is null ? name : null, FollowNativeHistory = true, Answering = answering,
                 NativeHistoryRootForTests = existing is null ? null : Session,
                 NativeContinueAdapterForTests = pilot ? name : viewer ? null : existing,
-                NativeSelection = pilot ? new(name, [], existing is null ? [] : [Session]) { Peers = peers } : null,
+                NativeSelection = catalog ? NativeDiscovery.Catalog(name) :
+                    pilot ? new(name, [], existing is null ? [] : [Session]) { Peers = peers } : null,
                 TakingHost = pilot ? id => Hosts.TakingHost?.Invoke(id) ?? Task.CompletedTask : null,
                 NativeRuntime = process, ReplayNativeWork = (existing is not null || process) && work,
                 NativePromptKeysForTests = keys,

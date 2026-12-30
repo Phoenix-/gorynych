@@ -36,7 +36,8 @@ internal sealed partial class SessionFeed
         !AgentTurnRunning && PendingAdapterPrompt is null && Asking == 0 && PendingRequests == 0 &&
         stream.Readers.Values.Any(PublishedReader);
 
-    internal sealed record PeerRefresh(NativeIngress.Cursor After, McpServerStdio? Server, NativeReader? Owner);
+    internal sealed record PeerRefresh(NativeIngress.Cursor After, McpServerStdio? Server, NativeReader? Owner,
+        NativeSessionPeers? Automatic = null);
 
     // Empty joins need no credential. An idle refetch for a long history
     // must supply the same declaration as long as that owner is still live.
@@ -46,8 +47,8 @@ internal sealed partial class SessionFeed
         NativeReader? publishing = null;
         lock (clientsGate)
         {
-            if (offer is null && stream.PeerOwner is null && !stream.ClearPeers) return null;
-            if (offer is not null && !stream.Readers.Values.Any(PublishedReader))
+            if (offer is null && stream.PeerOwner is null && stream.Automatic is null && !stream.ClearPeers) return null;
+            if ((offer is not null || stream.Automatic is not null) && !stream.Readers.Values.Any(PublishedReader))
                 publishing = stream.Readers.Values.FirstOrDefault(r => !r.Active && r.CurrentUnderGate)
                     ?? throw Conductor.NativeHistoryUnavailable();
         }
@@ -56,8 +57,13 @@ internal sealed partial class SessionFeed
         lock (clientsGate)
         {
             if (publishing is not null && !PublishedReader(publishing) ||
-                !MayChangePeersUnderGate(stream, clearing: offer is null && stream.PeerOwner is null))
+                !MayChangePeersUnderGate(stream, clearing: offer is null && stream.PeerOwner is null && stream.Automatic is null))
                 throw Conductor.NativeHistoryUnavailable();
+            if (stream.Automatic is { } automatic)
+            {
+                if (offer is not null) throw Conductor.NativeHistoryUnavailable();
+                return new(stream.LastReadUnderGate, automatic.Server, null, automatic);
+            }
             if (stream.PeerOwner is { } owner)
             {
                 if (offer is not null || !owner.Active || owner.Paused || !owner.CurrentUnderGate ||
@@ -76,7 +82,7 @@ internal sealed partial class SessionFeed
     internal bool PeerStillCurrent(NativeStream stream, PeerRefresh refresh)
     {
         lock (clientsGate)
-            return stream.CurrentUnderGate && stream.PeerOwner == refresh.Owner &&
+            return stream.CurrentUnderGate && stream.PeerOwner == refresh.Owner && stream.Automatic == refresh.Automatic &&
                 (refresh.Owner is null || refresh.Owner.CurrentUnderGate && !refresh.Owner.Client.IsClosingV2(SessionId));
     }
 

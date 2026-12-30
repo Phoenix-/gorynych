@@ -322,6 +322,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         if (request.Method is AcpMethods.Agent.SessionNew or AcpMethods.Agent.SessionResume)
         {
             UpstreamV2Projection.UpgradeMcpServers(parameters);
+            if (Ingress is { FullCatalog: true } && parameters?["mcpServers"] is JsonArray { Count: > 0 } tools)
+                NativePeerApprovals.Automatic(tools);
             var opening = sessionId is not null && openSessions.TryAdd(sessionId, 0);
             try
             {
@@ -466,8 +468,12 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                     else if (follow) marked &= after is { } cursor && Ingress!.SealFollowReply(cursor);
                     if (follow && marked) session.NativeReplayAnswered();
                 }
-                if (relay is not null && parameters["mcpServers"] is JsonArray { Count: > 0 } && relay.Idle is null)
-                    throw Conductor.NativeHistoryUnavailable();
+                if (relay is not null && parameters["mcpServers"] is JsonArray { Count: > 0 } tools)
+                {
+                    if (relay.Idle is null && !(relay.Automatic && opening && !relay.Repeat))
+                        throw Conductor.NativeHistoryUnavailable();
+                    if (Ingress is { FullCatalog: true }) NativePeerApprovals.Automatic(tools);
+                }
                 var pending = relay?.Idle is not null
                     ? await upstream.StartForwardRequestAsync(V2.AcpMethods.Agent.SessionResume, parameters,
                         BeginRefresh, ct, Receipt)

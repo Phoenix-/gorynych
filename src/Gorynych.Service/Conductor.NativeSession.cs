@@ -80,6 +80,7 @@ public sealed partial class Conductor
         if (OldCatalog()) throw NativeHistoryUnavailable();
         var rpc = await host.OpenTargetAsync(null, ct);
         NativeHostRead.NewStart? reserved = null;
+        NativeSessionPeers? offered = null;
         SemaphoreSlim? directory = null;
         bool creating = false;
         try
@@ -104,6 +105,8 @@ public sealed partial class Conductor
             else if (pilot is not null)
                 (request.Meta ??= new())[NativeHostRead.Key] = NativeHostRead.PilotCreation(start, pilot.Scope);
             if (IsStopping(host.Name) || !host.AllowsNativeCreation(link, pilot)) throw NativeHistoryUnavailable();
+            offered = OfferAutomatic(host.Name, null);
+            if (offered is not null) request.McpServers = [offered.Server];
             var response = await rpc.RequestAsync<NewSessionRequest, NewSessionResponse>(
                 AcpMethods.Agent.SessionNew, request, ct);
             if (keys)
@@ -139,8 +142,10 @@ public sealed partial class Conductor
             if (store.Update(id, host.Name, r => { r.Cwd = FolderPath.Normalize(request.Cwd); r.Draft = false; },
                     durable: !NativeRuntime) is not { Deleted: false } record || record.Agent != host.Name)
                 throw NativeHistoryUnavailable();
+            if (offered is not null) offered.Configuration(AcpJson.ToNode(response)!.AsObject());
             await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer, options.ReplayNativeWork,
-                ReadOnlyOf(response.Meta));
+                ReadOnlyOf(response.Meta), offered);
+            offered = null; // the validated native stream owns the grant
             if (options.Answering is { } hold) await hold(id);
             if (NativeRuntime)
             {
@@ -152,6 +157,7 @@ public sealed partial class Conductor
                 {
                     if (pilot is not null && (!feed.HasNativeSubscription(client, link) ||
                         !await NativeHostRead.PublishPilotAsync(link, id, pilot.Scope))) return;
+                    bool published = false;
                     if (feed.HasNativeSubscription(client, link))
                         store.Inspect(id, row =>
                         {
@@ -159,7 +165,9 @@ public sealed partial class Conductor
                             if (pilot is null) nativeCreationPublished = true;
                             else if (!pilot.PublishCreated(id)) return;
                             AnnounceList(id, host.Name, "added");
+                            published = true;
                         });
+                    if (published) PublishAutomatic(feed, client, record);
                 });
             }
             return response;
@@ -174,6 +182,7 @@ public sealed partial class Conductor
         }
         finally
         {
+            offered?.Dispose();
             if (creating) openingNative.TryRemove(rpc, out _);
             directory?.Release();
             host.DoneOpening(rpc);
@@ -181,7 +190,7 @@ public sealed partial class Conductor
     }
 
     async Task SendNativePromptAsync(SessionFeed feed, ClientConnection client, JsonRpcRequest request,
-        SessionFeed.V2Insertion insertion, CancellationToken ct)
+        SessionFeed.V2Insertion insertion, CancellationToken ct, NativeDispatch? dispatch = null)
     {
         var root = feed.SessionId;
         if (Draining) throw Restarting();
@@ -200,7 +209,7 @@ public sealed partial class Conductor
         if (adapter is null || feed.NativeViewOnly)
             throw new JsonRpcException(JsonRpcException.InvalidParams, "This native history subscription is read-only.");
 
-        var cancelled = client.PromptCancellation(root, request.Sequence);
+        Func<bool> cancelled = dispatch is null ? client.PromptCancellation(root, request.Sequence) : dispatch.Withdrawn;
         using var use = await UseAsync(root, ct, nativeStart: true);
         var host = HostOf(use.Record);
         var link = sender.Link;
@@ -235,7 +244,7 @@ public sealed partial class Conductor
             try
             {
                 turn = await ForwardForInsertionAsync(host, feed, pending, client,
-                    request with { Params = parameters }, Withdrawn, ct);
+                    request with { Params = parameters }, Withdrawn, ct, dispatch);
             }
             finally { feed.ForwardGate.Release(); }
             await turn;

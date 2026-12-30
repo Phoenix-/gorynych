@@ -53,6 +53,7 @@ internal sealed partial class NativeIngress
     {
         internal Opening? Pending = marker is null ? null : new(start, marker);
         internal Retake? Completed;
+        internal bool PeerQuiet;
         // A cancelled reader can leave its upstream resume in flight.
         // Keep the write barrier on this opening until the ordered reply.
         internal Relay? Refreshing;
@@ -106,7 +107,15 @@ internal sealed partial class NativeIngress
             if (start.Position < 0 || through < start.Position || through > position ||
                 follows.Count >= ConcurrentOpenings || follows.ContainsKey(start.Root) ||
                 !CoversUnderGate(start)) return false;
-            follows.Add(start.Root, new(start, null) { Completed = new(start, through, answer, Creation: true) });
+            var state = new FollowState(start, null) { Completed = new(start, through, answer, Creation: true) };
+            if (FullCatalog)
+            {
+                var at = position - retained.Count;
+                foreach (var row in retained)
+                    if (++at > start.Position && row.Session == start.Root && row.PeerQuiet is { } quiet)
+                        state.PeerQuiet = quiet;
+            }
+            follows.Add(start.Root, state);
             return true;
         }
     }
@@ -171,6 +180,7 @@ internal sealed partial class NativeIngress
             return;
         }
         if (!follows.TryGetValue(root, out var state)) return;
+        if (entry.PeerQuiet is { } quiet) state.PeerQuiet = quiet;
         state.Window?.Produced(entry);
         if (state.Pending is not { Reply: null } pending) return; // Live ring only.
         if (pendingRows == FollowMaxRows || pendingBytes + entry.Bytes > FollowMaxBytes)

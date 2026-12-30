@@ -10,15 +10,21 @@ internal static partial class NativeHostRead
 
     internal static JsonObject RelayOption(Guid id) => new() { ["relay"] = id.ToString("D") };
 
-    internal static async Task ReserveRelayAsync(HostLink link, string root, Guid id, bool repeat, CancellationToken ct,
-        NativeIngress.Cursor? idle = null)
+    internal static async Task<bool> ReserveRelayAsync(HostLink link, string root, Guid id, bool repeat, CancellationToken ct,
+        NativeIngress.Cursor? idle = null, bool automatic = false)
     {
         var request = RelayOption(id);
         request["root"] = root;
         request["beginRelay"] = repeat;
+        if (automatic) request["automatic"] = true;
         if (idle is { } cursor) request["idle"] = PromptCursor(cursor);
         var reply = await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostState, Envelope(request), ct);
-        if (RelayId(reply?["_meta"]?[Key]) != id) throw Conductor.NativeHistoryUnavailable();
+        var option = reply?["_meta"]?[Key];
+        bool approved = automatic && option is JsonObject payload &&
+            payload.Remove("automatic", out var granted) &&
+            granted is JsonValue flag && flag.TryGetValue<bool>(out var yes) && yes;
+        if (RelayId(option) != id) throw Conductor.NativeHistoryUnavailable();
+        return approved;
     }
 
     internal static async Task ReleaseRelayAsync(HostLink link, string root, Guid id)
@@ -59,6 +65,11 @@ internal static partial class NativeHostRead
     internal static async Task<JsonObject> RelayControlAsync(NativeIngress ingress, CancellationToken lost,
         string root, JsonObject request, bool live)
     {
+        bool automatic = request.Remove("automatic", out var valueAuto);
+        if (automatic && (!ingress.FullCatalog || valueAuto is not JsonValue grant ||
+            !grant.TryGetValue<bool>(out var wanted) || !wanted || request.ContainsKey("idle") ||
+            request["beginRelay"] is not JsonValue initial || !initial.TryGetValue<bool>(out var againAuto) || againAuto))
+            return new();
         NativeIngress.Cursor? idle = null;
         if (request.Remove("idle", out var value))
         {
@@ -69,8 +80,17 @@ internal static partial class NativeHostRead
         }
         if (request.Count != 3 || Id(request["relay"]) is not { } id) return new();
         if (request["beginRelay"] is JsonValue start && start.TryGetValue<bool>(out var repeat))
-            return (!repeat || live) && ingress.ReserveRelay(root, id, lost, repeat, idle) == id
-                ? Envelope(RelayOption(id)) : new();
+        {
+            var result = RelayOption(id);
+            if (automatic && live)
+            {
+                idle = ingress.PeerCheckpoint(root);
+                repeat = automatic = idle is not null;
+            }
+            if (automatic) result["automatic"] = true;
+            return (!repeat || live) && ingress.ReserveRelay(root, id, lost, repeat, idle, automatic) == id
+                ? Envelope(result) : new();
+        }
         if (request["release"] is JsonValue done && done.TryGetValue<bool>(out var release) && release)
         {
             ingress.ReleaseRelay(root, lost, id);

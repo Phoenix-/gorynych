@@ -98,18 +98,18 @@ public sealed partial class ClientV2FaceTests
         readonly CancellationTokenSource stop = new();
         internal readonly Task<Dictionary<string, JsonObject>> Servers;
 
-        internal PairObserver(string home)
+        internal PairObserver(string home, int count = 2)
         {
             var id = Guid.NewGuid().ToString("N");
             port = PipeListener.Create("pair-" + id);
             File.WriteAllText(Path.Combine(home, "pair-observer"), id);
-            Servers = Capture();
+            Servers = Capture(count);
         }
 
-        async Task<Dictionary<string, JsonObject>> Capture()
+        async Task<Dictionary<string, JsonObject>> Capture(int count)
         {
             var servers = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
-            while (servers.Count < 2)
+            while (servers.Count < count)
             {
                 await port.WaitForConnectionAsync(stop.Token);
                 using var input = new StreamReader(port, leaveOpen: true);

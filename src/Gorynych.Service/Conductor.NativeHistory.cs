@@ -182,6 +182,11 @@ public sealed partial class Conductor
         if (reader is not null)
         {
             var result = await reader.ReplayAsync(afterAnswer, ct, peer);
+            if (NativeCatalog) afterAnswer(() =>
+            {
+                PublishAutomatic(feed, client, record);
+                return Task.CompletedTask;
+            });
             if (NativePilot || client.NativeSteeringIds)
                 (result["_meta"] ??= new JsonObject())[GorynychProtocol.MetaSessionSteering] =
                     !feed.NativeViewOnly && SteeringAdapter(client, root, reader) is not null && NativeSteerSupported(reader.Link);
