@@ -1,0 +1,190 @@
+using System.Text.Json.Nodes;
+using Gorynych.Acp;
+using Gorynych.Acp.Hosting;
+using Gorynych.Acp.JsonRpc;
+
+namespace Gorynych.Service;
+
+internal sealed partial class NativeCoordinator
+{
+    const int QueueLimit = 32;
+
+    static JsonRpcException Denied(string reason = "peer_unavailable") => new(JsonRpcException.InvalidParams, reason);
+    static bool RequestId(string? value) => Guid.TryParseExact(value, "N", out var id) &&
+        id != Guid.Empty && id.ToString("N") == value;
+
+    async Task ListenAsync()
+    {
+        try
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                await using var port = PipeListener.Create(pipe);
+                try { await port.WaitForConnectionAsync(stop.Token); }
+                catch (IOException) { continue; }
+                await using var rpc = new JsonRpcConnection(port, port, "native peer");
+                int initialized = 0;
+                rpc.RequestHandler = (req, ct) =>
+                {
+                    if (req.Method == AcpMethods.Agent.Initialize && Interlocked.Exchange(ref initialized, 1) == 0)
+                        return Task.FromResult<JsonNode?>(new JsonObject
+                        {
+                            ["protocolVersion"] = AcpMethods.ProtocolVersion, ["agentCapabilities"] = new JsonObject(),
+                        });
+                    if (Volatile.Read(ref initialized) == 0 || req.Params is not JsonObject args) throw Denied();
+                    return RequestAsync(req.Method, args, ct);
+                };
+                rpc.Start();
+                await rpc.Completion.WaitAsync(stop.Token);
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch { Fail(); }
+    }
+
+    internal async Task<JsonNode?> RequestAsync(string method, JsonObject args, CancellationToken ct)
+    {
+        try
+        {
+            bool list = method == GorynychProtocol.MethodPeers;
+            bool reply = method == GorynychProtocol.MethodReplyMessage;
+            if (!list && !reply && method != GorynychProtocol.MethodSendMessage) throw Denied();
+            string? token = list ? Text(args["token"]) : Text(args["_meta"]?[GorynychProtocol.MetaPeerToken]);
+            Opening sender;
+            Task<bool>? wait = null;
+            lock (gate)
+            {
+                if (!Available || token is null || !offers.TryGetValue(token, out sender!)) throw Denied();
+                // Setup may enumerate tools before the creator gets its answer.
+                if (list && (bool?)args["offeredOnly"] == true)
+                    return new JsonObject { ["offeredAgents"] = new JsonArray() };
+                if (!sender.Current) throw Denied();
+                if (list) return List(sender, args);
+                if (reply && Head(sender.Key) is { Active: true } incoming && incoming.Id == Text(args["messageId"]))
+                    wait = incoming.Inserted.Task;
+            }
+            if (wait is not null && !await wait.WaitAsync(TimeSpan.FromSeconds(15), ct)) throw Denied("unconfirmed_letter");
+            lock (admission) return Accept(sender, args, reply, ct);
+        }
+        catch (JsonRpcException) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (TimeoutException) { throw Denied("unconfirmed_letter"); }
+        catch { throw Denied(); }
+    }
+
+    JsonObject List(Opening caller, JsonObject args)
+    {
+        if (args.Any(p => p.Key is not ("token" or "paged" or "query" or "cursor" or "includeArchived")) ||
+            args["query"] is not null && Text(args["query"]) is null ||
+            args["cursor"] is not null && Text(args["cursor"]) is null) throw Denied("invalid_listing");
+        bool include = (bool?)args["includeArchived"] == true;
+        var rows = new JsonArray();
+        int hidden = 0;
+        foreach (var target in published.Values)
+        {
+            if (target == caller || !Unique(target)) continue;
+            bool archived = archive?.IsArchived(target.Key.Agent, target.Key.Root) == true;
+            if (archived && !include) { hidden++; continue; }
+            var item = new JsonObject
+            {
+                ["session_id"] = target.Key.Root, ["agent"] = target.Key.Agent,
+                ["status"] = target.Held ? "held (stopped by the user)" : "open",
+                ["title"] = target.Title, ["cwd"] = target.Cwd,
+                ["updated_at"] = target.Updated.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+            };
+            if (include) item["archived"] = archived;
+            rows.Add((JsonNode)item);
+        }
+        return PeerListing.Page(new JsonObject
+        {
+            ["caller"] = caller.Key.Root, ["sessions"] = rows, ["hiddenArchived"] = hidden,
+        }, Text(args["query"]), Text(args["cursor"]), include);
+    }
+
+    // Native tools address a root by its raw session ID. Never pick an
+    // adapter by iteration order when that ID has two possible owners.
+    bool Unique(Opening opening) => !published.Values.Any(other => other != opening && other.Key.Root == opening.Key.Root);
+
+    JsonObject Accept(Opening sender, JsonObject args, bool reply, CancellationToken ct)
+    {
+        string address = reply ? "messageId" : "sessionId";
+        if (args.Any(p => p.Key != address && p.Key is not ("_meta" or "text" or "delivery" or "machine")) ||
+            args["_meta"] is not JsonObject { Count: 2 } meta ||
+            Text(meta[GorynychProtocol.MetaMessageRequestId]) is not { } id || !RequestId(id) ||
+            Text(args["text"]) is not { Length: > 0 and <= MailboxStore.MaxTextLength } text || string.IsNullOrWhiteSpace(text) ||
+            args.ContainsKey("machine") && (reply || !string.Equals(Text(args["machine"]), Environment.MachineName,
+                StringComparison.OrdinalIgnoreCase)) || Text(args[address]) is not { Length: > 0 } destination)
+            throw Denied("invalid_letter");
+        var delivery = Conductor.MailboxDelivery(args["delivery"]);
+        var link = reply ? destination : null;
+        var existing = mailbox.Find(id);
+        var original = reply ? mailbox.Find(destination) : null;
+        Opening target;
+        long turn;
+        bool held;
+        lock (gate)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!sender.Current || !Unique(sender)) throw Denied();
+            if (existing is not null)
+            {
+                if (Text(existing["sender"]) != sender.Address || Text(existing["recipient"]) is not { } recipient ||
+                    Text(existing["text"]) != text || Text(existing["replyTo"]) != link ||
+                    !reply && Address(recipient).Root != destination ||
+                    delivery is not null && Text(existing["delivery"]) != delivery)
+                    throw Denied("request_conflict");
+                return Receipt(id, Text(existing["delivery"])!, held: false);
+            }
+            if (reply)
+            {
+                if (original is null || Text(original["recipient"]) != sender.Address ||
+                    Text(original["sender"]) is not { } source || (bool?)original["delivered"] != true ||
+                    !published.TryGetValue(Address(source), out target!) || target.Address != source)
+                    throw Denied("unconfirmed_letter");
+            }
+            else target = published.Values.FirstOrDefault(o => o.Key.Root == destination) ?? throw Denied();
+            if (target == sender || !Unique(target)) throw Denied();
+            var head = Head(target.Key);
+            if (head is not null && (head.Uncertain || head.Recipient != target.Address ||
+                queues[target.Key].Count >= QueueLimit)) throw Denied("recipient_unavailable");
+            held = target.Held;
+            delivery ??= reply && target.Running && head is null ? "steer" : "queue";
+            if (delivery == "steer" && (!target.Running || head is not null)) throw Denied("no_current_turn");
+            turn = target.Revision;
+            accepting++;
+        }
+
+        // Serialize admission, but do not hold the observation lock across
+        // COMMIT. A concurrent cancellation, receipt, or unload takes effect
+        // immediately, before the next dispatch.
+        try
+        {
+            var row = mailbox.Accept(id, sender.Address, target.Address, text, link, delivery: delivery);
+            var letter = new Letter(row, target.Generation, turn);
+            lock (gate)
+            {
+                if (!queues.TryGetValue(target.Key, out var queue)) queues.Add(target.Key, queue = new());
+                queue.Enqueue(letter);
+                if (published.TryGetValue(target.Key, out var current)) Wake(current);
+                else if (letter.Steer) letter.Uncertain = true;
+            }
+            return Receipt(id, delivery, held);
+        }
+        catch
+        {
+            Fail();
+            throw Denied("acceptance_unknown");
+        }
+        finally { lock (gate) accepting--; }
+    }
+
+    static JsonObject Receipt(string id, string delivery, bool held)
+    {
+        var row = new JsonObject
+        {
+            ["status"] = held ? "held" : "accepted", ["messageId"] = id, ["delivery"] = delivery,
+        };
+        if (held) row["heldBy"] = "user";
+        return row;
+    }
+}

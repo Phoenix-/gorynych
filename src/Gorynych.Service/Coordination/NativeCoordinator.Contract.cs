@@ -48,4 +48,7 @@ internal interface INativePeerOpening : IDisposable
 // from Steer to a prompt. Return only the adapter's accepted message ID.
 // Cancelling this wait must never cancel the user's turn or cause a retry.
 internal delegate Task<string?> NativePeerSubmit(NativePeerInput input, CancellationToken ct);
-internal sealed record NativePeerInput(string Text, bool Steer, Func<bool> TryCommit);
+internal sealed record NativePeerInput(string Text, bool Steer, Func<bool> TryCommit)
+{
+    internal NativePeerAddress Sender { get; init; }
+}

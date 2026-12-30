@@ -26,7 +26,7 @@ public sealed class NativeMailboxTests
         var store = new MailboxStore(path);
         var first = Accept(store);
         var second = store.Accept("second", "sender", Recipient, "sample");
-        Assert.IsNull(store.ClaimAcpHeadForTests(Recipient, Agent, (long)second["sequence"]!));
+        Assert.IsNull(store.ClaimAcpHead(Recipient, Agent, (long)second["sequence"]!));
         Assert.IsNull(await new NativeMailboxClient(store, Agent, Recipient).SubmitHeadAsync(default));
         var release = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
         int calls = 0;
@@ -58,16 +58,16 @@ public sealed class NativeMailboxTests
         Assert.AreEqual(1, calls);
         Assert.IsNull(await client.SubmitHeadAsync(default));
         Assert.IsFalse(store.InterruptAcpClaimForTests(claim));
-        Assert.IsTrue(store.RecordAcpReplyForTests(claim, Id));
-        Assert.IsFalse(store.RecordAcpReplyForTests(claim, "different"));
-        Assert.IsFalse(store.ConfirmAcpInsertionForTests(claim with { Sequence = claim.Sequence + 1 }, Id));
-        Assert.IsFalse(store.ConfirmAcpInsertionForTests(claim with { Key = "other" }, Id));
-        Assert.IsFalse(store.ConfirmAcpInsertionForTests(claim with { Recipient = "other" }, Id));
-        Assert.IsFalse(store.ConfirmAcpInsertionForTests(claim with { Agent = "other" }, Id));
-        Assert.IsFalse(store.ConfirmAcpInsertionForTests(claim, "different"));
+        Assert.IsTrue(store.RecordAcpReply(claim, Id));
+        Assert.IsFalse(store.RecordAcpReply(claim, "different"));
+        Assert.IsFalse(store.ConfirmAcpInsertion(claim with { Sequence = claim.Sequence + 1 }, Id));
+        Assert.IsFalse(store.ConfirmAcpInsertion(claim with { Key = "other" }, Id));
+        Assert.IsFalse(store.ConfirmAcpInsertion(claim with { Recipient = "other" }, Id));
+        Assert.IsFalse(store.ConfirmAcpInsertion(claim with { Agent = "other" }, Id));
+        Assert.IsFalse(store.ConfirmAcpInsertion(claim, "different"));
         Assert.IsFalse((bool)store.Find(Letter)!["delivered"]!);
         Assert.IsTrue(client.Confirm(Letter, [(Recipient, User(first))], false));
-        Assert.IsTrue(new MailboxStore(path).ConfirmAcpInsertionForTests(claim, Id));
+        Assert.IsTrue(new MailboxStore(path).ConfirmAcpInsertion(claim, Id));
         Assert.AreEqual("second", (string?)store.Read(Recipient, 0, 1, true).Single()["id"]);
         Assert.AreEqual(1, calls);
     }
@@ -100,18 +100,18 @@ public sealed class NativeMailboxTests
         var path = Database();
         var store = new MailboxStore(path);
         var first = Accept(store);
-        var a = store.ClaimAcpHeadForTests(Recipient, Agent, (long)first["sequence"]!)!;
-        Assert.IsTrue(store.RecordAcpReplyForTests(a, Id));
-        Assert.IsTrue(store.ConfirmAcpInsertionForTests(a, Id));
+        var a = store.ClaimAcpHead(Recipient, Agent, (long)first["sequence"]!)!;
+        Assert.IsTrue(store.RecordAcpReply(a, Id));
+        Assert.IsTrue(store.ConfirmAcpInsertion(a, Id));
 
         store = new MailboxStore(path);
         var second = store.Accept("second", "sender", Recipient, "sample");
-        var b = store.ClaimAcpHeadForTests(Recipient, Agent, (long)second["sequence"]!)!;
-        Assert.IsFalse(store.RecordAcpReplyForTests(b, Id));
+        var b = store.ClaimAcpHead(Recipient, Agent, (long)second["sequence"]!)!;
+        Assert.IsFalse(store.RecordAcpReply(b, Id));
         Assert.IsNull(store.Find("second")!["acpSubmission"]!["messageId"]);
         var unrelated = store.Accept("other", "sender", "elsewhere", "sample");
-        var c = store.ClaimAcpHeadForTests("elsewhere", Agent, (long)unrelated["sequence"]!)!;
-        Assert.IsTrue(store.RecordAcpReplyForTests(c, Id));
+        var c = store.ClaimAcpHead("elsewhere", Agent, (long)unrelated["sequence"]!)!;
+        Assert.IsTrue(store.RecordAcpReply(c, Id));
     }
 
     [TestMethod]
@@ -120,9 +120,9 @@ public sealed class NativeMailboxTests
         var path = Database();
         var store = new MailboxStore(path);
         var first = Accept(store);
-        var claim = store.ClaimAcpHeadForTests(Recipient, Agent, (long)first["sequence"]!)!;
-        Assert.IsFalse(store.ConfirmAcpInsertionForTests(claim, Id));
-        Assert.IsTrue(store.RecordAcpReplyForTests(claim, Id));
+        var claim = store.ClaimAcpHead(Recipient, Agent, (long)first["sequence"]!)!;
+        Assert.IsFalse(store.ConfirmAcpInsertion(claim, Id));
+        Assert.IsTrue(store.RecordAcpReply(claim, Id));
         var after = new MailboxStore(path);
         var client = new NativeMailboxClient(after, Agent, Recipient);
         var user = (Recipient, User(first));
@@ -168,12 +168,12 @@ public sealed class NativeMailboxTests
         await Assert.ThrowsExactlyAsync<InvalidDataException>(() => client.SubmitHeadAsync(default));
         var after = new MailboxStore(path);
         var claim = MailboxStore.AcpClaimOf(after.Find(Letter)!)!;
-        Assert.IsNull(after.ClaimAcpHeadForTests(Recipient, Agent, claim.Sequence));
+        Assert.IsNull(after.ClaimAcpHead(Recipient, Agent, claim.Sequence));
         Assert.IsFalse(new NativeMailboxClient(after, Agent, Recipient).Confirm(Letter,
             [(Recipient, User(first)), (Recipient, Marker())], true));
         Assert.IsTrue(after.InterruptAcpClaimForTests(claim));
         Assert.IsFalse(after.InterruptAcpClaimForTests(claim));
-        Assert.IsFalse(after.RecordAcpReplyForTests(claim, Id));
+        Assert.IsFalse(after.RecordAcpReply(claim, Id));
         Assert.IsTrue((bool)new MailboxStore(path).Find(Letter)!["handoffUncertain"]!);
         Assert.HasCount(1, after.Read("sender", 0, 5, true));
     }
@@ -186,7 +186,7 @@ public sealed class NativeMailboxTests
         var path = Database();
         var store = new MailboxStore(path);
         var row = Accept(store);
-        var claim = store.ClaimAcpHeadForTests(Recipient, Agent, (long)row["sequence"]!)!;
+        var claim = store.ClaimAcpHead(Recipient, Agent, (long)row["sequence"]!)!;
         static void Fault() => throw new IOException("lost disposition write");
         if (committed)
         {
@@ -202,7 +202,7 @@ public sealed class NativeMailboxTests
         Assert.AreEqual(committed, (bool)recovered["delivered"]!);
         Assert.AreEqual(committed, (bool?)recovered["handoffUncertain"] == true);
         Assert.HasCount(committed ? 1 : 0, after.Read("sender", 0, 5, true));
-        Assert.IsNull(after.ClaimAcpHeadForTests(Recipient, Agent, claim.Sequence));
+        Assert.IsNull(after.ClaimAcpHead(Recipient, Agent, claim.Sequence));
         Assert.AreEqual(!committed, after.InterruptAcpClaimForTests(claim));
         Assert.IsFalse(after.InterruptAcpClaimForTests(claim));
 

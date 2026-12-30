@@ -2,8 +2,8 @@ using System.Text.Json.Nodes;
 
 namespace Gorynych.Service;
 
-// Private coordination experiment. Only the separate ACP client in the
-// tests creates these claims. The normal worker and Session Runtime never do.
+// The native coordinator and its isolated probes claim only their own
+// ACP queue. The ordinary worker and Session Runtime never create claims.
 internal sealed partial class MailboxStore
 {
     internal sealed record AcpAssignment(string Id, string Generation, long Revision, string Parent, string Child);
@@ -55,7 +55,7 @@ internal sealed partial class MailboxStore
 
     // Only the queue head. A delegation or a report notice also needs
     // the corresponding grant from the separate coordinator.
-    internal AcpClaim? ClaimAcpHeadForTests(string recipient, string agent, long sequence,
+    internal AcpClaim? ClaimAcpHead(string recipient, string agent, long sequence,
         AcpAssignment? task = null, string? notice = null, bool steer = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(agent);
@@ -99,7 +99,7 @@ internal sealed partial class MailboxStore
     // A replacement coordinator can invalidate the writer while its
     // successful COMMIT is still returning. Never use that stale cache
     // to authorize transport, even if the cached task still looks open.
-    internal bool AcpClaimCurrentForTests(AcpClaim claim)
+    internal bool AcpClaimCurrent(AcpClaim claim)
     {
         lock (gate)
             return sqlite.IsCurrent() && SqliteEntry(claim.Id, claim.Recipient) is { } row &&
@@ -218,10 +218,10 @@ internal sealed partial class MailboxStore
     // A reply binds one user ID. Complete only after observing that ID in
     // the addressed transcript. A lost write acknowledgement may be retried
     // against exactly the same claim without calling the agent again.
-    internal bool RecordAcpReplyForTests(AcpClaim claim, string messageId) =>
+    internal bool RecordAcpReply(AcpClaim claim, string messageId) =>
         UpdateAcpClaim(claim, messageId, observed: false);
 
-    internal bool ConfirmAcpInsertionForTests(AcpClaim claim, string messageId) =>
+    internal bool ConfirmAcpInsertion(AcpClaim claim, string messageId) =>
         UpdateAcpClaim(claim, messageId, observed: true);
 
     bool UpdateAcpClaim(AcpClaim claim, string messageId, bool observed)

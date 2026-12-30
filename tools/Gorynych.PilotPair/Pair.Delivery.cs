@@ -75,10 +75,10 @@ internal sealed partial class Pair
             lock (gate) if (!Current()) return false;
             // Do not block the reader under a SQLite write. Revalidate
             // against live state under the RPC writer after the commit.
-            claim = mailbox.ClaimAcpHeadForTests(target.Endpoint.Address, Target.Agent, letter.Sequence, steer: letter.Steer);
+            claim = mailbox.ClaimAcpHead(target.Endpoint.Address, Target.Agent, letter.Sequence, steer: letter.Steer);
             if (claim is null) return false;
             lock (gate) letter.Claimed = true;
-            bool retained = claim.Id == letter.Id && mailbox.AcpClaimCurrentForTests(claim);
+            bool retained = claim.Id == letter.Id && mailbox.AcpClaimCurrent(claim);
             lock (gate)
             {
                 if (!retained || !Current()) return false;
@@ -95,7 +95,7 @@ internal sealed partial class Pair
         var message = letter.Steer
             ? Text(result?["outcome"]) == "injected" ? Text(result?["_meta"]?[GorynychProtocol.MetaSteeringMessageId]) : null
             : Text(result?["messageId"]);
-        if (claim is null || string.IsNullOrWhiteSpace(message) || !mailbox.RecordAcpReplyForTests(claim, message))
+        if (claim is null || string.IsNullOrWhiteSpace(message) || !mailbox.RecordAcpReply(claim, message))
             throw new PairError("unconfirmed_receipt");
 
         while (true)
@@ -105,7 +105,7 @@ internal sealed partial class Pair
                 if (!Ready) throw new PairError("connection_lost");
                 if (evidence.Matches(target.Id, message, body))
                 {
-                    if (!mailbox.ConfirmAcpInsertionForTests(claim, message)) throw new PairError("unconfirmed_insertion");
+                    if (!mailbox.ConfirmAcpInsertion(claim, message)) throw new PairError("unconfirmed_insertion");
                     target.Attempt = null;
                     target.Queue.Dequeue();
                     delivered++;

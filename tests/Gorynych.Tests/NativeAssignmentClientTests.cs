@@ -23,10 +23,10 @@ public sealed class NativeAssignmentClientTests
         var (box, _, worker) = Open();
         var task = worker.Delegate(pair.Sender, id, "same instruction");
         var permit = worker.Current(id);
-        var claim = box.ClaimAcpHeadForTests(permit.Child, pair.Target.Agent, (long)task["sequence"]!, permit)!;
+        var claim = box.ClaimAcpHead(permit.Child, pair.Target.Agent, (long)task["sequence"]!, permit)!;
         Assert.IsNotNull(claim);
-        Assert.IsTrue(box.RecordAcpReplyForTests(claim, "native-" + id));
-        if (confirm) Assert.IsTrue(box.ConfirmAcpInsertionForTests(claim, "native-" + id));
+        Assert.IsTrue(box.RecordAcpReply(claim, "native-" + id));
+        if (confirm) Assert.IsTrue(box.ConfirmAcpInsertion(claim, "native-" + id));
         return claim;
     }
 
@@ -64,9 +64,9 @@ public sealed class NativeAssignmentClientTests
         var id = worker.Publish(pair.Target, task, "native-work", "original");
         worker.ReconcileNotice(task, id);
         var notice = box.Read(pair.Sender.Participant, 0, 5, true).Single();
-        var claim = box.ClaimAcpHeadForTests(pair.Sender.Participant, pair.Sender.Agent, (long)notice["sequence"]!, notice: id)!;
-        Assert.IsTrue(box.RecordAcpReplyForTests(claim, "returned"));
-        Assert.IsTrue(box.ConfirmAcpInsertionForTests(claim, "returned"));
+        var claim = box.ClaimAcpHead(pair.Sender.Participant, pair.Sender.Agent, (long)notice["sequence"]!, notice: id)!;
+        Assert.IsTrue(box.RecordAcpReply(claim, "returned"));
+        Assert.IsTrue(box.ConfirmAcpInsertion(claim, "returned"));
         worker.ReconcileNotice(task, id);
         ForceEviction(reports);
         var cold = Open();
@@ -92,12 +92,12 @@ public sealed class NativeAssignmentClientTests
         worker.ReconcileNotice(task, id);
         var notice = box.Read(pair.Sender.Participant, 0, 5, true).Single();
         var sequence = (long)notice["sequence"]!;
-        Assert.IsNull(box.ClaimAcpHeadForTests(pair.Sender.Participant, pair.Sender.Agent, sequence));
-        Assert.IsNull(box.ClaimAcpHeadForTests(pair.Sender.Participant, pair.Sender.Agent, sequence, notice: "other"));
+        Assert.IsNull(box.ClaimAcpHead(pair.Sender.Participant, pair.Sender.Agent, sequence));
+        Assert.IsNull(box.ClaimAcpHead(pair.Sender.Participant, pair.Sender.Agent, sequence, notice: "other"));
         var wrong = notice.DeepClone().AsObject();
         wrong["sequence"] = sequence + 1;
         Assert.IsFalse(worker.Ready(new(pair.Target, pair.Sender), id, wrong));
-        var claim = box.ClaimAcpHeadForTests(pair.Sender.Participant, pair.Sender.Agent, sequence, notice: id)!;
+        var claim = box.ClaimAcpHead(pair.Sender.Participant, pair.Sender.Agent, sequence, notice: id)!;
         Assert.IsTrue(box.InterruptAcpClaimForTests(claim));
         static void Fail() => throw new IOException("lost commit response");
         switch (cut)
@@ -182,10 +182,10 @@ public sealed class NativeAssignmentClientTests
         Assert.AreEqual(task.Assignment!.Generation, cold.Client.Current(task.Id).Generation);
         Assert.AreEqual("completed", (string?)cold.Box.FindAssignment(task.Id, pair.Sender.Participant)!["status"]);
         if (alternate) Assert.IsNull(cold.Box.FindAssignment("other", pair.Sender.Participant));
-        var delivery = cold.Box.ClaimAcpHeadForTests(pair.Sender.Participant, pair.Sender.Agent,
+        var delivery = cold.Box.ClaimAcpHead(pair.Sender.Participant, pair.Sender.Agent,
             (long)notice["sequence"]!, notice: id)!;
-        Assert.IsTrue(cold.Box.RecordAcpReplyForTests(delivery, "returned"));
-        Assert.IsTrue(cold.Box.ConfirmAcpInsertionForTests(delivery, "returned"));
+        Assert.IsTrue(cold.Box.RecordAcpReply(delivery, "returned"));
+        Assert.IsTrue(cold.Box.ConfirmAcpInsertion(delivery, "returned"));
         cold.Client.ReconcileNotice(task, id);
         Assert.AreEqual("retained", cold.Reports.GetReport(id).Status);
         cold.Box.AssignmentCapacityForTests = limit;
@@ -224,12 +224,12 @@ public sealed class NativeAssignmentClientTests
         var sequence = (long)notice["sequence"]!;
         if (phase != "pending")
         {
-            var claim = box.ClaimAcpHeadForTests(pair.Sender.Participant, pair.Sender.Agent, sequence, notice: id)!;
+            var claim = box.ClaimAcpHead(pair.Sender.Participant, pair.Sender.Agent, sequence, notice: id)!;
             if (phase == "interrupted") Assert.IsTrue(box.InterruptAcpClaimForTests(claim));
             else
             {
-                Assert.IsTrue(box.RecordAcpReplyForTests(claim, "returned"));
-                Assert.IsTrue(box.ConfirmAcpInsertionForTests(claim, "returned"));
+                Assert.IsTrue(box.RecordAcpReply(claim, "returned"));
+                Assert.IsTrue(box.ConfirmAcpInsertion(claim, "returned"));
             }
         }
 
@@ -363,9 +363,9 @@ public sealed class NativeAssignmentClientTests
         worker.ReconcileNotice(task, id);
         var notice = box.Read(pair.Sender.Participant, 0, 5, true).Single();
         var sequence = (long)notice["sequence"]!;
-        var claim = box.ClaimAcpHeadForTests(pair.Sender.Participant, pair.Sender.Agent, sequence, notice: id)!;
-        Assert.IsTrue(box.RecordAcpReplyForTests(claim, "returned"));
-        Assert.IsTrue(box.ConfirmAcpInsertionForTests(claim, "returned"));
+        var claim = box.ClaimAcpHead(pair.Sender.Participant, pair.Sender.Agent, sequence, notice: id)!;
+        Assert.IsTrue(box.RecordAcpReply(claim, "returned"));
+        Assert.IsTrue(box.ConfirmAcpInsertion(claim, "returned"));
         int writes = 0;
         box.SqliteForTests.BeforeCommitForTests = () =>
         {
@@ -399,17 +399,17 @@ public sealed class NativeAssignmentClientTests
         var row = worker.Delegate(pair.Sender, "work", "task");
         var seq = (long)row["sequence"]!;
         var task = worker.Current("work");
-        Assert.IsNull(box.ClaimAcpHeadForTests(task.Child, pair.Target.Agent, seq));
-        Assert.IsNull(box.ClaimAcpHeadForTests(task.Child, pair.Target.Agent, seq, task with { Parent = "other" }));
-        Assert.IsNull(box.ClaimAcpHeadForTests(task.Child, pair.Target.Agent, seq, task with { Generation = "old" }));
+        Assert.IsNull(box.ClaimAcpHead(task.Child, pair.Target.Agent, seq));
+        Assert.IsNull(box.ClaimAcpHead(task.Child, pair.Target.Agent, seq, task with { Parent = "other" }));
+        Assert.IsNull(box.ClaimAcpHead(task.Child, pair.Target.Agent, seq, task with { Generation = "old" }));
         box.TransitionAssignment(task.Id, task.Child, 1, "b", "blocked", "paused", generation: task.Generation);
         box.TransitionAssignment(task.Id, task.Child, 2, "o", "open", "", generation: task.Generation);
-        Assert.IsNull(box.ClaimAcpHeadForTests(task.Child, pair.Target.Agent, seq, task));
+        Assert.IsNull(box.ClaimAcpHead(task.Child, pair.Target.Agent, seq, task));
         var revised = worker.Current("work");
         Assert.AreEqual(3L, revised.Revision);
-        var claim = box.ClaimAcpHeadForTests(task.Child, pair.Target.Agent, seq, revised);
+        var claim = box.ClaimAcpHead(task.Child, pair.Target.Agent, seq, revised);
         Assert.IsNotNull(claim);
-        Assert.IsFalse(box.RecordAcpReplyForTests(claim with { Assignment = task }, "native"));
+        Assert.IsFalse(box.RecordAcpReply(claim with { Assignment = task }, "native"));
         var cold = Open();
         Assert.AreEqual(claim, MailboxStore.AcpClaimOf(cold.Box.Find("work")!));
         Assert.IsTrue(cold.Box.InterruptAcpClaimForTests(claim));
@@ -432,13 +432,13 @@ public sealed class NativeAssignmentClientTests
             box.SqliteForTests.ReadCommitIdentityForTests = () => throw new IOException("unavailable");
         }
         else box.SqliteForTests.BeforeCommitForTests = Fail;
-        Assert.ThrowsExactly<IOException>(() => box.ConfirmAcpInsertionForTests(claim, "native-work"));
+        Assert.ThrowsExactly<IOException>(() => box.ConfirmAcpInsertion(claim, "native-work"));
         var cold = Open();
         Assert.AreEqual(committed, (bool)cold.Box.Find("work")!["delivered"]!);
         Assert.AreEqual(committed ? "delivered" : "started",
             (string?)cold.Box.FindAssignment("work", pair.Target.Participant)!["delivery"]);
-        Assert.IsNull(cold.Box.ClaimAcpHeadForTests(claim.Recipient, claim.Agent, claim.Sequence, claim.Assignment));
-        Assert.IsTrue(cold.Box.ConfirmAcpInsertionForTests(claim, "native-work"));
+        Assert.IsNull(cold.Box.ClaimAcpHead(claim.Recipient, claim.Agent, claim.Sequence, claim.Assignment));
+        Assert.IsTrue(cold.Box.ConfirmAcpInsertion(claim, "native-work"));
         Assert.AreEqual("delivered", (string?)Open().Box.FindAssignment("work", pair.Target.Participant)!["delivery"]);
     }
 

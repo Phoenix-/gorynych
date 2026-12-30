@@ -34,7 +34,7 @@ public sealed class NativeMailboxEvidenceTests
         var path = TestDirs.StoragePath(Path.Combine(TestDirs.New(), "mailbox.json"));
         var store = new MailboxStore(path);
         var entry = store.Accept(Letter, "sender", Root, "two words 📨\r\nand whitespace ");
-        var claim = store.ClaimAcpHeadForTests(Root, Agent, (long)entry["sequence"]!)!;
+        var claim = store.ClaimAcpHead(Root, Agent, (long)entry["sequence"]!)!;
         var body = MailboxLetter.Format(entry);
         var rows = new List<(string, JsonObject)>();
         if (form is "header" or "null-content" or "metadata")
@@ -59,7 +59,7 @@ public sealed class NativeMailboxEvidenceTests
         }
         var client = new NativeMailboxClient(store, Agent, Root);
         Assert.IsFalse(client.Confirm(Letter, rows, replay));
-        Assert.IsTrue(store.RecordAcpReplyForTests(claim, Id));
+        Assert.IsTrue(store.RecordAcpReply(claim, Id));
         var after = new NativeMailboxClient(new MailboxStore(path), Agent, Root);
         Assert.IsTrue(after.Confirm(Letter, rows, replay));
         var saved = new MailboxStore(path).Find(Letter)!;
