@@ -36,8 +36,9 @@ Keep the previous installation and its data available for rollback.
 - [x] [Recover a long busy Zed tab](native-streaming.md#losing-a-long-busy-tab-in-zed)
   after a scripted Steer and service restart. Check the visible loss of
   updates, a fresh replay through Reload Agent and the next input.
-- [ ] Repeat the busy transition on isolated native writers. The scripted
-  adapter and read-only native snapshots cannot verify this transition.
+- [x] [Repeat the busy transition on isolated native writers](native-streaming.md#native-writer-recovery).
+  Verify a real Steer on Codex and Claude, loss of the retained opening,
+  the accepted answer, new input and full replay on a replacement host.
 - [x] On the scripted stand, [bind peer tools](native-peer-resume.md)
   to two existing writer roots on their current connections. Require
   fresh permission after service loss and check the linked reply.

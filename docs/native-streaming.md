@@ -345,10 +345,68 @@ said to close and reopen the tab. It now names the menu action.
 
 The [process test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessBusy.cs)
 also covers an abrupt service exit and both scripted adapter profiles.
-It closes the old bridge before the adapter may finish, refuses stale
-prompts and corrections, checks the replay against the source, then
-submits one explicit input. Real native writers on existing roots remain
-a separate check.
+It closes the old bridge before the adapter may finish. An immediate
+reload fails without exposing a partial transcript, submitting input
+or cancelling the turn. A later reload after idle checks the replay
+against the source and submits one explicit input.
+
+#### Native writer recovery
+
+The [opt-in process test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessBusyLive.cs)
+starts each run with a new native dialogue outside Gorynych. The first
+prompt includes a line of 92,160 plus signs. Each takes six bytes in the
+current host JSON encoding. The test measures the actual encoded updates
+before the first replay marker and requires more than 512 KiB. It never
+edits the harness transcript, reshapes traffic or delays a terminal update.
+
+The pilot opens just that root for writing through the editor's stdio
+bridge. It waits for the resume reply and explicit idle with an empty
+background list. On the next turn it sends one correction while running
+and waits for both the injection receipt and the matching user echo.
+It then restarts the isolated service. The test requires the same host
+to report one active turn after the stale bridge receives read-only and
+`unknown`. An early natural finish fails this timing check.
+
+After the host finishes, a new bridge resumes from the start and sends
+one follow-up. A third opening on a replacement host reads only. The
+[offline check](../research/probes/windows/native_busy_live.py) compares
+the adapter's live output with both replays and all bridge views, including
+message roles, order, IDs, whitespace and the position of each replay
+marker. It checks the service and host lifetimes independently in their
+logs. `--check-guards` alters ten copies in memory, including a duplicate
+Steer, a wrong receipt and false background information.
+
+This test uses real model calls and leaves a new test dialogue in the
+harness. Choose one adapter at a time. Use the
+[Steer-capable builds](native-steering.md#live-control-on-windows) and set
+its matching entry path, `GORYNYCH_CODEX_DIALOGUE_ENTRY` or
+`GORYNYCH_CLAUDE_PROCESSING_ENTRY`. For Native AOT, set
+`GORYNYCH_TEST_NATIVE_EXE` to the isolated service executable.
+Use a separate test shell. Pass the evidence directory from that test's
+TRX output to the offline check.
+
+```powershell
+$env:GORYNYCH_LIVE = '1'
+$env:GORYNYCH_LIVE_BUSY_RECONNECT = 'codex-acp' # or claude-acp
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeProcessPilotBusyReconnectLive' --report-trx
+python -B research/probes/windows/native_busy_live.py $evidence --check-guards
+```
+
+On Windows on 2026-12-30 both writers passed on the Native AOT service
+from `9e8effe7`. The client here was the editor bridge without a GUI.
+Opening sizes count UTF-8 bytes of the encoded updates before the marker.
+They exclude the address and RPC envelope. The Codex response followed
+the correction. Claude also emitted a separate answer before the correction,
+which appeared in both replays.
+
+| Adapter | Opening bytes | Messages after reload | Messages after follow-up and cold open |
+| --- | ---: | ---: | ---: |
+| Codex ACP 2.17.0-gorynych.1 | 553,857 | 5 | 7 |
+| Claude ACP `276c49c`, Haiku 5.5 | 553,753 | 6 | 8 |
+
+Each adapter saw three resumes, two ordinary prompts, one Steer and zero
+cancels after setup. Recovery sent no additional input. Both working
+sessions and the installed service were outside the test.
 
 ## Read-only comparison with Codex
 
