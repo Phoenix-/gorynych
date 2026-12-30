@@ -86,6 +86,21 @@ internal sealed partial class NativeCoordinator
     Letter? Head(NativePeerAddress key) =>
         queues.TryGetValue(key, out var pending) && pending.TryPeek(out var head) ? head : null;
 
+    // Resolve only the original machine, provider, root and workspace. A
+    // normal queue delivery does not require the sender to still be open.
+    Opening? SenderOf(Letter letter) =>
+        published.TryGetValue(Address(letter.Sender), out var sender) && sender.Address == letter.Sender
+            ? sender : null;
+
+    // Permission for an elevated recipient may have been unavailable
+    // because the editor opened it before the sender after a restart.
+    void SenderPublished(Opening sender)
+    {
+        foreach (var target in published.Values)
+            if (target != sender && Head(target.Key) is { Steer: false } head && head.Sender == sender.Address)
+                Wake(target);
+    }
+
     // Called with gate held. The reader never performs a SQLite write.
     void Wake(Opening target)
     {
@@ -144,6 +159,7 @@ internal sealed partial class NativeCoordinator
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, target.Lifetime, deadline.Token);
         var ct = limit.Token;
         var evidence = new Attempt(letter);
+        Opening? sender = null;
         bool invoked = false, ended = false, claiming = false, inserted = false;
         TaskCompletionSource<bool>? denial = null;
         bool Current() => !ct.IsCancellationRequested && letter.Active && Head(target.Key) == letter &&
@@ -157,7 +173,8 @@ internal sealed partial class NativeCoordinator
             TaskCompletionSource<bool> done;
             lock (gate)
             {
-                if (ended || invoked || ct.IsCancellationRequested || !target.Current) return;
+                if (ended || invoked || ct.IsCancellationRequested || !target.Current || sender is not { Current: true })
+                    return;
                 invoked = true;
                 denial = done = new(TaskCreationOptions.RunContinuationsAsynchronously);
             }
@@ -201,10 +218,18 @@ internal sealed partial class NativeCoordinator
 
         try
         {
-            lock (gate) if (!Current()) return;
+            lock (gate)
+            {
+                if (!Current()) return;
+                sender = SenderOf(letter);
+            }
             var input = new NativePeerInput(letter.Body, letter.Steer, TryCommit)
             {
                 Sender = Address(letter.Sender), Reject = Reject,
+                IsSender = candidate =>
+                {
+                    lock (gate) return !ended && sender is { Current: true } && ReferenceEquals(sender, candidate);
+                },
             };
             var id = await submit(input, ct).WaitAsync(ct);
             if (string.IsNullOrWhiteSpace(id)) return;
@@ -235,8 +260,11 @@ internal sealed partial class NativeCoordinator
                 lock (gate)
                 {
                     letter.Active = false;
+                    // SenderPublished may have run while this attempt still
+                    // held the head. Only a new matching grant can wake it.
                     if (published.TryGetValue(target.Key, out var live) &&
-                        (live != target || live.Revision != revision)) Wake(live);
+                        (live != target || live.Revision != revision ||
+                         SenderOf(letter) is { } currentSender && currentSender != sender)) Wake(live);
                 }
             }
         }

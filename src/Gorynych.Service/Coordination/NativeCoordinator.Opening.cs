@@ -86,6 +86,7 @@ internal sealed partial class NativeCoordinator
                         Address == proof.Letter.Recipient)
                         owner.SettleHistory(this, proof);
                     else owner.Wake(this);
+                    owner.SenderPublished(this);
                     return true;
                 }
                 catch

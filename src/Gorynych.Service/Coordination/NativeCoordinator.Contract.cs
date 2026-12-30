@@ -58,6 +58,10 @@ internal sealed record NativePeerInput(string Text, bool Steer, Func<bool> TryCo
 {
     internal NativePeerAddress Sender { get; init; }
 
+    // Before consulting a sender's permissions, match the actual opening
+    // selected for this attempt. A raw session ID cannot identify a workspace.
+    internal Func<INativePeerOpening, bool> IsSender { get; init; } = static _ => false;
+
     // Only an explicit refusal before TryCommit. A lost opening or a cancelled
     // wait is not a refusal. A late refusal cannot retract a committed attempt.
     internal Action? Reject { get; init; }

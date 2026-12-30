@@ -12,6 +12,7 @@ internal sealed class NativeSessionPeers(INativePeerOpening opening, string agen
     internal McpServerStdio Server => opening.Server;
     internal bool Published { get; private set; }
     internal bool FullAccess => Volatile.Read(ref elevated);
+    internal bool IsSenderOf(NativePeerInput input) => input.IsSender(opening);
     bool elevated;
     int disposed;
 

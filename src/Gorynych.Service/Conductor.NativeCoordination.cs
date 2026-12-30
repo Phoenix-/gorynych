@@ -28,7 +28,7 @@ public sealed partial class Conductor
 
         var sender = input.Sender;
         NativeSessionPeers? Source() => feeds.TryGetValue(sender.Root, out var from) &&
-            from.CurrentAutomatic() is { } grant && grant.Agent == sender.Agent ? grant : null;
+            from.CurrentAutomatic() is { } grant && grant.Agent == sender.Agent && grant.IsSenderOf(input) ? grant : null;
         var source = Source();
         bool approved = false;
         bool Permitted() => !target.FullAccess || source is not null &&

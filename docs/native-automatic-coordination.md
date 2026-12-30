@@ -54,6 +54,7 @@ head. An explicit new request is distinct even when the text matches.
 | Explicit Steer | Require a fresh root user message, `running`, a known empty background and no older letter. Check the same turn again before the write. |
 | Reply without a delivery mode | Select Steer only for an eligible active turn with an empty queue. Otherwise queue. |
 | User cancellation | Remember a hold. Idle and history cannot release it. Fresh user input can. An imported parent stop conveys no parent identity or authority. |
+| A full-access recipient opens before the sender | Keep the letter pending. When a matching sender is published, recheck the waiting head even if the recipient stays idle. |
 | Explicit permission refusal before dispatch | Runtime calls `Reject` once. Persist a terminal failure and advance the queue. This applies to queue and Steer. |
 | Opening lost before dispatch | Unstarted queue input can wait for a new eligible opening at the same address. An expired Steer cannot become a prompt. |
 | Loss after claiming a write | Retain uncertainty and block later input to that address. A late refusal cannot turn the first attempt into a retry. |
@@ -67,6 +68,14 @@ Cancelling a wait for a tool reply must not send `session/cancel`.
 The two-minute admission deadline ends at the write claim. Compaction
 can delay a receipt or echo beyond it. Keep observing both on the same
 opening until confirmation, revocation or shutdown.
+
+The recipient can receive ordinary queued input while its sender is
+closed. If delivery depends on the sender's access or a permission
+request, resolve its exact saved endpoint first. `IsSender` binds that
+decision to one live opening. The same root under another workspace
+cannot receive the card or supply an approval. A closed opening cannot
+decline a pending letter on behalf of its successor. A new matching
+opening can make its own decision before the first claim.
 
 A response ID and a matching **root user input** are both necessary to
 confirm insertion. One text block or exact nonempty text chunks with an
@@ -92,5 +101,7 @@ boundaries. `NativeProcessAutomaticPeers` starts actual `peers` subprocesses
 on isolated pipes with scripted inputs. `NativeProcessCatalog` covers
 ordinary service startup and optional coordination. Use the
 [profile and archive rehearsal](native-archive-rehearsal.md) for a closed
-copy. The older [pilot pair](native-pilot-pair.md) is a separate experiment
+copy. `NativeProcessZedCopyChecksTheSenderBeforeAskingForDelayedPermission`
+uses a real durable queue with both scripted adapters. It checks reversed
+reopening order, a changed workspace and delivery with a closed sender. The older [pilot pair](native-pilot-pair.md) is a separate experiment
 with two explicitly attached clients.
