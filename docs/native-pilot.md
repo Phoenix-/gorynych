@@ -57,6 +57,66 @@ $env:GORYNYCH_TEST_NATIVE_IDLE = '1'
 dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeProcessIdleUnloadAtThePilotHost'
 ```
 
+## Keeping an adapter stopped
+
+An offline management stop applies to the whole adapter. The separate
+user and parent holds on individual sessions belong to coordination.
+A new data directory has no knowledge of the previous directory's holds.
+
+The [offline stop test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessMaintenance.cs)
+initializes a private pilot directory and shuts its service down. It
+runs the normal `stop --agent` command with that directory and its own
+pipe. The service and a fresh bridge must still refuse work after a
+restart, including a list or a resume that would launch the adapter.
+A client cannot lift this stop through the pilot's restricted ACP channel.
+The test closes the bridge and shuts down the private service before
+running `start --agent` against the same directory. The next explicit
+resume may then start the adapter.
+
+Check `maintenance.json` separately from the native session history when
+planning a switch. A missing, unreadable or malformed file cannot prove
+that a previously stopped adapter is available. Verify the stopped set
+in service status before connecting a writer. This check covers a
+deliberate offline release in the test directory. Online management
+through an active pilot, per-session holds and cross-machine delivery
+remain separate acceptance work.
+
+## Rehearsing a return to the stored service
+
+The [rollback probe](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessRollback.cs)
+uses only synthetic sessions. It starts the ordinary storage path, the
+pilot and a restored instance sequentially, with three private data
+directories and three different pipes. An independent scripted adapter
+keeps the native history across all three instances. The original and
+restored instances use the same test binary with SQLite available.
+
+* Open two roots with identical first inputs and different replies.
+  Use the same idempotency key and prompt on both. Retain the service
+  receipt for each address.
+* Close the stdio bridge first. A surviving bridge can start the old
+  service again. Wait for the service and its host to exit and verify
+  the old pipe is gone. Check the clean-exit marker, copy the stopped
+  directory including the database and journal into a protected folder
+  and compare the file names and bytes.
+* Open the same two roots on the pilot. Verify refusal of the old key.
+  Submit a new ordinary prompt to each root and one Steer to just the
+  first. Confirm no writes to the original or the offline copy.
+* Stop the pilot in the same order. Restore into an empty directory,
+  compare files before starting, then reopen both roots. The original
+  journal supplies four messages before each replay marker. Keep the
+  first reader attached through the background open. Compare all
+  messages by role and full text in order, and check the new suffix
+  by native ID as well. The first root gains three messages, the second
+  gains two. A second reader must get all seven and six messages before
+  its respective marker. Repeating each old key must return the old
+  receipt for that root without an extra prompt to the adapter.
+
+This is a storage-mode test. It cannot certify a different installed
+build or a switch involving actual work, pending mail or stopped agents.
+Never restore a native harness history to the time of the service backup.
+Reconcile all inputs received since the copy against each root's current
+history. Treat missing evidence as unresolved and avoid automatic retries.
+
 ## Replacing the last reader
 
 A client can leave without closing the session. A pending question or

@@ -39,6 +39,12 @@ Keep the previous installation and its data available for rollback.
 - [x] [Repeat the busy transition on isolated native writers](native-streaming.md#native-writer-recovery).
   Verify a real Steer on Codex and Claude, loss of the retained opening,
   the accepted answer, new input and full replay on a replacement host.
+- [x] [Keep an offline adapter stop](native-pilot.md#keeping-an-adapter-stopped)
+  across restarts in a private pilot directory with both scripted adapters.
+- [x] [Rehearse a return to the stored service](native-pilot.md#rehearsing-a-return-to-the-stored-service)
+  with two scripted roots. Compare the stopped backup, late native turns
+  and old prompt receipts after the restore. A journal-first marker alone
+  does not establish that the restored reader has caught up.
 - [ ] Reopen the same two roots by machine, adapter and native session ID.
   Compare history and replies in Zed. Grant the two peers communication
   explicitly on their current connections. Exercise reconnection with

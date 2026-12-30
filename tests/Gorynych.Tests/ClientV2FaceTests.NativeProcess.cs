@@ -11,8 +11,8 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
-    // One workspace, one named pipe, and a service directory that starts empty.
-    // The test talks ACP to the executable. It never primes the service catalog.
+    // One workspace, one named pipe and a private service directory.
+    // Rollback tests can restore an offline copy before the ordinary service starts.
     sealed class ProcessLab(string name, string home, string root, string? entry = null, string? cwd = null) : IAsyncDisposable
     {
         internal readonly string Pipe = "gyn207-" + Guid.NewGuid().ToString("N");
@@ -20,6 +20,9 @@ public sealed partial class ClientV2FaceTests
         internal readonly string Workspace = cwd ?? Directory.CreateDirectory(Path.Combine(home, "workspace")).FullName;
         internal readonly string Root = root;
         internal bool ScriptedPeers { get; init; }
+        // Only the storage control uses the ordinary service. Its distinct
+        // directory shares just the fake adapter's source with the pilot.
+        internal string? StoredFixture { get; init; }
         internal string? Recording { get; init; }
         internal string? TreeRecording { get; init; }
         internal string[] OtherRoots { get; init; } = [];
@@ -41,7 +44,12 @@ public sealed partial class ClientV2FaceTests
             while (true)
             {
                 status = (await reader.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), timeout.Token))!;
-                attached = status["agents"]!.AsArray().Single()!["hosts"]!.AsArray();
+                var agents = status["agents"]!.AsArray();
+                if (StoredFixture is null) Assert.HasCount(1, agents);
+                else
+                    foreach (var other in agents.Where(a => (string?)a!["name"] != name))
+                        Assert.IsEmpty(other!["hosts"]!.AsArray(), "Only the scripted adapter should run.");
+                attached = agents.Single(a => (string?)a!["name"] == name)!["hosts"]!.AsArray();
                 if (attached.Count > 0) break;
                 await Task.Delay(50, timeout.Token);
             }
@@ -60,12 +68,25 @@ public sealed partial class ClientV2FaceTests
         {
             string[] args = [command, "--pipe", Pipe, "--data", Data, "--agents", name, "--default-agent", name,
                 "--hosts", "on", "--upstream-acp-v2", name, "--no-peers", "--no-channel",
-                $"--{name}-executable", entry ?? ClaudeHeadlessTests.FakeClaude(), "--native-test-mode", mode];
+                $"--{name}-executable", entry ?? ClaudeHeadlessTests.FakeClaude()];
             var info = new ProcessStartInfo(exe, args)
             {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
                 RedirectStandardInput = command == "acp", RedirectStandardOutput = command == "acp",
             };
+            if (StoredFixture is not null)
+            {
+                Assert.IsNull(entry);
+                Assert.AreEqual("stored", mode);
+                Assert.AreEqual(Path.GetDirectoryName(home), StoredFixture);
+                Assert.IsTrue(File.Exists(Path.Combine(StoredFixture, "pilot.json")));
+                info.Environment["GORYNYCH_TEST_REQUIRE_ISOLATION"] = "1";
+            }
+            else
+            {
+                info.ArgumentList.Add("--native-test-mode");
+                info.ArgumentList.Add(mode);
+            }
             if (mode is "read" or "continue" or "read-many")
             {
                 info.ArgumentList.Add("--native-test-root");
@@ -101,7 +122,7 @@ public sealed partial class ClientV2FaceTests
                 var tool = Path.Combine(home, TestDirs.Exe(name.Split('-')[0]));
                 if (!File.Exists(tool)) File.WriteAllText(tool, "");
                 info.Environment["PATH"] = home + Path.PathSeparator + info.Environment["PATH"];
-                info.Environment["GORYNYCH_TEST_NATIVE_FIXTURE"] = home;
+                info.Environment["GORYNYCH_TEST_NATIVE_FIXTURE"] = StoredFixture ?? home;
                 if (ScriptedPeers) info.Environment["GORYNYCH_TEST_NATIVE_PEERS_EXE"] = exe;
                 info.Environment["GORYNYCH_TEST_NATIVE_RECORDING"] = Recording;
                 info.Environment["GORYNYCH_TEST_NATIVE_TREE_RECORDING"] = TreeRecording;
@@ -189,6 +210,7 @@ public sealed partial class ClientV2FaceTests
                     ["_meta"] = requests ? null : new JsonObject { [GorynychProtocol.MetaRequests] = false },
                 }, ct);
                 Assert.AreEqual(2, (int?)response?["protocolVersion"]);
+                if (StoredFixture is not null) return reader;
                 Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.CapPromptReceipt]);
                 Assert.IsNull(response?["_meta"]?[GorynychProtocol.MetaArchive]);
                 if (mode == PilotMode || mode == "new" && steeringIds && !bridge)
