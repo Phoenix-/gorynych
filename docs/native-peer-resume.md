@@ -152,11 +152,12 @@ python -B research/probes/windows/native_pilot_editor.py --check $observation
 ```
 
 The default run uses the scripted adapter and no GUI. Pass `--open` to
-use an isolated Zed profile instead. Stay in Restricted Mode. Open both
-existing threads on **207 reopened pair**, leave the input boxes empty
-and close only the test window once both replies are visible. The runner checks
-that the observer is still attached before releasing the exchange.
-Failure or timeout withdraws the bridge. The observer never receives either peer token.
+use an isolated Zed profile instead. Stay in Restricted Mode. Open the
+first existing thread on **207 reopened pair**, then the second. Leave
+both inputs empty and close only the test window after checking both
+replies. The runner checks that the observer is still attached before
+releasing the exchange. Failure or timeout withdraws the bridge.
+The observer never receives either peer token.
 
 The separate `--live` option requires `GORYNYCH_LIVE=1` and an explicit
 `GORYNYCH_CODEX_DIALOGUE_ENTRY`. It incurs model calls on two new
@@ -186,11 +187,30 @@ opening each had one replay marker per root. The final direct reader
 and the editor bridge both saw the earlier input and the addressed
 messages with the expected IDs and texts.
 
-The bridge here is a stdio client. The
-[manual Zed check](native-steering.md#manual-run-on-windows) used a
-scripted adapter. These runs do not establish how the editor renders
-the reopened pair.
+## Two existing threads in Zed
 
-This is a local integration fixture. It has no settings switch, persistent
-registry, unattended enrollment or automatic resend. Existing user
-sessions are outside the write tests.
+On 30 December 2026 two new Codex test conversations each completed a
+private turn before either was given peer tools. The seed processes
+stopped. The pilot opened both existing roots on one new adapter host,
+then the coordinator registered a separate server for each. The operator
+chose Restricted Mode in a disposable profile of Zed Gorynych and opened
+the two threads in sequence. Zed displayed one thread at a time and
+kept both subscriptions on a single stdio connection.
+
+Zed sent one `initialize`, 24 `session/list` requests and two
+`session/resume` requests. It sent no prompts, corrections, cancellations
+or tool replies. The observer forwarded 101 updates. Both histories
+arrived before the coordinator started the exchange.
+
+The sender displayed the accepted Steer, the linked return envelope
+and the expected final code. The recipient displayed the injected letter,
+the accepted `reply_message` result and the same final code. The recipient
+completed one turn and the sender completed two. The adapter records
+on a new host matched both editor histories, including the inserted
+message IDs, full text and tool results. The external mailbox recorded
+one addressed correction and one linked queued reply.
+
+This run used the managed service build. It did not install a coordinator,
+enroll working conversations or authorize future requests. The separate
+[manual Steer check](native-steering.md#manual-run-on-windows) used
+a scripted adapter and a user correction in Zed.

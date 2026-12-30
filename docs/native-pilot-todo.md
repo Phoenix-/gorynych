@@ -54,8 +54,9 @@ Keep the previous installation and its data available for rollback.
 - [x] In Zed, [queue a correction and click Steer](native-steering.md#manual-run-on-windows).
   Check the actual queue, one visible user message per input and the reply
   on the isolated scripted adapter.
-- [ ] Repeat in Zed with the two existing pilot peers after their tools
-  have been authorized on the reopened connections.
+- [x] [Observe two existing peers in Zed](native-peer-resume.md#two-existing-threads-in-zed)
+  after authorizing their tools on the reopened connections. Verify
+  both directions, the reply link and cold replay on a fresh host.
 - [ ] Exercise harness start, cancel, stop, idle unload and restart during
   a working day. Preserve active turns, permission requests and background
   work through client reconnects. Verify that restarting the service does
