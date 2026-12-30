@@ -191,7 +191,7 @@ writer stopped in the same range of **1,024 to 1,151** completed rows
 with 8,192 and 81,920 messages (14 and 140 MiB of text). All eight runs
 completed in order after the pause. The range includes buffering by the
 OS, bridge and RPC layers. It describes these frame sizes and pipe settings
-only. The measurements below used separate runs without the pause.
+only. The managed measurements below used separate runs without the pause.
 
 A Release run with the scripted adapter used the same four logical
 processors for both message counts. The first client used the stdio bridge
@@ -221,36 +221,45 @@ the bridge received both first updates within 1.86 seconds and both
 13.81 seconds. The service peaked at 128.8 MiB. Both readers matched the
 ordered commands on both tabs and saw both live replies once.
 
-On the Windows Native AOT pilot the same four runs gave the following
-results. The time columns are for the first replay. The peak columns
-use the larger sample from the two opens. The bridge ran on the first
-open for Codex and the second for Claude.
+The Windows Native AOT pilot at `da955c25` streamed the same inputs and a
+larger 1,120 MiB history. To repeat the large run, set
+`GORYNYCH_TEST_STREAM_ROWS=655360` and `GORYNYCH_TEST_STREAM_PAUSE=1`.
+The two scripted adapters each stopped producing at 1,024 to 1,151 rows
+when the first reader paused. Both clients on each profile received the
+whole history in order, followed by 655,360 new messages after one input.
 
-| Profile | Messages per replay | Text MiB | First row ms | First replay s | Service peak MiB | Host peak MiB | Bridge peak MiB |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Codex | 70,000 | 119.6 | 271 | 6.63 | 69.4 | 65.8 | 40.3 |
-| Codex | 140,000 | 239.3 | 334 | 12.64 | 68.7 | 66.2 | 40.5 |
-| Claude | 70,000 | 119.6 | 286 | 5.39 | 73.3 | 70.6 | 44.6 |
-| Claude | 140,000 | 239.3 | 254 | 11.53 | 72.7 | 76.2 | 44.9 |
+The times cover the first replay. The working set columns show peaks in
+MiB over both opens, then over the entire run including live delivery.
+The bridge opened first on Codex and second on Claude.
 
-Doubling the text roughly doubled the duration. Peak service memory
-stayed within 1 MiB for each pair. The measurements include startup and
-reflect these runs only. Larger individual notifications, extra concurrent
-tabs and a growing live backlog can all increase memory use.
+| Profile | Messages per replay | Text MiB | First row ms | Replay s | Replay service | Replay host | After live service | After live host |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Codex | 70,000 | 119.6 | 263 | 6.25 | 72.9 | 64.5 | 81.3 | 399.6 |
+| Claude | 70,000 | 119.6 | 252 | 4.75 | 76.2 | 86.1 | 89.2 | 395.3 |
+| Codex | 140,000 | 239.3 | 269 | 12.28 | 73.8 | 67.5 | 94.8 | 394.2 |
+| Claude | 140,000 | 239.3 | 251 | 9.27 | 73.8 | 68.0 | 91.4 | 400.8 |
+| Codex | 655,360 | 1,120.0 | 256 | 54.87 | 76.8 | 81.9 | 88.6 | 413.8 |
+| Claude | 655,360 | 1,120.0 | 288 | 53.96 | 74.1 | 72.9 | 91.5 | 422.1 |
 
-Generating 655,360 messages (1,120 MiB) exposed a separate live issue.
-Both histories reached both clients. When the scripted source generated
-the same number of live messages at full speed, the stdio bridge fell
-behind and lost its subscription on each profile. The smaller test with a
-deliberately slower bridge reproduced the loss on both managed and AOT.
-After pacing, the managed bridge received all 65,536 messages on both
-profiles without reconnecting. The two readers saw a single upstream input.
+Increasing the history more than ninefold kept the replay service peak
+below 77 MiB on these runs. The high host peak during live input remains
+a cost to watch. The host then keeps both a native window and a separate
+reconnect buffer for the conductor. Process peaks include the runtime,
+serialization and temporary copies. Larger frames, more concurrent tabs
+and a growing live backlog can increase memory use.
+
+On an earlier build both 1,120 MiB replays passed but the slower reader
+lost its subscription during the live burst. A 65,536-message test with
+a deliberately slower bridge reproduced the loss on managed and AOT.
+After pacing, both clients received the entire burst. On AOT the slower
+reader finished the 65,536-message case in under 48 seconds per profile.
+Both readers finished the 655,360-message live phase in under 56 seconds.
 
 In the live pause check both the editor and the paused reader got all
-512 messages after the reader resumed. With 40,960 messages, the editor
-got all 70 MiB and the reply in 4.57 seconds on the Codex profile and
-4.76 seconds on Claude. Only the lagging connection closed. Each run
-used one upstream prompt and no cancel.
+512 messages after the reader resumed. With the observer held through
+40,960 messages, the editor got all 70 MiB and the reply in 4.01 seconds
+on Codex and 3.85 seconds on Claude. Only the lagging connection closed.
+Each run used one upstream prompt and no cancel.
 
 `NativeProcessStreamsCreatedTabAfterByteEviction` opens two new tabs.
 The first gets six inputs of about 96 KiB each and the second gets one
@@ -326,9 +335,9 @@ data also exposed a rejected `resource_link` nested in tool content at
 update 30,045. Both scripted profiles reproduce that failure on the
 earlier build and verify that the addressed payload now reaches the client.
 
-The same comparison through the Native AOT pilot matched all four reads.
-A had 33,090 updates (88.84 MiB) and B had 44,368 and 44,371 updates
-(105.53 and 105.56 MiB). Each client matched 32,813 public updates on A.
-The two clients matched 44,138 and 44,141 respectively on B. The source
-had advanced between reads. No read retried. The first update arrived
-in 1.54–5.70 seconds and the full streams took 6.03–11.36 seconds.
+On the same Native AOT build as the 1,120 MiB test, all four comparisons
+matched. A had 35,512 native updates (93.99 MiB). B had 46,174 and
+46,177 updates (109.52 MiB each). The two clients matched 35,235 public
+updates each on A and 45,944 and 45,947 updates on B. The last read of B
+needed one retry by the fixture before output began. The first update
+arrived in 1.31–9.64 seconds and the full streams took 5.18–14.58 seconds.
