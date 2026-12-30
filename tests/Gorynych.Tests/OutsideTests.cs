@@ -6,6 +6,7 @@ using Gorynych.Acp.Hosting;
 using Gorynych.Acp.JsonRpc;
 using Gorynych.Adapters.Claude;
 using Gorynych.Outside;
+using Gorynych.Management;
 using Gorynych.Service;
 
 namespace Gorynych.Tests;
@@ -565,7 +566,7 @@ public sealed class OutsideTests
         public JsonRpcConnection Host { get; }
         public List<JsonObject> Progress { get; } = [];
 
-        public Shim(string pipe, string? service = null, string? log = null)
+        public Shim(string pipe, string? service = null, string? log = null, string? data = null)
         {
             var psi = new ProcessStartInfo(OutsideExe())
             {
@@ -573,6 +574,7 @@ public sealed class OutsideTests
                 StandardOutputEncoding = new UTF8Encoding(false), WorkingDirectory = Cwd,
             };
             foreach (var a in new[] { "--pipe", pipe, "--service", service ?? Nowhere, "--log", log ?? TestDirs.New() }) psi.ArgumentList.Add(a);
+            psi.Environment["GORYNYCH_TEST_OUTSIDE_DATA"] = data ?? TestDirs.New();
             process = Process.Start(psi)!;
             Host = new JsonRpcConnection(process.StandardOutput.BaseStream, process.StandardInput.BaseStream, "host")
             {
@@ -671,6 +673,16 @@ public sealed class OutsideTests
     }
 
 
+
+    [TestMethod]
+    public async Task TheOutsideProbeHonorsOnlyItsOwnMaintenanceStop()
+    {
+        var data = TestDirs.New();
+        ManagementState.Write(data, ManagementState.Empty.WithStopped([], all: true));
+        await using var stopped = new Shim(Pipe(), data: data);
+        var down = await stopped.Host.SendRequestAsync("tools/call", ModernCall("list_sessions", []));
+        StringAssert.Contains((string?)down!["content"]![0]!["text"], "Gorynych.Service stop --all");
+    }
 
     [TestMethod]
     [Timeout(60_000, CooperativeCancellation = true)]

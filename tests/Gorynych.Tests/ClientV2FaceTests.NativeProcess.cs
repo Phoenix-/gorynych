@@ -283,9 +283,26 @@ public sealed partial class ClientV2FaceTests
             {
                 // Check journals and their sidecars even for child sessions.
                 Assert.IsFalse(Path.GetFileName(file).Contains(".jsonl", StringComparison.OrdinalIgnoreCase), file);
-                var bytes = File.ReadAllBytes(file);
+                var bytes = ReadAfterShutdown(file);
                 foreach (var pattern in patterns)
                     if (bytes.AsSpan().IndexOf(pattern) >= 0) Assert.Fail($"Found transcript in {file}");
+            }
+        }
+
+        // The service can exit just as a separate host flushes its last
+        // log record. Require the complete log, including that final line.
+        internal static byte[] ReadAfterShutdown(string file)
+        {
+            var until = Environment.TickCount64 + 5000;
+            while (true)
+            {
+                try { return File.ReadAllBytes(file); }
+                catch (IOException ex) when (OperatingSystem.IsWindows() &&
+                    (ex.HResult & 0xffff) is 32 or 33 && Path.GetExtension(file) == ".log" &&
+                    Environment.TickCount64 < until)
+                {
+                    Thread.Sleep(20);
+                }
             }
         }
 
