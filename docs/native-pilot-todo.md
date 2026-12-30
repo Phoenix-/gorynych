@@ -86,6 +86,27 @@ Keep the previous installation and its data available for rollback.
   work through client reconnects. Verify that restarting the service does
   not release a stop or replay an old prompt.
 
+## Moving to the everyday Zed profile
+
+- [x] [Compare both provider catalogs](native-sessions.md) with the
+  main profile on a detached copy. Keep the existing provider names,
+  user drafts and overrides. Seed the reviewed archive and stop flags.
+  Preserve local cards when a previously imported ID no longer appears.
+- [x] [Rehearse the transition and return](native-daily-handoff.md)
+  with the ordinary bridges, the old stop marker and a preserved late
+  Steer. Check the original ledger after returning. Recover two busy
+  peers and a linked answer after a cold launch on synthetic data.
+- [x] [Exercise automatic delivery](native-automatic-coordination.md)
+  during long replay, delayed insertion and user cancellation. Release
+  inactive harnesses even when a stale tool process still exists.
+- [ ] Switch after both pilot sessions finish. Verify the normal shortcut,
+  both existing conversations, a new tab in another workspace, ordinary
+  input and linked Steer in both directions. Check the archive and local
+  cards, then repeat after normal logon with the pilot console closed.
+  Keep both backups through this check.
+- [ ] Measure editor private bytes and system commit separately from
+  adapter and service memory during a working day with both long threads.
+
 ## Editor follow-up
 
 - [ ] **Find unanswered questions.** Show an outstanding form count per

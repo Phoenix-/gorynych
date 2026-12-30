@@ -115,9 +115,11 @@ finally:
             try:
                 self.assertEqual(read_line(control.stdout, 45)["step"], "open")
                 tabs = stand.private_editor()
+                self.before = {}
                 for root, cwd in stand.pair.roots.items():
                     tabs.resume(root, cwd)
-                    self.assertEqual(2, len(tabs.transcript(root, before_marker=True)))
+                    self.before[root] = tabs.transcript(root, before_marker=True)
+                    self.assertEqual(2, len(self.before[root]))
                 if interrupted:
                     from test_native_daily_fault import LateSteer
                     pending = LateSteer(self)
@@ -183,7 +185,7 @@ finally:
                                "candidate": folder_index(layout.incoming / "channel")}}
         return job
 
-    def exercise(self, editing, interrupted=False):
+    def exercise(self, editing, interrupted=False, exchange=False):
         self.retire_fixture(interrupted)
         def admissions():
             return tuple(len(self.stand.calls(method)) for method in
@@ -212,6 +214,11 @@ finally:
             self.assertEqual(admissions(), expected)
             self.assertFalse((job.target.data / "gorynych.db").exists())
             env = dict(os.environ)
+            if exchange:
+                from test_native_daily_peers import AutomaticPair
+                AutomaticPair(self, job).exercise()
+                expected = (5, 4, 0)
+                self.assertEqual(admissions(), expected)
             if editing:
                 reader = old.Editor([*job.target.command("acp"), "--agent", "codex-acp"], stand.box, env)
                 stand.editors.append(reader)
@@ -244,6 +251,9 @@ finally:
     @unittest.skipUnless(os.environ.get("GORYNYCH_TEST_DAILY_FAULT") == "1", "Needs the real pilot timeout")
     def test_return_after_late_steer(self):
         self.exercise(False, interrupted=True)
+
+    def test_two_active_editors_can_continue_a_linked_exchange_after_cold_start(self):
+        self.exercise(False, exchange=True)
 
     def test_return_without_editor_changes(self):
         self.exercise(False)

@@ -144,6 +144,15 @@ fixtures. Set `GORYNYCH_CUTOVER_LAB` to an isolated build tree with
 `test_native_daily_process.py` cases clone that tree, use fresh pipes
 and two fake providers, and exercise both rollback outcomes. They
 substitute the desktop, logon task check and console confirmation.
+
+One case starts two ordinary `acp` clients in different workspaces with
+two foreground turns. It sends a correction in each direction and checks
+two linked replies during the next two turns. It then closes the clients,
+stops only the private service and opens both topics again using the
+regular bridge. Both histories must match. A reply to a letter accepted
+before restart has to start one queued turn on its original route. The
+test then restores the previous service without replaying any letter.
+
 Set `GORYNYCH_TEST_DAILY_FAULT=1` for the additional two-minute
 rehearsal. It uses the current Release fake adapter, a real private pilot
 mailbox, two tool clients and an editor bridge. The adapter holds a

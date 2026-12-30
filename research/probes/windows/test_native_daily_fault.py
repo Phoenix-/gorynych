@@ -18,14 +18,22 @@ from native_cutover_store import digest, read_json
 import test_native_cutover_process as old
 
 
-class LateSteer:
-    """Hold only a fake adapter write beyond the old coordinator's two minute limit."""
+class FixtureTools:
+    """Connect only to tool declarations made by this fixture's own service."""
 
-    def __init__(self, case):
+    def __init__(self, case, *, daily=None):
         self.case = case
         self.stand = stand = case.stand
         case.assertEqual(stand.env["GORYNYCH_TEST_REQUIRE_ISOLATION"], "1")
         case.assertTrue(stand.fixture.is_relative_to(case.parent) and stand.trial.pilot.exe.is_relative_to(case.parent))
+        self.exe = stand.trial.pilot.exe
+        self.prefix = "gyn207-tools-"
+        if daily is not None:
+            case.assertEqual(daily, stand.old)
+            case.assertTrue(daily.exe.is_relative_to(case.parent) and daily.pipe.startswith("gyn207-old-"))
+            case.assertEqual(digest(daily.exe), digest(case.new))
+            self.exe = daily.exe
+            self.prefix = "gyn-native-peers-"
         # NativeProcessPilot writes its own tool declarations to an ephemeral
         # channel on request. Only the two random roots of this fixture qualify.
         self.pending = queue.Queue()
@@ -61,14 +69,14 @@ class LateSteer:
         tools = {}
         for root, server in declarations.items():
             case.assertEqual(server["type"], "stdio")
-            case.assertEqual(Path(server["command"]), stand.trial.pilot.exe)
+            case.assertEqual(Path(server["command"]), self.exe)
             args = server["args"]
             if not (len(args) == 5 and args[0:2] == ["peers", "--pipe"] and args[3] == "--token"
-                    and re.fullmatch(r"gyn207-tools-[a-f0-9]{32}", args[2])
+                    and re.fullmatch(self.prefix + r"[a-f0-9]{32}", args[2])
                     and re.fullmatch(r"[a-f0-9]{32}", args[4]) and inbox in (None, args[2])):
                 raise AssertionError("Wrong pilot tool start")
             inbox = args[2]
-            client = old.Editor([str(stand.trial.pilot.exe), *args], stand.box, stand.env)
+            client = old.Editor([str(self.exe), *args], stand.box, stand.env)
             stack.callback(client.close)
             client.call("initialize", dict(protocolVersion="2025-11-25", capabilities={},
                                            clientInfo=dict(name="offline-rehearsal", version="1")))
@@ -77,12 +85,12 @@ class LateSteer:
             tools[root] = client
         return tools
 
-    def send(self, client, name, **args):
+    def send(self, client, name, *, expected=None, **args):
         reply = client.call("tools/call", {"name": name, "arguments": args})
         self.case.assertFalse(reply.get("isError"), name)
         result = json.loads(reply["content"][0]["text"])
         self.case.assertEqual(result["status"], "accepted")
-        self.case.assertEqual(result["delivery"], args["delivery"])
+        self.case.assertEqual(result["delivery"], expected or args["delivery"])
         return result["messageId"]
 
     def wait(self, condition, message, seconds=15):
@@ -91,6 +99,10 @@ class LateSteer:
             if time.monotonic() >= limit:
                 self.case.fail(message)
             time.sleep(.1)
+
+
+class LateSteer(FixtureTools):
+    """Hold only a fake adapter write beyond the old coordinator's two minute limit."""
 
     def simulate(self, tabs, control, trial):
         case, stand = self.case, self.stand
