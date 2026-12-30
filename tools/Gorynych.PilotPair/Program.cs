@@ -18,19 +18,33 @@ internal static class Program
             var options = PairOptions.Parse(args);
             await using var coordinator = new Pair(options, options.CreateMailbox());
             Console.WriteLine(coordinator.Status(prepared: true).ToJsonString());
-            while (await Console.In.ReadLineAsync() is { } line)
+            Task<string?>? next = null;
+            while (true)
             {
+                var line = next is null ? Console.ReadLine() : await next;
+                if (line is null) return 0;
+                next = null;
                 string? error = null;
                 if (line == "stop") await coordinator.CloseAsync();
                 else if (line == "enable") error = coordinator.Enable();
                 else if (line.StartsWith("attach ", StringComparison.Ordinal) &&
                     int.TryParse(line.AsSpan(7), NumberStyles.None, CultureInfo.InvariantCulture, out var pid) && pid > 0)
-                    error = await coordinator.AttachAsync(pid);
+                {
+                    // A long replay can outlive its controller. Keep exactly
+                    // one command of lookahead, and answer in input order.
+                    var opening = coordinator.AttachAsync(pid);
+                    if (!opening.IsCompleted)
+                    {
+                        next = Task.Run(Console.ReadLine);
+                        if (await Task.WhenAny(opening, next) == next && await next is null or "stop")
+                            coordinator.InterruptOpening();
+                    }
+                    error = await opening;
+                }
                 else if (line != "status") error = "invalid_command";
                 Console.WriteLine(coordinator.Status(error).ToJsonString());
                 if (line == "stop") return 0;
             }
-            return 0;
         }
         catch (Exception ex)
         {

@@ -17,7 +17,7 @@ internal sealed partial class Pair
     }
 
     readonly HashSet<string> accepted = new(StringComparer.Ordinal);
-    int delivered;
+    int delivered, acceptanceUnknown;
 
     static JsonRpcException Denied(string code = "pilot_denied") =>
         new(JsonRpcException.InvalidParams, code);
@@ -100,7 +100,8 @@ internal sealed partial class Pair
             other.Title?.Contains(query, StringComparison.OrdinalIgnoreCase) == true)
             rows.Add(new JsonObject
             {
-                ["session_id"] = other.Id, ["agent"] = Target.Agent, ["status"] = "open",
+                ["session_id"] = other.Id, ["agent"] = Target.Agent,
+                ["status"] = other.Held ? "held (stopped by the user)" : "open",
                 ["title"] = other.Title, ["cwd"] = other.Endpoint.Cwd,
             });
         return new JsonObject { ["caller"] = caller.Id, ["sessions"] = rows, ["paged"] = true, ["filtered"] = query.Length > 0 };
@@ -137,6 +138,7 @@ internal sealed partial class Pair
         // Explicit Steer is never converted into a new turn. A reply
         // without a delivery preference joins running work when possible.
         delivery ??= reply && recipient.Running && recipient.Queue.Count == 0 ? "steer" : "queue";
+        if (recipient.Held) throw Denied("recipient_stopped");
         bool steer = delivery == "steer";
         if (steer && (!recipient.Running || recipient.Queue.Count != 0)) throw Denied("no_current_turn");
         if (!recipient.AcceptsQueue || recipient.Queue.Count >= 32 || accepted.Count >= 4096)
@@ -145,6 +147,9 @@ internal sealed partial class Pair
         try { row = mailbox.Accept(id, from, to, text, link, delivery: delivery); }
         catch
         {
+            // A failed return from SQLite cannot prove a rollback.
+            // Keep the unresolved acceptance visible even without a row.
+            acceptanceUnknown++;
             Fail("mailbox_error");
             throw Denied("acceptance_unknown");
         }

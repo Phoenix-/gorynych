@@ -25,15 +25,16 @@ internal sealed partial class Pair
         string? input;
         internal long Revision { get; private set; }
         internal Attempt? Attempt;
-        internal bool Quiet => activity == "idle" && background == 0 && input is null;
-        internal bool Running => activity == "running" && background == 0 && input is not null;
-        internal bool AcceptsQueue => background == 0 && activity is "idle" or "running";
+        internal bool Held { get; private set; }
+        internal bool Quiet => !Held && activity == "idle" && background == 0 && input is null;
+        internal bool Running => !Held && activity == "running" && background == 0 && input is not null;
+        internal bool AcceptsQueue => !Held && background == 0 && activity is "idle" or "running";
         internal bool CanWrite(Letter letter) =>
             letter.Steer ? Running && Revision == letter.Turn : Quiet;
 
         internal JsonObject Describe() => new()
         {
-            ["id"] = Id, ["connected"] = Connected,
+            ["id"] = Id, ["connected"] = Connected, ["held"] = Held,
             ["activity"] = Connected ? activity : "unknown",
             ["background"] = Connected ? background : null,
         };
@@ -99,6 +100,10 @@ internal sealed partial class Pair
                 if (Attempt is { } pending) pending.Observe(id, fresh, row, Rpc!.NotificationFrameBytes, Id);
                 if (fresh)
                 {
+                    // A human stop is sticky across idle and activity on
+                    // the other root. A coordinator write already in flight
+                    // cannot release the stop with its own late echo.
+                    if (Held && Attempt is null) Held = false;
                     input = id;
                     Revision++;
                 }
@@ -113,6 +118,7 @@ internal sealed partial class Pair
             var next = Text(row["state"])!;
             var count = (row["background"] as JsonArray)?.Count;
             if (activity != next || count != background || next == "idle") Revision++;
+            if (next == "idle" && Text(row["stopReason"]) == "cancelled") Held = true;
             if (next is "idle" or "unknown" or "requires_action") input = null;
             activity = next;
             background = count;

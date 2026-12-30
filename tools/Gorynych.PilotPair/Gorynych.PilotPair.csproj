@@ -7,6 +7,5 @@
     <ProjectReference Include="..\..\src\Gorynych.Service\Gorynych.Service.csproj" />
     <!-- The same exact-envelope check as the offline mailbox exercises. -->
     <Compile Include="..\..\tests\Gorynych.Tests\NativeMailboxEvidence.cs" Link="NativeMailboxEvidence.cs" />
-    <InternalsVisibleTo Include="Gorynych.Tests" />
   </ItemGroup>
 </Project>

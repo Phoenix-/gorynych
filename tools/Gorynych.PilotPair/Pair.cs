@@ -43,14 +43,14 @@ internal sealed partial class Pair : IAsyncDisposable
             if (state is "bound" or "ready" && !Connected) Fail("connection_lost");
             var letters = peers.SelectMany(p => p.Queue).ToArray();
             int pending = letters.Count(l => !l.Claimed);
-            int uncertain = stop.IsCancellationRequested ? letters.Length - pending : 0;
+            int abandoned = stop.IsCancellationRequested ? letters.Length - pending : 0;
             var result = new JsonObject
             {
                 ["ok"] = error is null && state != "faulted", ["state"] = state,
                 ["error"] = error ?? failure,
                 ["attached"] = peers.Count(p => p.Connected),
-                ["pending"] = pending, ["uncertain"] = uncertain,
-                ["inFlight"] = letters.Length - pending - uncertain,
+                ["pending"] = pending, ["uncertain"] = abandoned + acceptanceUnknown,
+                ["inFlight"] = letters.Length - pending - abandoned,
                 ["delivered"] = delivered,
                 ["roots"] = new JsonArray(peers.Select(p => p.Describe()).ToArray()),
             };
@@ -103,6 +103,11 @@ internal sealed partial class Pair : IAsyncDisposable
             });
             return failure;
         }
+    }
+
+    internal void InterruptOpening()
+    {
+        lock (gate) if (state == "attaching") Fail("attach_interrupted");
     }
 
     internal string? Enable()

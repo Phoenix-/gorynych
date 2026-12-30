@@ -77,10 +77,10 @@ internal sealed partial class Pair
             // against live state under the RPC writer after the commit.
             claim = mailbox.ClaimAcpHeadForTests(target.Endpoint.Address, Target.Agent, letter.Sequence, steer: letter.Steer);
             if (claim is null) return false;
+            lock (gate) letter.Claimed = true;
             bool retained = claim.Id == letter.Id && mailbox.AcpClaimCurrentForTests(claim);
             lock (gate)
             {
-                letter.Claimed = true;
                 if (!retained || !Current()) return false;
                 target.Attempt = evidence;
                 return true;
