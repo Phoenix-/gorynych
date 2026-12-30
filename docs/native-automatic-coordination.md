@@ -35,6 +35,12 @@ coordinator's private pipe and storage.
   the normalized workspace. The queue retains private message text.
   The service stores neither peer tokens nor transcripts there.
 
+The MCP process can stay open with the adapter. Each tool call makes a
+separate connection to the service. After 15 seconds of inactivity the
+coordinator releases that connection, including an incomplete handshake.
+The timer pauses during a call. It does not expire an opening, cancel
+an admission or withdraw a letter.
+
 ## From acceptance to insertion
 
 The MCP response reports durable acceptance or a hold. Never resend a
@@ -58,6 +64,9 @@ boundary before admission. `TryCommit` rechecks the grant on both sides
 of the durable claim. Runtime and the host must also validate the current
 route and turn where they write the [input](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle).
 Cancelling a wait for a tool reply must not send `session/cancel`.
+The two-minute admission deadline ends at the write claim. Compaction
+can delay a receipt or echo beyond it. Keep observing both on the same
+opening until confirmation, revocation or shutdown.
 
 A response ID and a matching **root user input** are both necessary to
 confirm insertion. One text block or exact nonempty text chunks with an

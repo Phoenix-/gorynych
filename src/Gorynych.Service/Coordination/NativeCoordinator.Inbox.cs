@@ -23,23 +23,52 @@ internal sealed partial class NativeCoordinator
                 try { await port.WaitForConnectionAsync(stop.Token); }
                 catch (IOException) { continue; }
                 await using var rpc = new JsonRpcConnection(port, port, "native peer");
-                int initialized = 0;
-                rpc.RequestHandler = (req, ct) =>
-                {
-                    if (req.Method == AcpMethods.Agent.Initialize && Interlocked.Exchange(ref initialized, 1) == 0)
-                        return Task.FromResult<JsonNode?>(new JsonObject
-                        {
-                            ["protocolVersion"] = AcpMethods.ProtocolVersion, ["agentCapabilities"] = new JsonObject(),
-                        });
-                    if (Volatile.Read(ref initialized) == 0 || req.Params is not JsonObject args) throw Denied();
-                    return RequestAsync(req.Method, args, ct);
-                };
-                rpc.Start();
-                await rpc.Completion.WaitAsync(stop.Token);
+                await ServeToolAsync(rpc);
             }
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         catch { Fail(); }
+    }
+
+    // Each MCP tool opens its own short-lived RPC. A client suspended before
+    // initialize or between requests must not permanently occupy a listener.
+    // Time only the idle pipe, never the opening or a call awaiting insertion.
+    static readonly TimeSpan PipeIdle = TimeSpan.FromSeconds(15);
+
+    async Task ServeToolAsync(JsonRpcConnection rpc)
+    {
+        using var idle = new CancellationTokenSource(PipeIdle, time);
+        using var end = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, idle.Token);
+        var sync = new Lock();
+        int initialized = 0, handling = 0;
+        bool done = false;
+        rpc.RequestHandler = async (req, ct) =>
+        {
+            lock (sync)
+            {
+                if (done || end.IsCancellationRequested) throw Denied();
+                if (++handling == 1) idle.CancelAfter(Timeout.InfiniteTimeSpan);
+            }
+            try
+            {
+                if (req.Method == AcpMethods.Agent.Initialize && Interlocked.Exchange(ref initialized, 1) == 0)
+                    return new JsonObject
+                    {
+                        ["protocolVersion"] = AcpMethods.ProtocolVersion, ["agentCapabilities"] = new JsonObject(),
+                    };
+                if (Volatile.Read(ref initialized) == 0 || req.Params is not JsonObject args) throw Denied();
+                return await RequestAsync(req.Method, args, ct);
+            }
+            finally
+            {
+                // A write to a client that no longer reads is bounded too.
+                lock (sync) if (!done && --handling == 0) idle.CancelAfter(PipeIdle);
+            }
+        };
+        rpc.Start();
+        try { await rpc.Completion.WaitAsync(end.Token); }
+        catch (OperationCanceledException) when (idle.IsCancellationRequested) { }
+        finally { lock (sync) done = true; }
     }
 
     internal async Task<JsonNode?> RequestAsync(string method, JsonObject args, CancellationToken ct)
