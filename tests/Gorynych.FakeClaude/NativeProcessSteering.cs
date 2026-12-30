@@ -29,6 +29,9 @@ internal static partial class NativeProcessAgent
                 reply(new JsonObject { ["outcome"] = "promptRequired", ["reason"] = "noRunningTurn" });
                 return;
             }
+            // The input has crossed the write gate. During compaction the
+            // harness can delay both the receipt and the matching update.
+            await pause("compacting");
             var id = scenario == "reused" ? "input-2" : Guid.NewGuid().ToString();
             var response = new JsonObject { ["outcome"] = "injected" };
             if (scenario != "no-id")

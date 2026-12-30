@@ -28,7 +28,7 @@ internal static partial class NativeProcessAgent
         {
             if (!File.Exists(Path.Combine(directory, point))) return;
             File.WriteAllText(Path.Combine(directory, "paused"), point);
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(point == "compacting" ? 300 : 60));
             while (!File.Exists(Path.Combine(directory, "release"))) await Task.Delay(20, timeout.Token);
         }
         while (await Console.In.ReadLineAsync() is { } line)

@@ -122,3 +122,20 @@ message ID. Delivery requires both the receipt and matching user input.
 If the opening disappears after dispatch, uncertainty stays local to the
 destination. No automatic retry follows. See the [coordination notes](native-automatic-coordination.md)
 for recovery, scope and failure cases.
+
+## Timed process checks
+
+Use a Release build of the synthetic adapters and
+`GORYNYCH_TEST_REQUIRE_ISOLATION=1`. Run the following tests separately
+from live adapter work. They never need editor windows or model access.
+
+* `NativeProcessCatalogKeepsBothToolsDuringDelayedSteer` runs for both
+  providers. With `GORYNYCH_TEST_NATIVE_COMPACTION=1`, the Codex fixture
+  holds the native write for 215 seconds and checks both tools after
+  the old two-minute deadline. A linked reply still has to arrive with
+  one correction and no extra history request.
+* `NativeProcessIdleUnloadsUnobservedTabWithAutomaticCoordination` needs
+  `GORYNYCH_TEST_NATIVE_IDLE=1`. Each provider keeps one tab open and
+  releases the other to the standard ten-minute idle timer. The previous
+  grant must remain unusable after the second tab reopens. The test
+  checks the subsequent exchange on the new grant.
