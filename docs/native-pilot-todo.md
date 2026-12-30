@@ -46,11 +46,11 @@ Keep the previous installation and its data available for rollback.
   Match live inputs to replay by root, ID and complete text. Exercise
   loss of a reader or service on either side of the adapter reply on
   the scripted stand. One correction must never count as two insertions.
-- [ ] In Zed, [queue a correction and click Steer](native-steering.md#editor-check).
-  Check the actual queue, one visible user message per input and the reply.
-  Repeat with the two existing pilot peers after their tools have been
-  authorized on the reopened connections. The bridge and fresh pair
-  checks above do not establish this.
+- [x] In Zed, [queue a correction and click Steer](native-steering.md#manual-run-on-windows).
+  Check the actual queue, one visible user message per input and the reply
+  on the isolated scripted adapter.
+- [ ] Repeat in Zed with the two existing pilot peers after their tools
+  have been authorized on the reopened connections.
 - [ ] Exercise harness start, cancel, stop, idle unload and restart during
   a working day. Preserve active turns, permission requests and background
   work through client reconnects. Verify that restarting the service does

@@ -142,6 +142,18 @@ the test window. Run the printed `native_pilot.py --steer --check`
 command for the recorded directory. It verifies adapter calls and
 records independently of what the editor displayed.
 
+### Manual run on Windows
+
+On 30 December 2026 the installed Zed Gorynych opened a disposable
+profile at `e9952a5e` in Restricted Mode. The operator selected Amber
+and used the **Steer** button on the second input. The window showed
+`start 207` and `update 207` exactly once each, then `received` with
+the complete ID of the second input. The independent log check found
+one prompt, one `_session/steering` and one answer on that same root.
+There was no second turn or cancellation. The Claude ACP test double
+returned its ACK before the input echo. This checks the editor UI
+without a model call or any change to the installed editor profile.
+
 ## Reopening after a correction
 
 When a long history no longer fits in the shared opening, a second
