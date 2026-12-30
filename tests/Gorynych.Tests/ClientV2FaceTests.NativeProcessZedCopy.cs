@@ -7,6 +7,62 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task NativeProcessZedCopyReturningArchiveCanDetachAfterACurrentIdle(string adapter)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(80));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(adapter);
+        lab.ConfigureCatalog(peers: true);
+        await lab.StartAsync(CatalogMode, ct);
+        await using (var tab = await lab.ClientAsync(CatalogMode, true, ct))
+        {
+            await tab.Resume(sample.First, ct);
+            await PilotWait(tab, sample.First, "Amber reply 1", ct);
+            await ArchiveNative(tab, sample.First, true, ct);
+            await lab.CheckHostAsync(tab, 1, ct);
+        }
+        await lab.StopAsync(restart: true);
+        await lab.StartAsync(CatalogMode, ct);
+        await using (var control = await lab.ClientAsync(CatalogMode, false, ct))
+        {
+            await lab.CheckHostAsync(control, 1, ct);
+            var blocked = await CatalogManagement(control, GorynychProtocol.MethodStop, adapter, ct);
+            Assert.IsFalse((bool)blocked!["stopped"]!);
+            async Task<string?> CurrentActivity()
+            {
+                var response = await control.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+                var details = response!["sessionDetails"]!.AsArray().SingleOrDefault(i =>
+                    (string?)i?["sessionId"] == sample.First);
+                return (string?)details?["state"];
+            }
+            await using (var tab = await lab.ClientAsync(CatalogMode, true, ct))
+            {
+                await tab.Resume(sample.First, ct);
+                await PilotWait(tab, sample.First, "Amber reply 1", ct);
+                Assert.IsTrue(Hidden(await NativeAllCards(tab, ct), sample.First));
+                Assert.AreEqual("idle", await CurrentActivity());
+            }
+            var before = await CurrentActivity();
+            var stopped = await control.Rpc.SendRequestAsync(GorynychProtocol.MethodStop, new JsonObject
+            {
+                ["agents"] = new JsonArray(adapter), ["wait"] = true, ["timeoutSeconds"] = 5,
+            }, ct);
+            if ((bool?)stopped?["stopped"] != true)
+                Assert.Fail($"After detach: {before}, after stop: {await CurrentActivity()}, {stopped}");
+            await CatalogManagement(control, GorynychProtocol.MethodStart, adapter, ct);
+        }
+        await lab.StopAsync(restart: false);
+        Assert.IsTrue(new NativeArchiveOverlay(Path.Combine(lab.Data, "native-archive"))
+            .IsArchived(adapter, sample.First));
+        Assert.HasCount(1, lab.Calls("session/close"));
+        Assert.IsEmpty(lab.Calls("session/prompt"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+    }
+
     // Match the editor's two ordinary providers on a fresh endpoint. Only
     // synthetic IDs enter the fake agents. An imported flag is not an address.
     [TestMethod, DoNotParallelize]
