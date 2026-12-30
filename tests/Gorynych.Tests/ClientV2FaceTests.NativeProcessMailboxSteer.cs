@@ -26,7 +26,7 @@ public sealed partial class ClientV2FaceTests
         const string id = "steer-letter";
         var entry = route.Accept(store, id, "send this exact letter", steer: true);
         var seq = (long)entry["sequence"]!;
-        Assert.IsNull(store.ClaimAcpHeadForTests(route.Target.Participant, name, seq));
+        Assert.IsNull(store.ClaimAcpHead(route.Target.Participant, name, seq));
         File.WriteAllText(Path.Combine(sample.Home, "steering"), scenario);
         File.WriteAllText(Path.Combine(sample.Home, "await-cancel"), sample.First);
         await lab.StartAsync(PilotMode, ct);

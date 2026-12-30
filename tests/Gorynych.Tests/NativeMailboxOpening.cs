@@ -340,9 +340,9 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
         {
             lock (gate) if (!Eligible) return false;
             if (stillAuthorized?.Invoke() == false || !offer.CanSend(route, entry)) return false;
-            claim = store.ClaimAcpHeadForTests(route.Target.Participant, route.Target.Agent, offer.Sequence,
+            claim = store.ClaimAcpHead(route.Target.Participant, route.Target.Agent, offer.Sequence,
                 offer.Assignment, offer.Report, steer);
-            if (claim is null || claim.Id != offer.Id || !store.AcpClaimCurrentForTests(claim)) return false;
+            if (claim is null || claim.Id != offer.Id || !store.AcpClaimCurrent(claim)) return false;
             lock (gate)
             {
                 if (!Eligible || ct.IsCancellationRequested || stillAuthorized?.Invoke() == false) return false;
@@ -365,7 +365,7 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
             ? Text(reply?["outcome"]) == "injected" ? Text(reply?["_meta"]?[GorynychProtocol.MetaSteeringMessageId]) : null
             : Text(reply?["messageId"]);
         if (claim is null || string.IsNullOrWhiteSpace(id) ||
-            previousIds.Contains(id) || !store.RecordAcpReplyForTests(claim, id))
+            previousIds.Contains(id) || !store.RecordAcpReply(claim, id))
             throw new InvalidDataException("No fresh ACP user message ID for this attempt.");
         return claim;
     }
@@ -381,7 +381,7 @@ internal sealed class NativeMailboxOpening : IAsyncDisposable
                 !NativeMailboxEvidence.Matches(dispatched ? evidence.Skip(liveStart) : evidence,
                     route.Target.Root, message, route.Envelope(entry), replay: !dispatched)) return false;
         }
-        return store.ConfirmAcpInsertionForTests(claim, message);
+        return store.ConfirmAcpInsertion(claim, message);
     }
 
     public ValueTask DisposeAsync()

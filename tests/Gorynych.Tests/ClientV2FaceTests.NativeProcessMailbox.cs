@@ -157,7 +157,7 @@ public sealed partial class ClientV2FaceTests
         if (point == "before-reply")
         {
             var lost = MailboxStore.AcpClaimOf(reopened.Find(ids[0])!)!;
-            Assert.IsNull(reopened.ClaimAcpHeadForTests(root, name, lost.Sequence));
+            Assert.IsNull(reopened.ClaimAcpHead(root, name, lost.Sequence));
             Assert.IsTrue(reopened.InterruptAcpClaimForTests(lost));
         }
         var settled = new MailboxStore(db);

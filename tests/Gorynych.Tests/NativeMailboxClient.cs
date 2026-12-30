@@ -13,7 +13,7 @@ internal sealed class NativeMailboxClient(MailboxStore store, string agent, stri
         ct.ThrowIfCancellationRequested();
         if (send is null || store.Read(recipient, 0, 1, pendingOnly: true).FirstOrDefault() is not { } entry)
             return null;
-        var claim = store.ClaimAcpHeadForTests(recipient, agent, (long)entry["sequence"]!);
+        var claim = store.ClaimAcpHead(recipient, agent, (long)entry["sequence"]!);
         if (claim is null) return null;
         var request = new JsonObject
         {
@@ -25,7 +25,7 @@ internal sealed class NativeMailboxClient(MailboxStore store, string agent, stri
         // visible, including when a reply or its local commit was lost.
         var answer = await send("session/prompt", request, ct);
         if (answer is not JsonObject reply || reply["messageId"] is not JsonValue id ||
-            !id.TryGetValue<string>(out var value) || !store.RecordAcpReplyForTests(claim, value))
+            !id.TryGetValue<string>(out var value) || !store.RecordAcpReply(claim, value))
             throw new InvalidDataException("No confirmed ACP user message ID for this attempt.");
         return claim;
     }
@@ -39,6 +39,6 @@ internal sealed class NativeMailboxClient(MailboxStore store, string agent, stri
             (string?)entry["acpSubmission"]!["messageId"] is not { Length: > 0 } id)
             return false;
         return NativeMailboxEvidence.Matches(rows, recipient, id, MailboxLetter.Format(entry), replay) &&
-            store.ConfirmAcpInsertionForTests(claim, id);
+            store.ConfirmAcpInsertion(claim, id);
     }
 }

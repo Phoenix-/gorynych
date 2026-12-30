@@ -209,7 +209,7 @@ public sealed partial class ClientV2FaceTests
         var result = recovered.FindAssignment("task", permit.Parent)!;
         Assert.AreEqual("cancelled", (string?)result["status"]);
         Assert.AreEqual(atCommit ? "started" : "suppressed", (string?)result["delivery"]);
-        Assert.IsNull(recovered.ClaimAcpHeadForTests(permit.Child, name, sequence, permit));
+        Assert.IsNull(recovered.ClaimAcpHead(permit.Child, name, sequence, permit));
         if (atCommit)
         {
             Assert.IsInstanceOfType<Gorynych.Acp.JsonRpc.JsonRpcException>(error);
