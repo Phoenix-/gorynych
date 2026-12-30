@@ -8,7 +8,7 @@ public sealed partial class ClientV2FaceTests
     // Count requests on the adapter's own stdio. Keep the trace and the test
     // workspace outside the service directory. Never record the catalog or
     // another session. The installed package and harness are unmodified.
-    static string NativeProcessTrace(string home, string entry, string root)
+    static string NativeProcessTrace(string home, string entry, string root, bool readBoundaries = false)
     {
         var path = Path.Combine(home, "observer.js");
         File.WriteAllText(path, $$"""
@@ -18,6 +18,9 @@ public sealed partial class ClientV2FaceTests
             const readline = require('node:readline');
             let root = {{JsonValue.Create(root)!.ToJsonString()}};
             let creating;
+            // Only count updates for this root. Record no session data from replies.
+            const reads = {{(readBoundaries ? "new Map()" : "null")}};
+            let updates = 0;
             const pending = new Set();
             const steers = new Set();
             const adapter = proc.spawn(process.execPath, [{{JsonValue.Create(entry)!.ToJsonString()}}, ...process.argv.slice(2)],
@@ -32,6 +35,8 @@ public sealed partial class ClientV2FaceTests
                 if (!f.method) return;
                 if (!root && f.method === 'session/new') creating = f.id;
                 const params = root && f.params?.sessionId === root && f.method !== 'session/new' ? f.params : undefined;
+                if (reads && params && f.id != null && (f.method === 'session/resume' || f.method === 'session/close'))
+                    reads.set(f.id, f.method);
                 if (params && f.method === 'session/prompt' && f.id != null) pending.add(f.id);
                 if (params && f.method === '_session/steering' && f.id != null) steers.add(f.id);
                 append('calls.jsonl', {pid:adapter.pid, method:f.method, params});
@@ -39,7 +44,14 @@ public sealed partial class ClientV2FaceTests
             read(adapter.stdout, f => {
                 if (!root && creating != null && f.id === creating && typeof f.result?.sessionId === 'string')
                     root = f.result.sessionId;
-                if (f.method === 'session/update' && f.params.sessionId === root) append('source.jsonl', f.params.update);
+                if (f.method === 'session/update' && f.params.sessionId === root) {
+                    append('source.jsonl', f.params.update);
+                    updates++;
+                }
+                if (!f.method && reads?.has(f.id)) {
+                    append('bounds.jsonl', {method:reads.get(f.id), through:updates, ok:f.result != null && !f.error});
+                    reads.delete(f.id);
+                }
                 if (!f.method && steers.delete(f.id))
                     append('steers.jsonl', {outcome:f.result?.outcome, id:f.result?._meta?.['gorynych/steeringMessageId'], error:f.error?.code});
                 if (!f.method && pending.delete(f.id) && f.result?.messageId)

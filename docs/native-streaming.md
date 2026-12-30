@@ -408,6 +408,51 @@ Each adapter saw three resumes, two ordinary prompts, one Steer and zero
 cancels after setup. Recovery sent no additional input. Both working
 sessions and the installed service were outside the test.
 
+### Reopening an unloaded tab
+
+A Codex adapter can report the previous unload during the next
+[`session/resume`](https://agentclientprotocol.com/protocol/v2/session-setup).
+The history can be complete while the observer still lacks a current
+[foreground snapshot](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle).
+After the root marker, the pilot can forward an initial `unknown` followed
+by `idle` with `background: null`. Neither establishes a usable opening.
+The same root must supply a known state with an explicit, valid background
+list before the adapter answers. Listed work retains its hold.
+
+A child's state, a title or a status in `_meta` cannot discharge that
+requirement. Even a complete snapshot after the reply comes too late.
+An established reader, an existing foreground interval and a creation
+are outside this exception. The client must still receive a successful
+response before sending input. A viewer remains read-only.
+
+The [scripted comparison](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessReopen.cs)
+moves only the final snapshot across the reply on the same connection.
+A separate [read-only test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessBusyIdleLive.cs)
+opens an existing **test fixture** twice on one real adapter. The fast
+case sends an explicit `session/close` on an idle viewer. The second
+disconnects the last reader and waits for the default ten-minute unload.
+Neither test creates a session, sends a prompt, steers or cancels.
+
+Use the same matching adapter entry and original evidence directory as
+in [native writer recovery](#native-writer-recovery). Supply the test
+directory's 32-digit hexadecimal name, distinct from the native session
+ID. Set `$closed` and `$timed` to the corresponding new evidence directories
+from the two test reports. The offline check compares the original
+messages with the adapter and both client views. It counts only states
+before each upstream response and measures the unload from the last
+disconnect in the service log.
+
+```powershell
+$env:GORYNYCH_LIVE_BUSY_RECONNECT = $null
+$env:GORYNYCH_LIVE = '1'
+$env:GORYNYCH_BUSY_IDLE_FIXTURE = Split-Path -Leaf $evidence
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeProcessPilotReopenAfterCloseLive' --report-trx
+python -B research/probes/windows/native_busy_live.py $evidence --close $closed --check-guards
+$env:GORYNYCH_TEST_NATIVE_IDLE = '1'
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeProcessPilotIdleAfterBusyReconnectLive' --report-trx
+python -B research/probes/windows/native_busy_live.py $evidence --idle $timed --check-guards
+```
+
 ## Read-only comparison with Codex
 
 The [optional comparison](../research/probes/windows/native_stream_check.js)

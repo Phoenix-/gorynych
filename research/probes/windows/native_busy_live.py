@@ -2,6 +2,7 @@
 
 import argparse
 import copy
+from datetime import datetime
 from pathlib import Path
 import re
 
@@ -132,6 +133,79 @@ def check(data):
     return len(final)
 
 
+def check_reads(source, bounds, views, history):
+    require([b["method"] for b in bounds] == ["session/resume", "session/close", "session/resume"]
+            and all(b["ok"] is True for b in bounds), "missing or failed native reply")
+    first, second = markers(source)
+    opened, closed, reopened = (b["through"] for b in bounds)
+    require(first < opened <= closed <= second < reopened <= len(source), "wrong reply boundaries")
+    require(transcript(source[:first]) == history == transcript(source[closed:second])
+            and not transcript(source[first + 1:closed]) and not transcript(source[second + 1:]),
+            "changed messages on reopen")
+
+    def snapshots(window):
+        return [(s["state"], s.get("background")) for s in states(window)]
+
+    for view, marker, end in zip(views, (first, second), (opened, reopened), strict=True):
+        expected = snapshots(source[marker + 1:end])
+        require(expected and expected[-1] == ("idle", []), "no confirmed idle at native reply")
+        boundary, = markers(view)
+        require(not states(view[:boundary]) and transcript(view[:boundary]) == history
+                and not transcript(view[boundary + 1:]), "wrong client replay")
+        actual = snapshots(view[boundary + 1:])
+        require(actual[:len(expected)] == expected and actual[-1] == ("idle", []),
+                "different state at the client")
+    return [s["state"] for s in states(source[second + 1:reopened])]
+
+
+def check_idle(folder, data, automatic, guards):
+    root, cwd, profile = data["info"][:3]
+    calls = rows(folder / "calls.jsonl")
+    require([c["method"] for c in calls if c["method"] != "session/list"] ==
+            ["initialize", "session/resume", "session/close", "session/resume"],
+            "unexpected calls on idle reopen")
+    require(len({c["pid"] for c in calls}) == 1, "idle unload replaced the adapter")
+    for call in calls:
+        if call["method"] in ("session/close", "session/resume"):
+            params = call["params"]
+            require(params["sessionId"] == root, "idle check used another session")
+            if call["method"] == "session/resume":
+                require(params["cwd"] == cwd and params["replayFrom"] == {"type": "start"}
+                        and not params["mcpServers"], "idle replay parameters")
+    source = rows(folder / "source.jsonl")
+    bounds = rows(folder / "bounds.jsonl")
+    views = [rows(folder / (name + ".jsonl")) for name in ("opened", "reopened")]
+    history = transcript(data["cold"])
+    sequence = check_reads(source, bounds, views, history)
+    if guards:
+        wrong = copy.deepcopy(bounds)
+        wrong[-1]["through"] = markers(source)[1] + 1
+        for replies, readers in ((wrong, views), (bounds, [views[0], views[1][:-1] + [
+                {"sessionUpdate": "state_update", "state": "unknown"}]])):
+            try:
+                check_reads(source, replies, readers, history)
+            except ValueError:
+                continue
+            raise AssertionError("an unconfirmed reopen passed")
+
+    service = folder / "service"
+    logs = "\n".join(p.read_text(encoding="utf-8-sig") for p in sorted((service / "logs").glob("service-*.log")))
+    who = f" INF {profile} {root}: "
+    lines = logs.splitlines()
+    start, end = [i for i, line in enumerate(lines) if who + "opened in " in line]
+    require(not list(service.rglob("*.jsonl")) and not list(service.glob("gorynych.db*")),
+            "unexpected service storage on reopen")
+    print(f"{profile} reopened with the same {len(history)} messages, states before reply {sequence}.")
+    if not automatic:
+        return
+    close, = [i for i, line in enumerate(lines) if who + "unloaded from its agent" in line]
+    require(start < close < end, "unload outside the two openings")
+    left = next(line for line in reversed(lines[start:close]) if ": disconnected" in line)
+    interval = datetime.fromisoformat(lines[close][:23]) - datetime.fromisoformat(left[:23])
+    require(interval.total_seconds() >= 599, "early session unload")
+    print(f"{profile} unloaded after {interval.total_seconds():.3f}s.")
+
+
 def controls(data):
     def reject(alter):
         sample = copy.deepcopy(data)
@@ -160,10 +234,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", nargs="+", type=Path)
     parser.add_argument("--check-guards", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--idle", type=Path, help="Timed unload and reopen directory for one writer capture")
+    mode.add_argument("--close", type=Path, help="Explicit close and reopen directory for one writer capture")
     args = parser.parse_args()
+    if (args.idle or args.close) and len(args.captures) != 1:
+        parser.error("--idle and --close each need one original capture")
     for folder in args.captures:
         trace = capture(folder)
         count = check(trace)
         if args.check_guards:
             controls(trace)
+        if args.idle or args.close:
+            check_idle(args.idle or args.close, trace, bool(args.idle), args.check_guards)
         print(f"{trace['info'][2]} matched {count} messages across a service restart and a fresh host.")

@@ -24,7 +24,7 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
     readonly bool isNew = created;
     readonly HashSet<string> marked = new(StringComparer.Ordinal);
     readonly Dictionary<string, string> parents = new(StringComparer.Ordinal);
-    bool hasState, opened;
+    bool hasState, opened, requiresRootBackground;
     long bytes;
     int count;
 
@@ -69,8 +69,20 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
         }
         else if (kind == "state_update")
         {
-            CheckState(session, row);
-            if (session == root) hasState = true;
+            // When reopening an unloaded thread Codex may report its
+            // previous loss of observability here, then an idle without
+            // background, then a current snapshot. Keep the updates in order.
+            // Neither the marker nor a foreground-only update can settle it.
+            if (session == root && streaming && follow && !isNew && !opened && !hasState && !requiresRootBackground &&
+                UpdateMetadata.Text(row["state"]) == "unknown" && item.ForegroundInterval is null &&
+                row["stopReason"] is null && row["error"] is null &&
+                row["background"] is null or JsonArray { Count: 0 })
+                requiresRootBackground = true;
+            else
+            {
+                CheckState(session, row);
+                if (session == root) hasState = !requiresRootBackground || row["background"] is JsonArray;
+            }
         }
         else if (kind is not ("session_info_update" or "usage_update" or "config_option_update" or "available_commands_update"))
         {
