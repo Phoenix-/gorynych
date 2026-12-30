@@ -145,8 +145,31 @@ internal sealed partial class NativeCoordinator
         var ct = limit.Token;
         var evidence = new Attempt(letter);
         bool invoked = false, ended = false, claiming = false, inserted = false;
+        TaskCompletionSource<bool>? denial = null;
         bool Current() => !ct.IsCancellationRequested && letter.Active && Head(target.Key) == letter &&
             target.Revision == revision && target.CanWrite(letter);
+
+        // The permission client can only reject this letter. A revocation
+        // or a timeout is not proof of denial. Serialize this decision with
+        // TryCommit, then record it without blocking the observation gate.
+        void Reject()
+        {
+            TaskCompletionSource<bool> done;
+            lock (gate)
+            {
+                if (ended || invoked || ct.IsCancellationRequested || !target.Current) return;
+                invoked = true;
+                denial = done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+            bool retired = false;
+            try
+            {
+                retired = mailbox.MarkFailed(letter.Id, letter.Recipient, "Peer delivery permission denied.",
+                    expectedSequence: letter.Sequence);
+            }
+            catch { Fail(); }
+            finally { done.SetResult(retired); }
+        }
 
         bool TryCommit()
         {
@@ -173,7 +196,10 @@ internal sealed partial class NativeCoordinator
         try
         {
             lock (gate) if (!Current()) return;
-            var input = new NativePeerInput(letter.Body, letter.Steer, TryCommit) { Sender = Address(letter.Sender) };
+            var input = new NativePeerInput(letter.Body, letter.Steer, TryCommit)
+            {
+                Sender = Address(letter.Sender), Reject = Reject,
+            };
             var id = await submit(input, ct).WaitAsync(ct);
             if (string.IsNullOrWhiteSpace(id)) return;
             lock (gate) if (target.Attempt != evidence) return;
@@ -195,7 +221,8 @@ internal sealed partial class NativeCoordinator
             // attempt to replay. A queue head can wait for a fresh idle.
             // Close the capability even if the callback returns it late.
             lock (gate) ended = true;
-            if (claiming) Finish(target, letter, inserted);
+            if (denial is not null) Finish(target, letter, inserted: false, retired: await denial.Task);
+            else if (claiming) Finish(target, letter, inserted);
             else if (letter.Steer) await RetireSteer(target, letter);
             else
             {

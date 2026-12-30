@@ -54,4 +54,8 @@ internal delegate Task<string?> NativePeerSubmit(NativePeerInput input, Cancella
 internal sealed record NativePeerInput(string Text, bool Steer, Func<bool> TryCommit)
 {
     internal NativePeerAddress Sender { get; init; }
+
+    // Only an explicit refusal before TryCommit. A lost opening or a cancelled
+    // wait is not a refusal. A late refusal cannot retract a committed attempt.
+    internal Action? Reject { get; init; }
 }
