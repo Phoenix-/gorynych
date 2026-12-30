@@ -157,6 +157,10 @@ public sealed partial class ClientV2FaceTests
             Assert.IsTrue(HostNames.IsHeld(Pipe, name, slot, Data));
         }
 
+        // A bridge can also own the first startup, before a test has a
+        // service process handle. Clean up that pipe on failure too.
+        internal void ExpectBridgeLaunch() => detached = true;
+
         internal async Task StopReattachedAsync()
         {
             Assert.IsTrue(detached);

@@ -22,12 +22,12 @@ public static class AcpBridge
 {
     /// <param name="serviceArgs">Arguments for the service if the bridge has to start it.</param>
     public static async Task<int> RunAsync(string agent, string pipe, IReadOnlyList<string> serviceArgs,
-        bool streamReplay = false)
+        bool nativePilot = false)
     {
         NamedPipeClientStream service;
         try
         {
-            service = await ConnectOrStartAsync(pipe, serviceArgs);
+            service = await ConnectOrStartAsync(pipe, serviceArgs, nativePilot: nativePilot);
         }
         catch (Exception e) when (e is InvalidDataException or UsageException)
         {
@@ -54,14 +54,14 @@ public static class AcpBridge
         {
             try
             {
-                var again = await ConnectOrStartAsync(pipe, serviceArgs, ct);
+                var again = await ConnectOrStartAsync(pipe, serviceArgs, ct, nativePilot);
                 return (again, again);
             }
             catch (Exception e) when (e is InvalidDataException or UsageException)
             {
                 throw new ResumableLink.StartupException(e.Message, CommandLine.UsageExitCode);
             }
-        }, LinkOptions(agent, streamReplay));
+        }, LinkOptions(agent, nativePilot));
         return await link.RunAsync((service, service));
     }
 
@@ -77,11 +77,51 @@ public static class AcpBridge
     };
 
     /// <summary>Connects to the service's pipe; when it is missing, starts the service and waits for it.</summary>
-    internal static async Task<NamedPipeClientStream> ConnectOrStartAsync(string pipe, IReadOnlyList<string> serviceArgs, CancellationToken ct = default)
+    internal static async Task<NamedPipeClientStream> ConnectOrStartAsync(string pipe, IReadOnlyList<string> serviceArgs,
+        CancellationToken ct = default, bool nativePilot = false)
     {
         if (await ServicePipe.ConnectAsync(pipe, TimeSpan.FromMilliseconds(300), ct) is { } running) return running;
         ct.ThrowIfCancellationRequested();
-        return await StartAndConnectAsync(pipe, serviceArgs);
+        if (!nativePilot) return await StartAndConnectAsync(pipe, serviceArgs);
+
+        // A service contender can wait for the instance lock and take it
+        // just after an explicit shutdown. Share the launch itself across
+        // pilot bridges. Check the pipe again inside the claim in case a
+        // previous launcher has already connected and released it.
+        var directory = DataDirectoryOf(serviceArgs);
+        var deadline = Environment.TickCount64 + 20_000;
+        do
+        {
+            using var launch = TryClaimPilotLaunch(pipe, directory);
+            var poll = launch is null ? TimeSpan.FromMilliseconds(300) : TimeSpan.Zero;
+            if (await ServicePipe.ConnectAsync(pipe, poll, ct) is { } joined) return joined;
+            ct.ThrowIfCancellationRequested();
+            if (launch is not null) return await StartAndConnectAsync(pipe, serviceArgs);
+        }
+        while (Environment.TickCount64 < deadline);
+        throw new TimeoutException("Another pilot bridge did not finish starting the service.");
+    }
+
+    internal static IDisposable? TryClaimPilotLaunch(string pipe, string directory)
+    {
+        if (TestIsolation.IsDefaultPipe(pipe) || DataFolder.IsDefaultPath(directory))
+            throw new NotStartedException("A pilot launch requires isolated --pipe and --data.");
+        if (OperatingSystem.IsWindows())
+        {
+            // The first handle keeps the name alive across awaits. No
+            // thread owns the mutex. A lost bridge releases its handle.
+            var handle = new Mutex(false, "Gorynych.PilotLaunch." + pipe.ToUpperInvariant(),
+                Hosts.HostNames.MutexOptions, out var first);
+            if (first) return handle;
+            handle.Dispose();
+            return null;
+        }
+        // Unix Native AOT needs a real file lock shared by processes.
+        if (DataFolder.Refusal(directory) is { } refusal) throw new NotStartedException(refusal);
+        Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        DataFolder.Claim(directory);
+        if (DataFolder.Protect(directory) is { Failed: true } protection) throw new IOException(protection.Said);
+        return UnixFileLock.Acquire(directory, "pilot-launch", TimeSpan.Zero);
     }
 
     /// <summary>The elevation hint for a pipe whose ACL refused this process; none for a pipe someone else owns.</summary>

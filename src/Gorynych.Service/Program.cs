@@ -97,7 +97,7 @@ switch (line.Command)
             return CommandLine.UsageExitCode;
         }
         return await AcpBridge.RunAsync(line.Value("--agent")!, bridgeOptions.Pipe ?? GorynychProtocol.DefaultPipeName,
-            launch, streamReplay: bridgeExperiment?.Discovery?.Pilot == true);
+            launch, nativePilot: bridgeExperiment?.Discovery?.Pilot == true);
     // The Windows logon task that starts the service in this user's session (docs/external-clients.md).
     case "task":
         return TaskCommand(line);

@@ -2,8 +2,8 @@
 
 This is a test of a user correction and an explicitly authorized peer
 letter during an existing foreground turn. It runs on disposable pipes
-and workspaces. It leaves service startup, production mail and adapter
-selection unchanged.
+and workspaces. The installed service, production mail and adapter
+selection are unchanged.
 
 ## Wire and admission
 
@@ -158,6 +158,28 @@ does not cancel the original prompt. A new foreground blocks the replay.
 An idle snapshot before the prompt starts cannot trigger the wait, even
 with a stop reason. Once the turn has started, the transition to idle
 is sufficient even if the adapter omits the stop reason.
+
+## Two bridges on one service
+
+The [startup and recovery tests](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessRecordedSteering.cs)
+exercise concurrent cold starts, graceful restarts and crashes. They
+also cover withdrawal of the first launch claim before a service starts.
+Each pair of clients must connect to one process and share one adapter
+host. At shutdown the test counts actual launches and checks that the
+pipe stays closed.
+
+Previously two bridges could start separate processes and both connect
+to the first. The second process waited for the service lock. A shutdown
+within 15 seconds let that process take over after both clients left.
+Checking only the restored histories missed the extra process.
+
+Only the isolated `pilot` bridge coordinates startup. It claims the
+launch, checks the pipe once more and holds the claim until the service
+answers or the attempt fails. Other bridges can connect while waiting.
+The claim uses a per-user named mutex handle on Windows and a separate
+file lock in the protected data folder on Unix. Neither is the service
+instance lock. Use the same private pipe, directory and selection on
+both bridges.
 
 ## Two tabs on one bridge
 

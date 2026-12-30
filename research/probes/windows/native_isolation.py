@@ -41,6 +41,8 @@ TRANSPORT = {
     "NativePilotRejoinKeepsTheAdaptersRestrictionAndRevokesKeys": 6,
     "NativeProcessPilotRejoinsAWorkingTabAfterItsLastReaderLeaves": 4,
     "NativeProcessPilotStartsEmptyAndRetainsClosedTabs": 4,
+    "NativeProcessPilotBridgesShareOneRestart": 4,
+    "NativeProcessPilotBridgesShareOneColdLaunch": 4,
     "NativeProcessPilotTwoWritersAndAViewer": 4,
     "NativeProcessPilotClosesIdleTabsWithoutCancellingAnActiveNeighbor": 4,
     "NativeProcessPilotLimitsCreationAndPreservesEarlierGrants": 2,

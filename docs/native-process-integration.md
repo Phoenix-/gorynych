@@ -17,6 +17,8 @@ offered upstream v2 adapter (`claude-acp` or `codex-acp`), adapter hosts,
 `--no-peers` and AHP off. The selector is private to the test command line.
 It is absent from settings, default launches and remembered arguments.
 A test bridge carries its selection when it has to restart its service.
+In `pilot`, [two bridges share a single launch](native-steering.md#two-bridges-on-one-service)
+both at startup and when recovering their tabs.
 Each test uses a new random pipe and creates its own data directory. The
 mode belongs to the service on that pipe. Arguments passed to a bridge
 select how it starts a missing service. They cannot change the permissions
