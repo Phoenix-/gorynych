@@ -145,6 +145,7 @@ AUTOMATIC = {
     "NativeProcessCatalogChecksFullAccessForEachLetter": 2,
     "NativeProcessZedCopyProjectsBothCatalogsWithoutOpeningAnyRoot": 1,
     "NativeProcessZedCopyChecksTheSenderBeforeAskingForDelayedPermission": 10,
+    "NativeProcessZedCopyDoesNotPublishDefaultsFromInterruptedFlags": 4,
     "NativeProcessAutomaticPeersCanTalkAcrossWorkspaces": 4,
     "NativeProcessAutomaticPeersAcceptQueueDuringAQuestionOrBackground": 4,
 }

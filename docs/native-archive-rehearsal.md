@@ -31,6 +31,23 @@ fresh, closed inputs before relying on its results.
   receipts separately with the closed-copy checks. Neither the old SQLite
   database nor its authority is input to the running native service.
 
+## Incomplete flag files
+
+A missing file represents an empty set on a fresh profile. Verify the
+complete seed before startup. A truncated file is a different case.
+The service leaves it untouched. If the archive cannot be decoded, the
+editor receives no archive capability and list calls fail. This prevents
+reconciliation against invented defaults. A known session can still
+open directly. If only the hold file is invalid, archive listing still
+works. Both errors disable peer tools. Ordinary user input remains
+available.
+
+`NativeProcessZedCopyDoesNotPublishDefaultsFromInterruptedFlags` tests
+both failures on each scripted adapter. It checks the initialization
+response, a direct input and the original bytes. After stopping the
+private service it repairs just the damaged fixture and verifies the
+archive and parent stop on restart. The run issues no peer input.
+
 ## Inspect a closed copy
 
 Use Python 3.13 or later on Windows and private local directories.

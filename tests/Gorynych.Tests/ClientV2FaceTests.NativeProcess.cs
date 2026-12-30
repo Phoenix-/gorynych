@@ -206,7 +206,7 @@ public sealed partial class ClientV2FaceTests
         }
 
         internal async Task<ProcessReader> ClientAsync(string mode, bool bridge, CancellationToken ct, bool requests = true,
-            bool steeringIds = false, string? scope = null)
+            bool steeringIds = false, string? scope = null, bool expectCatalogArchive = true)
         {
             var process = bridge ? Process.Start(Command("acp", mode, scope))! : null;
             var pipe = bridge ? null : await ServicePipe.ConnectAsync(Pipe, TimeSpan.FromSeconds(15), ct)
@@ -232,9 +232,10 @@ public sealed partial class ClientV2FaceTests
                 Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.CapPromptReceipt]);
                 if (mode == CatalogMode)
                 {
-                    Assert.AreEqual(true, (bool?)response?["_meta"]?[GorynychProtocol.MetaArchive]);
-                    Assert.AreEqual(true, (bool?)response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaArchive]);
-                    Assert.AreEqual(true, (bool?)response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaSessionsChanged]);
+                    bool? expected = expectCatalogArchive ? true : null;
+                    Assert.AreEqual(expected, (bool?)response?["_meta"]?[GorynychProtocol.MetaArchive]);
+                    Assert.AreEqual(expected, (bool?)response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaArchive]);
+                    Assert.AreEqual(expected, (bool?)response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaSessionsChanged]);
                 }
                 else Assert.IsNull(response?["_meta"]?[GorynychProtocol.MetaArchive]);
                 if (mode is PilotMode or CatalogMode || mode == "new" && steeringIds && !bridge)
