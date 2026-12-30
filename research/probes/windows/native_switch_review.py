@@ -109,9 +109,17 @@ def review(folder, roots=()):
     require(len(set(roots)) == len(roots) and all(roots), "Expected distinct session IDs")
     files = snapshot(folder)
     stops = maintenance(folder, files)
+    result = review_image(folder / "gorynych.db", roots, stops)
+    require(snapshot(folder) == files, "The backup changed during inspection")
+    return result
+
+
+def review_image(image, roots, stops):
+    """Count a closed, self-contained SQLite backup. A live backup has no clean-stop evidence."""
+    require(len(set(roots)) == len(roots) and all(roots), "Expected distinct session IDs")
     total = Counter()
     selected = {root: Counter() for root in roots}
-    uri = (folder / "gorynych.db").resolve(strict=True).as_uri() + "?mode=ro&immutable=1"
+    uri = image.resolve(strict=True).as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
@@ -188,7 +196,6 @@ def review(folder, roots=()):
                     if notice.get("delivered") is not True:
                         require(isinstance(notice.get("recipient"), str), "Missing notice recipient")
                         count(notice["recipient"], "pending coordinator notices")
-    require(snapshot(folder) == files, "The backup changed during inspection")
     return stops, total, list(selected.values())
 
 

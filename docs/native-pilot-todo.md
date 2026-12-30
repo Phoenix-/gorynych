@@ -73,6 +73,9 @@ Keep the previous installation and its data available for rollback.
   from a separate foreground process. Test two distinct workspaces,
   a second full history on each root, a manual enable, user cancellation,
   loss of an acknowledgment and explicit release on the scripted stand.
+- [x] [Exercise the manual handoff](native-cutover.md) with the packaged
+  controller, two independent workspaces, a failed editor launch and a
+  guarded return on the scripted adapter.
 - [ ] Before assigning writers to the two working Codex roots, quiesce
   their original clients, verify the current backup and reconcile holds
   and messages. Confirm the right histories in Zed, explicitly authorize
@@ -82,6 +85,15 @@ Keep the previous installation and its data available for rollback.
   a working day. Preserve active turns, permission requests and background
   work through client reconnects. Verify that restarting the service does
   not release a stop or replay an old prompt.
+
+## Editor follow-up
+
+- [ ] **Find unanswered questions.** Show an outstanding form count per
+  interactive thread and provide next and previous navigation. Include
+  the question text in thread search and scroll the live card into view.
+  Preserve its original request identity. Recheck that replying or
+  declining removes just that outstanding item, including after reconnect.
+  An idle agent may still have unanswered forms that block a safe stop.
 
 ## Deferred work
 
