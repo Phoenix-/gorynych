@@ -55,7 +55,7 @@ internal sealed class NativeRootFlags
             else next.Remove(key);
             var roots = new JsonArray();
             foreach (var item in next.OrderBy(k => k.Agent, StringComparer.Ordinal).ThenBy(k => k.Root, StringComparer.Ordinal))
-                roots.Add(new JsonArray(item.Agent, item.Root));
+                roots.Add((JsonNode)new JsonArray(item.Agent, item.Root));
             var text = new JsonObject { ["version"] = 1, ["roots"] = roots }.ToJsonString();
             if (Utf8.GetByteCount(text) > MaxBytes) throw new IOException("Too many native root flags.");
             var folder = Path.GetDirectoryName(file)!;
