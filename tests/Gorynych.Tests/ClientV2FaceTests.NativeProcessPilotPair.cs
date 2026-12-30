@@ -129,6 +129,11 @@ public sealed partial class ClientV2FaceTests
         }
     }
 
+    // The opt-in size exceeds both former replay limits on each reader.
+    static int PairRows => Environment.GetEnvironmentVariable("GORYNYCH_TEST_PAIR_LARGE") == "1" ? 65_540 : 288;
+
+    static string PairContent(bool first) => new(first ? 'a' : 'b', 2048);
+
     static string SetupPair(PilotCase sample, ProcessLab lab, bool large)
     {
         lab.PilotViewers = [];
@@ -143,17 +148,21 @@ public sealed partial class ClientV2FaceTests
         {
             File.WriteAllLines(Path.Combine(sample.Home, "past-child"), [sample.First, "idle"]);
             using var file = File.AppendText(Path.Combine(sample.Home, "pilot-events.jsonl"));
+            var count = PairRows;
             foreach (var root in lab.PilotWriters)
-                for (int i = 0; i < 288; i++)
+            {
+                string content = PairContent(root == sample.First);
+                for (int i = 0; i < count; i++)
                     file.WriteLine(new JsonObject
                     {
                         ["sessionId"] = root,
                         ["update"] = new JsonObject
                         {
                             ["sessionUpdate"] = "agent_message", ["messageId"] = "long-" + i,
-                            ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = new string('x', 2048) }),
+                            ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = content }),
                         },
                     }.ToJsonString());
+            }
         }
         return cwd;
     }
@@ -175,7 +184,8 @@ public sealed partial class ClientV2FaceTests
     [DataRow(true)]
     public async Task NativeProcessPilotPairServesBothLongEditorsWithoutStartingATurn(bool reverse)
     {
-        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var count = PairRows;
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(count > 288 ? 8 : 2));
         var ct = limit.Token;
         var sample = new PilotCase();
         await using var lab = sample.Prepare("codex-acp");
@@ -190,7 +200,9 @@ public sealed partial class ClientV2FaceTests
         await editor.Resume(sample.Second, ct);
         await lab.CheckHostAsync(editor, 1, ct);
         Assert.AreEqual("not_bound", (string?)(await pair.Request("enable", ct))["error"]);
+        var timer = Stopwatch.StartNew();
         var bound = await pair.Expect("attach " + pid, "bound", ct);
+        Console.WriteLine($"Attached two roots with {count} extra rows each in {timer.Elapsed.TotalSeconds:F2}s");
         Assert.AreEqual(2, (int?)bound["attached"]);
         string a = reverse ? sample.Second : sample.First, b = reverse ? sample.First : sample.Second;
         var servers = await observer.Servers.WaitAsync(ct);
@@ -209,7 +221,16 @@ public sealed partial class ClientV2FaceTests
         foreach (var root in lab.PilotWriters)
         {
             Assert.AreEqual(1, editor.Routed.Count(r => r.Address == root && (string?)r.Update["sessionUpdate"] == "replay_complete"));
-            Assert.AreEqual(288, editor.Routed.Count(r => r.Address == root && ((string?)r.Update["messageId"])?.StartsWith("long-") == true));
+            var content = PairContent(root == sample.First);
+            int i = 0;
+            foreach (var row in editor.Routed)
+            {
+                if (row.Address != root || (string?)row.Update["messageId"] is not { } id ||
+                    !id.StartsWith("long-", StringComparison.Ordinal)) continue;
+                Assert.AreEqual("long-" + i++, id);
+                Assert.AreEqual(content, (string?)row.Update["content"]![0]!["text"]);
+            }
+            Assert.AreEqual(count, i);
             CollectionAssert.AreEqual(new[] { "", (string)servers[root]["name"]! }, OpenServers(lab, root));
         }
         foreach (var method in new[] { "session/new", "session/prompt", GorynychProtocol.MethodSteering, "session/cancel" })

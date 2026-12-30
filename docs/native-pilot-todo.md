@@ -69,6 +69,10 @@ Keep the previous installation and its data available for rollback.
 - [x] [Observe two existing peers in Zed](native-peer-resume.md#two-existing-threads-in-zed)
   after authorizing their tools on the reopened connections. Verify
   both directions, the reply link and cold replay on a fresh host.
+- [x] [Keep two existing pilot roots connected](native-pilot-pair.md)
+  from a separate foreground process. Test two distinct workspaces,
+  a second full history on each root, a manual enable, user cancellation,
+  loss of an acknowledgment and explicit release on the scripted stand.
 - [ ] Before assigning writers to the two working Codex roots, quiesce
   their original clients, verify the current backup and reconcile holds
   and messages. Confirm the right histories in Zed, explicitly authorize

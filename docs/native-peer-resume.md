@@ -5,6 +5,11 @@ selected ACP v2 adapter per service, no production peers and no journal.
 The external coordinator owns the mailbox. The editor can view a root
 before the coordinator has any authority to send on its behalf.
 
+The [foreground pair coordinator](native-pilot-pair.md) uses the same
+opening sequence for two operator-selected Codex sessions with independent
+workspaces. Its command loop can keep both subscriptions open after
+binding without any scripted input.
+
 ## Opening steps
 
 1. The test supervisor chooses the exact existing writer IDs. It generates
