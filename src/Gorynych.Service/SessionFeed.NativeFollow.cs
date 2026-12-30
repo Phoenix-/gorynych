@@ -30,6 +30,37 @@ internal sealed partial class SessionFeed
         }
     }
 
+    // The administrative stop may encounter an open editor or the idle
+    // timer of its last reader. Keep the proof on a refused stop. The host
+    // still checks this exact cursor under its upstream writer.
+    internal NativeIngress.Cursor? NativeStopPosition(HostLink link)
+    {
+        lock (clientsGate)
+        {
+            if (retired || link.Rpc.IsClosed || nativeUse is not null || Users != 0 ||
+                PendingRequests != 0 || Asking != 0 || Relaying || PendingAdapterPrompt?.NativeTurn is not null)
+                return null;
+            if (native is { } stream)
+                return stream.Link == link && stream.CurrentUnderGate && stream.GuardsClose &&
+                    stream.HadActiveReader && !stream.UncertainInput && stream.Idle &&
+                    stream.ForegroundActive == false && stream.SteeringInputs.Count == 0
+                    ? stream.LastReadUnderGate : null;
+            return unattended is { } last && last.Link == link && clients.Count == 0 &&
+                Volatile.Read(ref routeEvidenceEpoch) == last.Epoch ? last.Position : null;
+        }
+    }
+
+    internal (string State, bool Foreground, bool Background) NativeActivity()
+    {
+        lock (clientsGate)
+        {
+            var foreground = nativeUse?.Foreground == true || native?.ForegroundActive == true;
+            var state = native is { CurrentUnderGate: true } stream ? stream.ActivityName :
+                unattended is not null ? "idle" : "unknown";
+            return (state, foreground, nativeUse?.Background == true);
+        }
+    }
+
     // Only the native reader consumes these lists. Pin this particular
     // route independently of the compatibility feed's activity snapshots.
     // An unreadable page must not turn a busy foreground or a nonempty
@@ -327,6 +358,7 @@ internal sealed partial class SessionFeed
         internal Guid? SteerInterval;
         internal readonly HashSet<NativeSteer> SteeringInputs = [];
         internal bool Idle, ExplicitIdle;
+        internal string ActivityName = "unknown";
         internal Task? PublishedTerminal; // clientsGate, set only by a root terminal
         internal bool CanSnapshot;
         internal readonly JsonObject Result = result;
@@ -364,6 +396,7 @@ internal sealed partial class SessionFeed
             if (feed.native != this) return;
             if (!failed && work && GuardsClose && HadActiveReader && !UncertainInput &&
                 CurrentUnderGate && UnusedUnderGate && ForegroundActive == false &&
+                (feed.NativeSelection?.FullCatalog != true || Idle) &&
                 (KeyWrites is null || KeyWrites.CanClose(feed.SessionId, Frames)))
                 feed.unattended = new(Link, epoch, LastReadUnderGate);
             _ = RevokeKeysUnderGate();
@@ -490,7 +523,8 @@ internal sealed partial class SessionFeed
                             // As in the host projection, a foreground must
                             // precede idle. A stop reason alone cannot bind
                             // a stale snapshot to a newly submitted prompt.
-                            Idle = activity == "idle" && !transcript.AwaitingQuiet;
+                            ActivityName = transcript.AwaitingQuiet ? "unknown" : activity ?? "unknown";
+                            Idle = ActivityName == "idle";
                             if (!Idle) PublishedTerminal = null;
                             else if (feed.PendingAdapterPrompt is { Insertion.ForwardedForAcceptance: true } pending &&
                                 pending.Route == Link && (ForegroundActive == true ||

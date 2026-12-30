@@ -130,6 +130,7 @@ internal sealed partial class SessionFeed
             replay: transfer.Transcript)
         {
             Partial = transfer.Shared is null, Idle = transfer.Activity == "idle",
+            ActivityName = transfer.Activity ?? "unknown",
             ForegroundActive = transfer.Activity is "running" or "requires_action",
             SteerInterval = transfer.Activity == "running" ? transfer.Interval : null,
             Restriction = Conductor.ReadOnlyOf(transfer.Result["_meta"]) ?? transfer.Restriction,

@@ -50,3 +50,14 @@ for replay boundaries, insertion acknowledgements and disconnects.
 No previous service journal, prompt receipt or ownership grant is
 consulted. An unacknowledged input stays unresolved. Incoming editor
 requests cannot supply peer credentials or select another provider.
+
+## Maintenance
+
+Use the usual `status`, `stop --agent <name>` and `start --agent <name>`
+controls. A stop checks the host inventory as well as local turns and
+questions. A surviving host may still own tabs before the editor has
+reconnected. When no current idle position is available, a stop reports
+the blocked session. Open that tab again to establish a complete read.
+The host checks the position again at the actual close. An explicit
+cancel remains a separate user action. A start releases the maintenance
+hold and lets the next operation launch the adapter.

@@ -241,6 +241,7 @@ internal sealed class ClientConnection
     bool NativeRequestAllowed(JsonRpcRequest request) => request.Method switch
     {
         GorynychProtocol.MethodStatus or GorynychProtocol.MethodRestart or GorynychProtocol.MethodShutdown => true,
+        GorynychProtocol.MethodStop or GorynychProtocol.MethodStart or GorynychProtocol.MethodDoctorStatus => conductor.NativeCatalog,
         AcpMethods.Agent.SessionList or AcpMethods.Agent.SessionNew => IsV2,
         AcpMethods.Agent.SessionResume => IsV2 && (conductor.NativeCatalog || conductor.SelectedNativeRoot(RequireSession(request))),
         AcpMethods.Agent.SessionPrompt or AcpMethods.Agent.SessionClose => IsV2 && NativeAction(RequireSession(request)),

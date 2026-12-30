@@ -1594,9 +1594,16 @@ public sealed partial class Conductor : IAsyncDisposable
                         }
                         if (!agents.TryGetValue(record.Agent, out var host)) continue;
                         var route = host.RouteOf(record.SessionId);
-                        if (route is not { CanClose: true }) continue;
+                        if (route is null) continue;
+                        NativeIngress.Cursor? position = null;
+                        if (NativeCatalog && (!route.CanClose || (position = feed.NativeStopPosition(route)) is null))
+                        {
+                            failed.Add(BlockerOf(record, "the native session has no confirmed idle position"));
+                            continue;
+                        }
+                        if (!route.CanClose) continue;
                         feed.StopIdle();
-                        if (!await CloseInAgentAsync(host, route.Rpc, record.SessionId, CancellationToken.None))
+                        if (!await CloseInAgentAsync(host, route.Rpc, record.SessionId, CancellationToken.None, guardedAt: position))
                             failed.Add(BlockerOf(record, "its close failed; it may still be open in its agent"));
                         else unloaded.Add(record.SessionId);
                     }
@@ -1613,6 +1620,11 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 await Task.Delay(100);
             }
+            // A returning native host can have open roots before the new
+            // service has any catalog entries. Never stop such a host by
+            // treating an empty local store as evidence of idle.
+            if (NativeCatalog && UnverifiedNativeRoutes(names) is { Count: > 0 } remaining)
+                return Refused(remaining, clock.Elapsed, "a native host still owns sessions");
             var hosts = HostRowsOf(names);
             lock (maintenanceGate)
             {
@@ -1755,6 +1767,25 @@ public sealed partial class Conductor : IAsyncDisposable
     }
 
     /// <summary>What the service considers active work for these adapters now.</summary>
+    List<JsonObject> UnverifiedNativeRoutes(IReadOnlyCollection<string> names, bool beforeClose = false)
+    {
+        var blockers = new List<JsonObject>();
+        foreach (var name in names)
+            foreach (var link in agents[name].Links)
+                foreach (var id in agents[name].SessionsOf(link))
+                {
+                    if (beforeClose && store.Get(id) is { Deleted: false } row && row.Agent == name &&
+                        feeds.TryGetValue(id, out var feed) && !feed.Retired && link.CanClose &&
+                        feed.NativeStopPosition(link) is not null) continue;
+                    blockers.Add(new JsonObject
+                    {
+                        ["agent"] = name, ["sessionId"] = id,
+                        ["reasons"] = new JsonArray("the native session has no confirmed idle position"),
+                    });
+                }
+        return blockers;
+    }
+
     List<JsonObject> ActiveBlockers(IReadOnlyCollection<string> names)
     {
         var blockers = new List<JsonObject>();
@@ -1785,6 +1816,8 @@ public sealed partial class Conductor : IAsyncDisposable
             if (reasons.Count == 0) continue;
             blockers.Add(BlockerOf(record, reasons.Distinct(StringComparer.Ordinal).ToArray()));
         }
+        if (NativeCatalog && blockers.Count == 0)
+            blockers.AddRange(UnverifiedNativeRoutes(names, beforeClose: true));
         return blockers;
     }
 
@@ -7670,7 +7703,10 @@ public sealed partial class Conductor : IAsyncDisposable
         if (feed.HasSteeringInFlight) reasons.Add("a steer is on its way");
         if (feed.Adopted is not null) reasons.Add("a turn adopted from a host is running");
         if (feed.Users > 0 && reasons.Count == 0) reasons.Add("an operation is in progress");
-        var state = feed.Activity.Snapshot()["state"]?.GetValue<string>() ?? "idle";
+        var activity = NativeCatalog ? feed.NativeActivity() : default;
+        if (activity.Foreground) reasons.Add("the native agent has a foreground turn");
+        if (activity.Background) reasons.Add("the native agent has background work");
+        var state = NativeCatalog ? activity.State : feed.Activity.Snapshot()["state"]?.GetValue<string>() ?? "idle";
         return new JsonObject
         {
             ["sessionId"] = record.SessionId,
@@ -7679,11 +7715,11 @@ public sealed partial class Conductor : IAsyncDisposable
             ["state"] = state,
             ["open"] = agents.TryGetValue(record.Agent, out var host) && host.IsLive(record.SessionId),
             ["hostId"] = agents.TryGetValue(record.Agent, out var owner) ? owner.RouteOf(record.SessionId)?.HostId : null,
-            ["turnRunning"] = feed.TurnRunning,
+            ["turnRunning"] = feed.TurnRunning || activity.Foreground,
             ["pendingRequests"] = feed.PendingRequests,
             ["users"] = feed.Users,
             ["promptsOnTheirWay"] = feed.PromptsOnTheirWay,
-            ["agentTurn"] = feed.AgentTurnRunning,
+            ["agentTurn"] = feed.AgentTurnRunning || activity.Foreground,
             ["draft"] = record.Draft,
             ["blockers"] = new JsonArray(reasons.Select(r => (JsonNode)r).ToArray()),
         };
