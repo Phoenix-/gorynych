@@ -121,19 +121,20 @@ def check_openings(openings, trace, roots, other_rows=None):
         require([r["pid"] for r in results] == [r["pid"] for r in requests], "wrong process for receipt")
         markers = [i for i, row in enumerate(rows) if row["sessionUpdate"] == "replay_complete"]
         require(len(results) == len(markers) == 4, "incomplete local replay")
-        for i in range(3):
-            end = results[i]["through"]
-            require(markers[i] < end <= markers[i + 1], "replay marker came after the response")
+        # Each replay begins with the original user ID. The restarted
+        # adapter counts its root updates from zero again.
+        starts = [i for i, row in enumerate(rows) if row["sessionUpdate"] == "user_message"
+                  and row["messageId"] == rows[0]["messageId"]]
+        require(len(starts) == 4 and starts[0] == 0, "missing original input at start of replay")
+        for i in range(4):
+            end = results[i]["through"] + (starts[i] if i == 3 else 0)
+            limit = starts[i + 1] if i < 3 else len(rows)
+            require(starts[i] < markers[i] < end <= limit, "reply outside the opening")
             tail = rows[markers[i] + 1:end]
             states = [s for s in tail if s["sessionUpdate"] == "state_update"]
             require(states and states[-1]["state"] == "idle" and states[-1]["background"] == [],
                     "no confirmed idle at the adapter reply")
             require(not transcript(tail) and not tool_events(tail), "work before opening reply")
-
-        # The replacement process starts counting from zero. Late command
-        # updates can straddle the switch in this concatenated file.
-        require(results[3]["through"] <= len(rows) - results[2]["through"],
-                "cold receipt extends past the captured stream")
 
 
 def verify(data):
@@ -180,6 +181,7 @@ def controls(data):
     reject(lambda r: r.pop(), receipts=True)
     reject(lambda r: r[-1].update(pid=r[0]["pid"]), receipts=True)
     reject(truncate_binding, receipts=True)
+    reject(lambda r: r[-1].update(through=1), receipts=True)
     reject(lambda r: r[1].update(error=-32603), receipts=True)
     reject(lambda seeds, *_: seeds.reverse())
     reject(lambda seeds, *_: seeds[0][1][0].update(messageId="wrong"))

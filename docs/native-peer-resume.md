@@ -105,12 +105,35 @@ reader's history at the adapter. It checks the MCP server names, the
 two tool receipts and their reply link, exact user and assistant messages,
 the opening without tools on release and the fresh host after shutdown.
 The observer records the process, root and update count for each adapter
-reply. For the first three openings on that process the checker also
-requires explicit idle with no background at the reply boundary. The
-cold process has its own counter. Sixteen corrupted copies of each
+reply. For each of the four openings the checker also requires explicit
+idle with no background at the reply boundary. The cold process starts
+its count at the original user message. Seventeen corrupted copies of each
 successful trace must fail, including a missing receipt and an early
 reply. No token, server arguments or session catalog is needed for the
 comparison.
+
+## Replaying the four openings
+
+`NativeProcessRecordedPeerOpenings` reads only saved updates, the
+receipt positions and the recipient ID for sorting the shared capture.
+It creates two new local addresses per test. A scripted adapter emits
+the original rows from the first user header up to each adapter reply.
+It skips the live exchange and late notifications between openings.
+The two histories after the exchange come from the saved source. The
+fixture sends no prompts, reuses no credentials and never calls tools.
+It compares IDs and full messages, tool patches, markers and the two
+clients on the replacement host.
+
+Use the capture directories from the three live pairs. Give the
+single-host directory to `GORYNYCH_RECORDED_PEER_PAIR`. For each adapter
+supply its two mixed-pair directories in sender then recipient order.
+
+```powershell
+$env:GORYNYCH_RECORDED_PEER_PAIR = $codexPair
+$env:GORYNYCH_RECORDED_PEER_CODEX = @($codexSender, $codexRecipient) -join [IO.Path]::PathSeparator
+$env:GORYNYCH_RECORDED_PEER_CLAUDE = @($claudeSender, $claudeRecipient) -join [IO.Path]::PathSeparator
+dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedName~NativeProcessRecordedPeerOpenings'
+```
 
 ## Native runs on Windows
 

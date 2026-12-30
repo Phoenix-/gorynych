@@ -78,6 +78,15 @@ internal static partial class NativeProcessAgent
                     return;
                 case "session/resume" when selected is not null:
                     if (parameters["mcpServers"] is JsonArray { Count: > 0 }) await pause("hold-peer");
+                    var opening = Path.Combine(home, "peer-opening.jsonl");
+                    if (File.Exists(opening))
+                    {
+                        // This capture includes its own marker and the live
+                        // status updates before the original adapter reply.
+                        foreach (var line in File.ReadLines(opening)) emit(JsonNode.Parse(line)!.AsObject(), root);
+                        reply([]);
+                        return;
+                    }
                     var headers = new HashSet<string>(StringComparer.Ordinal);
                     foreach (var row in Messages())
                     {
