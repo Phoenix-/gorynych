@@ -52,12 +52,36 @@ internal sealed class NativeSessionPeers(INativePeerOpening opening, string agen
 
 internal sealed partial class SessionFeed
 {
+    internal INativeUserObserver? NativeUserObserver { get; init; }
+
     internal sealed partial class NativeStream
     {
+        internal long UserStops; // clientsGate
         internal NativeSessionPeers? Automatic;
         internal void RevokeAutomatic()
         {
             Interlocked.Exchange(ref Automatic, null)?.Dispose();
+        }
+    }
+
+    // Retaking a busy host cannot rotate MCP. The editor still owns its
+    // turn and can stop it. A later receipt can release only a stop that
+    // preceded that exact user request on the same stream.
+    internal Action? TrackUnpublishedInput(ClientConnection client)
+    {
+        if (NativeUserObserver is not { } observer) return null;
+        lock (clientsGate)
+        {
+            if (native is not { Automatic: null } stream || stream.Link.NativeOwner is not { } owner ||
+                stream.Readers.GetValueOrDefault(client) is not { } reader || !PublishedReader(reader) ||
+                NativeViewerUnderGate || NativeSelection?.CanWrite(SessionId) != true) return null;
+            var stops = stream.UserStops;
+            return () =>
+            {
+                lock (clientsGate)
+                    if (PublishedReader(reader) && stream.UserStops == stops && stream.Automatic is null)
+                        observer.UserInputAccepted(new(owner.Name, SessionId));
+            };
         }
     }
 

@@ -1908,6 +1908,7 @@ public sealed partial class Conductor : IAsyncDisposable
                     NativeHistoryOnly = NativeRuntime || SelectedNativeRoot(id),
                     NativeViewerByDefault = NativeViewerByDefault(id),
                     NativeSelection = options.NativeSelection,
+                    NativeUserObserver = NativeCatalog ? options.NativePeers : null,
                     Activity = new SessionActivity(activityEpoch, snapshot => ActivityChanged(id, snapshot)),
                     LastClientLeft = () => IdleFromNow(id),
                     ReplayClock = options.Time,
@@ -4211,8 +4212,10 @@ public sealed partial class Conductor : IAsyncDisposable
             if (idempotencyKey is not null || client.IsV2Bridge && !NativeRuntime)
                 throw new JsonRpcException(JsonRpcException.InvalidParams, "Native input requires an unkeyed prompt on an allowed connection.");
             var insertion = new SessionFeed.V2Insertion();
+            var accepted = selected.TrackUnpublishedInput(client);
             var turn = SendNativePromptAsync(selected, client, request, insertion, ct);
             await AwaitV2InsertionAsync(client, turn, insertion);
+            accepted?.Invoke();
             await RestoreNativeAfterInputAsync(sessionId);
             return new JsonObject { ["messageId"] = insertion.MessageId };
         }

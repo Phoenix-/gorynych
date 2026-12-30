@@ -15,7 +15,15 @@ internal sealed record NativeCoordinatorOptions(
     internal TimeProvider Time { get; init; } = TimeProvider.System;
 }
 
-internal interface INativeCoordinator : IAsyncDisposable
+// A returning host may have a user and no valid MCP server. Keep this
+// observer separate from permission to publish an opening or send input.
+internal interface INativeUserObserver
+{
+    void UserCancelled(NativePeerAddress key);
+    void UserInputAccepted(NativePeerAddress key);
+}
+
+internal interface INativeCoordinator : INativeUserObserver, IAsyncDisposable
 {
     // One offer per actual upstream new/resume of a user root. Null means
     // proceed without peers. Shared readers reuse the existing opening.
