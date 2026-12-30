@@ -40,8 +40,13 @@ Keep the previous installation and its data available for rollback.
 - [x] [Repeat the busy transition on isolated native writers](native-streaming.md#native-writer-recovery).
   Verify a real Steer on Codex and Claude, loss of the retained opening,
   the accepted answer, new input and full replay on a replacement host.
+- [x] [Reopen after an idle unload](native-streaming.md#reopening-an-unloaded-tab)
+  on the same real adapter process with both test sessions. Compare the
+  full replay after explicit close and the default ten-minute idle timer.
 - [x] [Keep an offline adapter stop](native-pilot.md#keeping-an-adapter-stopped)
   across restarts in a private pilot directory with both scripted adapters.
+  Confirm that a global stop blocks a bridge launch and that releasing
+  one adapter leaves the other stopped.
 - [x] [Rehearse a return to the stored service](native-pilot.md#rehearsing-a-return-to-the-stored-service)
   with two scripted roots. Compare the stopped backup, late native turns
   and old prompt receipts after the restore. A journal-first marker alone

@@ -75,6 +75,18 @@ The test closes the bridge and shuts down the private service before
 running `start --agent` against the same directory. The next explicit
 resume may then start the adapter.
 
+An offline `stop --all` also blocks a pilot bridge from launching a service.
+To test selective recovery, keep the same private pipe and directory
+and run `start --agent` for one adapter while the service is down. Check
+that the other adapter remains stopped. Let the original pilot launcher
+supply its explicit arguments on the next start. The bridge can do this
+for a profile without peer pins. A profile with pins needs the directly
+launched pilot and fresh authorization of the peer connections.
+
+Avoid `start --all` for an offline pilot. That command starts a service
+from the remembered options. The pilot deliberately leaves its selectors
+and peer pins out of that file.
+
 Check `maintenance.json` separately from the native session history when
 planning a switch. A missing, unreadable or malformed file cannot prove
 that a previously stopped adapter is available. Verify the stopped set

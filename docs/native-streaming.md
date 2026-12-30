@@ -458,6 +458,27 @@ dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedNa
 python -B research/probes/windows/native_busy_live.py $evidence --idle $timed --check-guards
 ```
 
+On Windows on 2026-12-30 the earlier Native AOT service (`9e8effe7`)
+rejected Codex's second opening after both an explicit close and a
+600.015-second idle unload. All seven messages were already present.
+The explicit close capture shows the last complete state in update 51,
+before the successful adapter reply. The service had already rejected
+update 44 (`unknown`).
+
+With the opening check in `2bdfd341`, explicit close passed on managed
+and Native AOT. The default unload ran on Native AOT with the same test
+sessions. Times are from the service log, starting at the last disconnect.
+
+| Adapter | Idle until unload | Reopen time | Messages on both reads |
+| --- | ---: | ---: | ---: |
+| Codex ACP | 600.011 s | 0.120 s | 7 |
+| Claude ACP | 600.013 s | 0.292 s | 8 |
+
+Each run kept its adapter process, issued two resumes and one close,
+and matched the original cold replay by ID, role, text and order. The
+readers sent no new input. Each timing describes a single run of the
+isolated service.
+
 ## Read-only comparison with Codex
 
 The [optional comparison](../research/probes/windows/native_stream_check.js)

@@ -21,7 +21,7 @@ public sealed partial class ClientV2FaceTests
         await using var lab = sample.Prepare(name);
         await lab.StartAsync(PilotMode, ct);
         await lab.StopAsync(restart: false);
-        await Manage("stop");
+        await ManageOffline(lab, "stop", name, ct);
         Assert.IsTrue(ManagementState.Read(lab.Data).IsStopped(name));
         foreach (var bridge in new[] { false, true })
         {
@@ -45,7 +45,7 @@ public sealed partial class ClientV2FaceTests
             Assert.IsFalse(File.Exists(Path.Combine(sample.Home, "calls.jsonl")));
         }
 
-        await Manage("start");
+        await ManageOffline(lab, "start", name, ct);
         Assert.IsFalse(ManagementState.Read(lab.Data).IsStopped(name));
         Assert.IsFalse(File.Exists(Path.Combine(sample.Home, "calls.jsonl")));
         await lab.StartAsync(PilotMode, ct);
@@ -56,29 +56,92 @@ public sealed partial class ClientV2FaceTests
             CollectionAssert.AreEqual(new[] { "Amber reply 1" }, PilotAnswers(client, sample.First));
         }
         await lab.StopAsync(restart: false);
+        CheckOnlyMaintenanceResume(lab);
+    }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", "claude-acp")]
+    [DataRow("claude-acp", "codex-acp")]
+    public async Task NativeProcessPilotStopAllPreventsBridgeRelaunch(string name, string other)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        await lab.StartAsync(PilotMode, ct);
+        await lab.StopAsync(restart: false);
+        await ManageOffline(lab, "stop", null, ct);
+        Assert.IsTrue(ManagementState.Read(lab.Data).StoppedAll);
+
+        lab.ExpectBridgeLaunch();
+        using (var blocked = Process.Start(lab.Command("acp", PilotMode))!)
+        {
+            var output = blocked.StandardOutput.ReadToEndAsync(ct);
+            var error = blocked.StandardError.ReadToEndAsync(ct);
+            blocked.StandardInput.Close();
+            await blocked.WaitForExitAsync(ct);
+            Assert.AreEqual(1, blocked.ExitCode, await error);
+            StringAssert.Contains(await error, "stop --all");
+            Assert.AreEqual("", await output);
+        }
+        Assert.IsTrue(ManagementState.Read(lab.Data).StoppedAll);
+        Assert.IsFalse(File.Exists(Path.Combine(sample.Home, "calls.jsonl")));
+
+        // An offline start of one adapter clears only that hold. The next
+        // bridge supplies the private pilot arguments for the new service.
+        await ManageOffline(lab, "start", name, ct);
+        var state = ManagementState.Read(lab.Data);
+        Assert.IsFalse(state.StoppedAll);
+        Assert.IsFalse(state.IsStopped(name));
+        Assert.IsTrue(state.IsStopped(other));
+        await using (var active = await ServicePipe.ConnectAsync(lab.Pipe, TimeSpan.FromMilliseconds(300), ct))
+            Assert.IsNull(active);
+        await using (var client = await lab.ClientAsync(PilotMode, true, ct))
+        {
+            await client.Resume(sample.First, ct);
+            await lab.CheckHostAsync(client, 1, ct);
+            CollectionAssert.AreEqual(new[] { "Amber reply 1" }, PilotAnswers(client, sample.First));
+        }
+        await lab.StopReattachedAsync();
+        Assert.IsTrue(ManagementState.Read(lab.Data).IsStopped(other));
+        CheckOnlyMaintenanceResume(lab);
+    }
+
+    static void CheckOnlyMaintenanceResume(ProcessLab lab)
+    {
         Assert.HasCount(1, lab.Calls("initialize"));
         Assert.HasCount(1, lab.Calls("session/resume"));
         foreach (var method in new[] { "session/new", "session/prompt", GorynychProtocol.MethodSteering, "session/cancel" })
             Assert.IsEmpty(lab.Calls(method), method);
         lab.CheckDisk("same question", PilotText);
+    }
 
-        async Task Manage(string command)
+    static async Task ManageOffline(ProcessLab lab, string command, string? name, CancellationToken ct)
+    {
+        await using (var active = await ServicePipe.ConnectAsync(lab.Pipe, TimeSpan.FromMilliseconds(300), ct))
+            Assert.IsNull(active);
+        var exe = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_EXE") ?? BridgeTests.ServiceExe();
+        var info = new ProcessStartInfo(exe)
         {
-            await using (var active = await ServicePipe.ConnectAsync(lab.Pipe, TimeSpan.FromMilliseconds(300), ct))
-                Assert.IsNull(active);
-            var exe = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_EXE") ?? BridgeTests.ServiceExe();
-            var info = new ProcessStartInfo(exe)
-            {
-                ArgumentList = { command, "--pipe", lab.Pipe, "--data", lab.Data, "--agent", name },
-                UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardOutput = true, RedirectStandardError = true,
-            };
-            info.Environment["GORYNYCH_TEST_REQUIRE_ISOLATION"] = "1";
-            using var cli = Process.Start(info)!;
-            var output = cli.StandardOutput.ReadToEndAsync(ct);
-            var error = cli.StandardError.ReadToEndAsync(ct);
-            await cli.WaitForExitAsync(ct);
-            Assert.AreEqual(0, cli.ExitCode, (await error) + (await output));
+            ArgumentList = { command, "--pipe", lab.Pipe, "--data", lab.Data },
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+        };
+        if (name is null)
+        {
+            Assert.AreEqual("stop", command, "An offline start --all would launch an ordinary service.");
+            info.ArgumentList.Add("--all");
         }
+        else
+        {
+            info.ArgumentList.Add("--agent");
+            info.ArgumentList.Add(name);
+        }
+        info.Environment["GORYNYCH_TEST_REQUIRE_ISOLATION"] = "1";
+        using var cli = Process.Start(info)!;
+        var output = cli.StandardOutput.ReadToEndAsync(ct);
+        var error = cli.StandardError.ReadToEndAsync(ct);
+        await cli.WaitForExitAsync(ct);
+        Assert.AreEqual(0, cli.ExitCode, (await error) + (await output));
     }
 }
