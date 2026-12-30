@@ -11,7 +11,7 @@ Keep the previous installation and its data available for rollback.
   restore the backup to a separate directory and check that both pilot
   turns are visible. Use separate pipes and data directories and allow
   only one active writer per native root.
-- [ ] [Recheck pending mail](native-switch-rehearsal.md#reviewing-a-stopped-copy),
+- [x] [Recheck pending mail](native-switch-rehearsal.md#reviewing-a-stopped-copy),
   unfinished handoffs, report reservations and explicit user and parent
   stops at the switch. Keep held sessions out of automatic wake-up until
   explicitly released. Preserve external replies for collection. Keep
@@ -76,7 +76,7 @@ Keep the previous installation and its data available for rollback.
 - [x] [Exercise the manual handoff](native-cutover.md) with the packaged
   controller, two independent workspaces, a failed editor launch and a
   guarded return on the scripted adapter.
-- [ ] Before assigning writers to the two working Codex roots, quiesce
+- [x] Before assigning writers to the [two working Codex roots](native-cutover.md#first-working-pair), quiesce
   their original clients, verify the current backup and reconcile holds
   and messages. Confirm the right histories in Zed, explicitly authorize
   each peer and verify a linked exchange on their new connections.

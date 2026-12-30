@@ -13,11 +13,11 @@ if __name__ == "__main__" and sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from native_cutover_bridge import load_plan
-from native_cutover_process import (ADAPTER, Coordinator, active_pair, alive, command, identities, isolation,
+from native_cutover_process import (Coordinator, active_pair, alive, command, identities, isolation,
                                     launch, pipe_present, process_key, protect_old, quiet, quiet_pair,
                                     status, wait_down, wait_ready)
 from native_cutover_store import (DB, absolute_directory, digest, eligible, frozen_copy, now, precheck,
-                                  read_json, tree, verify_tree, write_json)
+                                  read_json, verify_return_source, verify_tree, write_json)
 from native_switch_review import require, review
 
 OPTIONS = ("service.json", "service-options.json", "settings.json", "session-defaults.json", "peers.json")
@@ -272,27 +272,60 @@ class Trial:
         self.instance = read_json(self.run / "instance.json")
         self.retire()
 
+    def checked_return(self):
+        """Finish a verified retirement from a controller staged before the Outside log check."""
+        folder = absolute_directory(self.run / "checked-return")
+        proof = read_json(folder / "verification.json")
+        for key, fingerprint in proof["files"].items():
+            require(digest(self.run / key) == fingerprint, "The return package or recorded pilot changed")
+        bridge = read_json(self.run / "bridge.json")
+        require(not alive(bridge["controller"]) and not alive(bridge["coordinator"])
+                and (self.run / "closed").is_file() and (self.run / "retired.json").is_file(),
+                "Use back in the pilot console and let the controller exit first")
+        retired = read_json(self.run / "retired.json")
+        require(retired["owned"][:2] == [bridge["instance"], proof["host"]],
+                "Pilot host changed after the return check was prepared")
+        self.restore()
+
     def restore(self):
         self.protected()
         self.verify()
         require(not pipe_present(self.pilot.pipe), "Pilot still running")
+        retired = diagnostics = None
         if (self.run / "launch-intent.json").exists():
             protect_old(self.pilot)
-            require(not alive(read_json(self.run / "launch-intent.json")["coordinator"])
-                    and not any(alive(key) for key in read_json(self.run / "retired.json")["owned"]),
-                    "A pilot process is still present")
-            require((self.run / "disconnected.json").is_file(), "Missing final coordination check")
+            require((self.run / "closed").is_file() and (self.run / "disconnected.json").is_file()
+                    and (self.run / "retired.json").is_file(), "Missing final coordination or shutdown check")
+            intent = read_json(self.run / "launch-intent.json")
+            retired = read_json(self.run / "retired.json")
+            owned = retired["owned"]
+            require(owned and owned[0] == read_json(self.run / "instance.json")
+                    and not alive(intent["coordinator"]) and not any(alive(key) for key in owned),
+                    "A pilot process is still present or the recorded instance changed")
         if (self.run / "backup.json").is_file():
             index = read_json(self.run / "backup.json")
             verify_tree(self.copy, index)
-            verify_tree(self.old.data, index)
+            if retired is None:
+                verify_tree(self.old.data, index)
+            else:
+                # The single Codex host follows the service in identities(). A missing host
+                # cannot explain an outside log entry. Never infer it from the log itself.
+                host = owned[1][0] if len(owned) > 1 else None
+                diagnostics = verify_return_source(
+                    self.old.data, index, pipe=self.old.pipe, workspaces=self.pair.roots.values(),
+                    host=host, started=intent["started"], stopped=retired["stopped"])
+                if diagnostics["records"]:
+                    print(f"Verified {diagnostics['records']} additional Outside diagnostics for this pilot.")
+                protect_old(self.pilot)
+                require(not any(alive(key) for key in owned), "A pilot process is still present")
         else:
             require(not (self.run / "launch-intent.json").exists(), "Missing offline backup")
         self.protected()
         command([*self.old.command("start"), "--all"], self.env, timeout=120)
         result = status(self.old, self.env)
         original_clear(result)
-        write_json(self.run / "returned.json", dict(returned=now(), process=process_key(result["processId"])))
+        write_json(self.run / "returned.json", dict(returned=now(), process=process_key(result["processId"]),
+                                                      outside=diagnostics))
         self.stopped = False
         print("Previous service is running. Reopen the normal editor and verify the native history before sending.")
 
@@ -319,7 +352,7 @@ def check_positions(trial):
     print(details(trial.coordinator.ask("status")))
 
 
-def retire_and_return(trial):
+def retire_after_disconnect(trial):
     # Closing the coordinator also revokes the editor lease. The editor itself
     # belongs to the user. Never terminate it or guess which Zed process to close.
     deadline = time.monotonic() + 25
@@ -328,6 +361,10 @@ def retire_and_return(trial):
             break
         time.sleep(.25)
     trial.retire()
+
+
+def retire_and_return(trial):
+    retire_after_disconnect(trial)
     print("Pilot stopped. Comparing the complete original and backup before returning...", flush=True)
     trial.restore()
 
@@ -395,7 +432,7 @@ def problem(exc):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["check", "switch", "restore"])
+    parser.add_argument("command", choices=["check", "switch", "restore", "finish"])
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     trial = None
@@ -410,6 +447,8 @@ def main():
                 not os.environ.get("CODEX_SESSION_ID"), "Use a separate local console outside any agent")
         if args.command == "switch":
             operate(trial)
+        elif args.command == "finish":
+            trial.checked_return()
         else:
             if (trial.run / "closed").is_file() and not (trial.run / "retired.json").is_file():
                 trial.finish_retirement()

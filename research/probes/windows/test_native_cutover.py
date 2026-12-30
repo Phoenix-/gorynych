@@ -10,7 +10,7 @@ from native_cutover import editor_settings, original_clear
 from native_cutover_bridge import Openings
 from native_cutover_process import Pair, Endpoint, check_status, quiet, quiet_pair, native_args
 from native_cutover_store import (DB, eligible, online_image, preview, separate, tree, verify_image,
-                                  verify_tree)
+                                  verify_return_source, verify_tree)
 from native_switch_review import snapshot
 
 
@@ -77,6 +77,84 @@ class SafetyTests(unittest.TestCase):
         (self.first / "extra").mkdir()
         with self.assertRaisesRegex(ValueError, "membership"):
             verify_tree(self.first, manifest)
+
+    def outside_case(self):
+        import hashlib
+        from datetime import datetime
+
+        logs = self.directory / "logs"
+        logs.mkdir()
+        original = b"before\r\n"
+        path = logs / "outside-20261230.log"
+        path.write_bytes(original)
+        check = {"scope": "closed copy", "directories": ["first", "logs", "second"],
+                 "files": {"logs/" + path.name: {"sha256": hashlib.sha256(original).hexdigest(),
+                                                  "bytes": len(original)}}}
+        details = dict(pipe="existing-service", workspaces=list(self.pair.roots.values()), host=531,
+                       started=datetime(2026, 12, 30, 23, 0).astimezone().isoformat(),
+                       stopped=datetime(2026, 12, 31, 0, 10).astimezone().isoformat())
+        opening = (f"2026-12-30 23:59:59.000 INF pid 843, pipe existing-service, folder {self.pair.cwd1}: "
+                   "inside Gorynych, no tools (Gorynych.Service.exe 531 is an ancestor; ancestors: "
+                   "codex.exe 611 < node.exe 598 < Gorynych.Service.exe 531)\r\n").encode()
+        close = b"2026-12-31 00:01:00.003 INF pid 843: the host closed stdin\r\n"
+        return path, original, check, details, opening, close
+
+    def test_outside_crosses_midnight_without_changing_the_frozen_manifest(self):
+        path, original, check, details, opening, close = self.outside_case()
+        snapshot = json.dumps(check)
+        path.write_bytes(original + opening)
+        path.with_name("outside-20261231.log").write_bytes(close)
+        verified = verify_return_source(self.directory, check, **details)
+        self.assertEqual(verified["records"], 2)
+        self.assertEqual(len(verified["files"]), 2)
+        self.assertEqual(json.dumps(check), snapshot)
+        with self.assertRaises(ValueError):
+            verify_tree(self.directory, check)
+
+    def test_outside_records_must_match_the_pilot(self):
+        path, original, check, details, opening, close = self.outside_case()
+        self.assertEqual(verify_return_source(self.directory, check, **details)["records"], 0)
+        for label, change in (
+                ("prefix", original.upper() + opening),
+                ("same size", original.upper()),
+                ("truncated", original[:2]),
+                ("partial", original + opening[:-1]),
+                ("wrong host", original + opening.replace(b" 531", b" 529")),
+                ("changed chain", original + opening.replace(b"node.exe", b"other.exe")),
+                ("outside", original + opening.replace(b"inside Gorynych, no tools", b"outside Gorynych")),
+                ("different pipe", original + opening.replace(b"existing-service", b"elsewhere")),
+                ("other folder", original + opening.replace(str(self.first).encode(), b"unknown")),
+                ("wrong day", original + opening.replace(b"12-30", b"12-31")),
+                ("too early", original + opening.replace(b"23:59:", b"22:59:")),
+                ("warning", original + opening.replace(b"INF", b"WRN")),
+                ("extra bytes", original + opening + b"comment\r\n"),
+                ("duplicate", original + opening * 2)):
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                path.write_bytes(change)
+                verify_return_source(self.directory, check, **details)
+        path.write_bytes(original + opening)
+        with self.assertRaises(ValueError):
+            verify_return_source(self.directory, check, **dict(details, host=None))
+        next_day = path.with_name("outside-20261231.log")
+        for changed in (close.replace(b"843", b"844"), close * 2, close.replace(b"00:01:", b"01:01:")):
+            next_day.write_bytes(changed)
+            with self.assertRaises(ValueError):
+                verify_return_source(self.directory, check, **details)
+
+    def test_valid_diagnostics_cannot_mask_other_changes(self):
+        path, original, check, details, opening, _ = self.outside_case()
+        db = self.directory / DB
+        db.write_bytes(original)
+        check["files"][DB] = dict(check["files"]["logs/" + path.name])
+        path.write_bytes(original + opening)
+        self.assertEqual(verify_return_source(self.directory, check, **details)["records"], 1)
+        db.write_bytes(original.upper())
+        with self.assertRaisesRegex(ValueError, "content"):
+            verify_return_source(self.directory, check, **details)
+        db.write_bytes(original)
+        path.with_name("unrelated.log").write_bytes(opening)
+        with self.assertRaisesRegex(ValueError, "membership"):
+            verify_return_source(self.directory, check, **details)
 
     def test_symlinks_are_not_copied(self):
         try:

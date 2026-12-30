@@ -205,6 +205,84 @@ def verify_tree(directory, manifest):
                 "Backup content changed")
 
 
+def verify_return_source(directory, manifest, *, pipe, workspaces, host, started, stopped):
+    """The user's Outside shims can append no-tool diagnostics to the stopped installation.
+
+    Keep the frozen manifest immutable. Validate each original prefix and every additional
+    record before making an in-memory comparison of the whole current directory. This is
+    only for the original directory on return, never for a backup or for admitting writers.
+    """
+    import re
+
+    first = datetime.fromisoformat(started)
+    last = datetime.fromisoformat(stopped)
+    require(first.tzinfo and last.tzinfo and first <= last, "Invalid pilot interval")
+    first = first.replace(microsecond=first.microsecond // 1000 * 1000)
+    expected = manifest["files"]
+    current = dict(expected)
+    names, folders = tree(absolute_directory(directory))
+    require(manifest["scope"] == "closed copy" and folders == manifest["directories"]
+            and set(expected).issubset(names), "Backup membership changed")
+    active = set()
+    rows = 0
+    additions = {}
+    stamp = r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) INF pid ([1-9]\d{0,9})"
+    roots = "|".join(re.escape(str(path)) for path in workspaces)
+    launch = re.compile(
+        rf", pipe {re.escape(pipe)}, folder (?:{roots}): inside Gorynych, no tools "
+        rf"\(Gorynych\.Service\.exe {host} is an ancestor; ancestors: codex\.exe [1-9]\d{{0,9}} "
+        rf"< node\.exe [1-9]\d{{0,9}} < Gorynych\.Service\.exe {host}\)"
+    )
+    for key in names:
+        if not re.fullmatch(r"logs/outside-[0-9]{8}\.log", key):
+            continue
+        path = directory / key
+        before = ordinary(path)
+        old = expected.get(key)
+        prefix_size = old["bytes"] if old else 0
+        if old and before.st_size == prefix_size:
+            continue  # The exact hash is still checked below.
+        require(type(host) is int and host > 0 and before.st_nlink == 1 and before.st_size > prefix_size,
+                "Unexpected outside log change")
+        checksum = hashlib.sha256()
+        with path.open("rb") as file:
+            remaining = prefix_size
+            while remaining:
+                block = file.read(min(remaining, BLOCK))
+                require(block, "Shortened outside log")
+                checksum.update(block)
+                remaining -= len(block)
+            require(old is None or checksum.hexdigest() == old["sha256"], "Changed outside log prefix")
+            if prefix_size:
+                file.seek(max(0, prefix_size - 2))
+                require(file.read(2) == b"\r\n", "Incomplete earlier outside record")
+            while file.tell() < before.st_size:
+                line = file.readline(65536)
+                require(line.endswith(b"\r\n"), "Incomplete outside record")
+                checksum.update(line)
+                text = line[:-2].decode("utf-8")
+                match = re.match(stamp, text, re.ASCII)
+                require(match, "Unrecognized outside record")
+                at = datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S.%f").astimezone()
+                require(first <= at <= last and at.strftime("logs/outside-%Y%m%d.log") == key,
+                        "Outside log date is not in this pilot interval")
+                pid, body = int(match[2]), text[match.end():]
+                if body == ": the host closed stdin":
+                    require(pid in active, "Unmatched outside close")
+                    active.remove(pid)
+                else:
+                    require(pid not in active and launch.fullmatch(body), "Unexpected outside launcher")
+                    active.add(pid)
+                rows += 1
+        require(metadata(before) == metadata(ordinary(path)), "Outside log changed while checking")
+        current[key] = {"bytes": before.st_size, "sha256": checksum.hexdigest()}
+        additions[key] = dict(appended=before.st_size - prefix_size, sha256=checksum.hexdigest())
+    # This second pass also rejects new files, including unrecognized names, late writes
+    # and any replacement of an existing log that kept the exact same length.
+    verify_tree(directory, dict(manifest, files=current))
+    return dict(records=rows, files=additions)
+
+
 def eligible(image, roots, inventory, *, guarded):
     """The cutover stop accounts for one flag. It can never explain a session hold."""
     stops, totals, selected = inventory

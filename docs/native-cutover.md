@@ -106,6 +106,53 @@ were released or recover a guarded stop before any pilot launch.
 It cannot override active clients, missing evidence or a changed
 backup. Do not remove the maintenance marker by hand.
 
+## First working pair
+
+Two existing Codex threads from different workspaces opened in the
+private Zed profile. Both editor clients observed complete root replay
+and successful responses. A single Codex host held both roots. The
+operator verified user Steer. A queued letter woke the other thread,
+which replied into the current turn through Steer. The two delivery
+records had opposite addresses, distinct native input IDs, a matching
+reply link and no uncertain handoff. No additional confirmation message
+was needed. Keep this evidence separate from long-term lifecycle tests
+and any later return to the original installation.
+
+### Diagnostics written while the original service is stopped
+
+The native harness can start its configured `Gorynych.Outside` shim
+even inside Gorynych. The shim detects the service ancestor and exposes
+no tools. Its default log still belongs to the original installation.
+Four startup records were appended there during the first handoff. The
+earlier byte-for-byte comparison would have refused to start the previous
+service after retiring the pilot. The live comparison checked all other
+files and the original log prefix. The return itself was rehearsed on
+isolated copies.
+
+Keep the offline backup and its manifest exact. Before boot the whole
+source must still match. Only after a verified retirement may the
+original contain additional complete `logs/outside-yyyyMMdd.log` records.
+Check the entire original prefix, date, time interval, pipe, workspace,
+Codex and Node ancestry, host PID and no-tools verdict. A close record
+requires a matching startup in this interval. A midnight rollover can
+create the next daily file. Recheck all current sizes and hashes before
+starting the original service. Keep the appended bytes in place and
+record their counts and final file hashes in `returned.json`.
+
+A controller already running the first build cannot adopt this check in
+memory. For that specific handoff, `stage_checked_return(trial)` in
+`native_cutover_setup.py` stages a separate `Return-Checked.cmd` while
+the original pilot host and both readers are present. It pins the
+running host generation, existing plan, backup manifest, controller
+evidence and copied programs. It does not stop or start a service.
+
+For that build only, use `back` first. If the old check reports
+`Backup content changed` or `Backup membership changed`, allow the
+controller to exit and use the separately prepared `Return-Checked.cmd`.
+It requires a completed shutdown, verifies the same host and all other
+return checks and cannot retire a running pilot. A refusal requires
+review. Keep all data and never edit a manifest or truncate a log.
+
 ## What the tests cover
 
 The editor wrapper passes [ACP v2 stdio](https://agentclientprotocol.com/protocol/v2/transports)
@@ -128,13 +175,13 @@ sibling directories, never a desktop window.
 python -B -m unittest discover -s research/probes/windows -p 'test_native_*.py' -v
 ```
 
-On Windows the 25 review and controller tests and seven process cases
+On Windows the 28 review and controller tests and nine process cases
 passed with the previous service from `a04c1a71`, pilot from `c4ef6819`
 and coordinator from `e7750c0e`. The packaged round trip used two
 different workspaces, two prompts and zero cancellations. Both readers
 saw the two new replies after return. A second full read also matched
 the original text and new message IDs. The other cases include an
 altered backup, a prior stop, refusal of an incomplete opening, an
-editor launch failure and the absence of an enable reply. This run
-used a scripted ACP client. The operator still verifies both actual
-threads in Zed during handoff.
+editor launch failure and the absence of an enable reply. Two cases
+covered Outside diagnostics and a separate controller exiting before
+a checked return. These cases used a scripted ACP client.

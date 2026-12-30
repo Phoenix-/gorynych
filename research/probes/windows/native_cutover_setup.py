@@ -8,9 +8,9 @@ import sys
 import uuid
 
 from native_cutover import Trial, options
-from native_cutover_process import Endpoint, Pair, process_key, status
+from native_cutover_process import Endpoint, Pair, alive, host_pids, process_key, status
 from native_cutover_store import (absolute_directory, copy_leaf, digest, now, ordinary,
-                                   precheck, separate, tree, write_json)
+                                   precheck, read_json, separate, tree, write_json)
 from native_switch_review import require
 
 PROGRAMS = ("native_switch_review", "native_cutover_store", "native_cutover_process",
@@ -33,16 +33,45 @@ def stage_package(src, dst):
 
 
 def windows_launcher(action, interpreter, run):
-    require(action in ("check", "switch", "restore") and interpreter.is_absolute()
+    require(action in ("check", "switch", "restore", "finish") and interpreter.is_absolute()
             and not any(k in str(interpreter) for k in ('"', "%", "!", "\n", "\r")), "Unsupported command path")
-    name = {"check": "Check", "switch": "Start-Pilot", "restore": "Return"}[action]
+    name = {"check": "Check", "switch": "Start-Pilot", "restore": "Return", "finish": "Return-Checked"}[action]
+    folder = "checked-return" if action == "finish" else "bin"
     # The user starts this from Explorer after the agent turns exit, outside
     # their process tree. Nothing runs on login or at a scheduled time.
-    line = f'"{interpreter}" -I -B -u "%~dp0bin\\native_cutover.py" {action} "%~dp0."'
+    line = f'"{interpreter}" -I -B -u "%~dp0{folder}\\native_cutover.py" {action} "%~dp0."'
     script = ("@echo off\r\nsetlocal DisableDelayedExpansion\r\ntitle Gorynych 207\r\n"
               + line + "\r\nset result=%errorlevel%\r\npause\r\nexit /b %result%\r\n")
     with (run / (name + ".cmd")).open("xb") as file:
         file.write(script.encode("ascii"))
+
+
+def stage_checked_return(trial):
+    """Add an operator-only return path alongside a live, unmodified first-generation package."""
+    trial.verify()
+    run = trial.run
+    bridge = read_json(run / "bridge.json")
+    trial.instance = read_json(run / "instance.json")
+    require(alive(bridge["controller"]) and alive(bridge["coordinator"])
+            and trial.instance == bridge["instance"] and (run / "enabled").is_file()
+            and not (run / "drain").exists(), "Expected an active pilot generation")
+    current = trial.current()
+    hosts = host_pids(current)
+    require(len(hosts) == 1 and {s["sessionId"] for s in current["sessionDetails"]} == set(trial.pair.roots),
+            "Expected the selected pair on one host")
+    host = process_key(hosts[0])
+    require(host, "Pilot host changed")
+    files = {name: digest(run / name) for name in (
+        "plan.json", "backup.json", "guard.json", "inventory.json", "stop-intent.json",
+        "launch-intent.json", "bridge.json", "instance.json", "enabled", "enable-intent")}
+    folder = run / "checked-return"
+    folder.mkdir()
+    for name in PROGRAMS:
+        module = Path(__file__).with_name(name + ".py")
+        files["checked-return/" + module.name] = stage_file(module, folder / module.name)
+    require(alive(host) and alive(bridge["controller"]), "Pilot changed during staging")
+    write_json(folder / "verification.json", dict(host=host, files=files))
+    windows_launcher("finish", Path(sys.executable), run)
 
 
 def stage(run, previous, old_pid, pair, service, coordinator, entry, zed, *, old_sha, service_sha,

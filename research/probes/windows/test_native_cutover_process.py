@@ -268,6 +268,56 @@ class SwitchTest(unittest.TestCase):
         self.assertFalse(self.calls("session/cancel"))
         verify_tree(trial.copy, read_json(trial.run / "backup.json"))
 
+    def test_return_preserves_outside_diagnostics_from_the_private_host(self):
+        from datetime import datetime
+        trial = self.trial
+        logs = trial.old.data / "logs"
+        logs.mkdir(exist_ok=True)
+        log = logs / datetime.now().strftime("outside-%Y%m%d.log")
+        log.write_bytes(b"earlier diagnostic\r\n")
+        trial.freeze()
+        trial.boot()
+        holder = self.private_editor()
+        for root, cwd in trial.pair.roots.items():
+            holder.resume(root, cwd)
+        trial.attach()
+        trial.enable()
+        pid = identities(trial.current())[1][0]
+
+        def append(message):
+            stamp = datetime.now()
+            path = logs / stamp.strftime("outside-%Y%m%d.log")
+            with path.open("ab") as out:
+                out.write((stamp.isoformat(" ", timespec="milliseconds") + " INF " + message + "\r\n").encode())
+            return path
+
+        tail = append(f"pid 533, pipe {trial.old.pipe}, folder {trial.pair.cwd1}: inside Gorynych, no tools "
+                      f"(Gorynych.Service.exe {pid} is an ancestor; ancestors: codex.exe 521 < node.exe 514 "
+                      f"< Gorynych.Service.exe {pid})")
+        append("pid 533: the host closed stdin")
+        trial.drain()
+        self.assertEqual(holder.tool.wait(timeout=15), 0)
+        self.release(holder)
+        trial.retire()
+        original = tail.read_bytes()
+        manifest = read_json(trial.run / "backup.json")
+        with self.assertRaises(ValueError):
+            verify_tree(trial.old.data, manifest)
+        with tail.open("ab") as out:
+            out.write(b"unexpected\r\n")
+        with self.assertRaises(ValueError):
+            trial.restore()
+        self.assertFalse(pipe_present(trial.old.pipe))
+        self.assertFalse(pipe_present(trial.pilot.pipe))
+        tail.write_bytes(original)  # Only the synthetic fixture is changed.
+        trial.restore()
+        self.assertTrue(pipe_present(trial.old.pipe))
+        self.assertEqual(tail.read_bytes(), original)
+        self.assertEqual((trial.copy / "logs" / log.name).read_bytes(), b"earlier diagnostic\r\n")
+        verify_tree(trial.copy, manifest)
+        self.assertFalse(self.calls("session/prompt"))
+        self.assertFalse(self.calls("session/cancel"))
+
     def test_failed_editor_launch_rolls_back_without_authorizing_mail(self):
         from unittest.mock import patch
         trial = self.trial
@@ -342,6 +392,96 @@ class SwitchTest(unittest.TestCase):
         self.assertIsNone(self.child.poll())
         self.assertFalse(self.calls("session/prompt"))
         self.assertEqual(read_json(marker)["agents"], [ADAPTER])
+
+    def test_checked_return_requires_the_original_controller_to_exit(self):
+        from native_cutover_setup import stage_checked_return
+
+        trial = self.trial
+        logs = trial.old.data / "logs"
+        logs.mkdir(exist_ok=True)
+        trial.freeze()
+        # The isolated service and both subscriptions belong to a real, separate console
+        # substitute. No operator TTY, desktop, real session or installed pipe is used.
+        controller_code = """
+import os, sys
+from pathlib import Path
+assert os.environ["GORYNYCH_TEST_REQUIRE_ISOLATION"] == "1"
+sys.path.insert(0,sys.argv[1])
+from native_cutover import Trial, retire_after_disconnect
+t = Trial(Path(sys.argv[2]), env=os.environ.copy())
+assert t.run.parent == Path(os.environ["GORYNYCH_TEST_NATIVE_FIXTURE"]).parent
+try:
+    t.boot()
+    print('{"step": "open"}', flush=True)
+    if input() == "attach":
+        t.attach()
+        t.enable()
+        print('{"step": "ready"}', flush=True)
+        if input() == "back":
+            t.drain()
+            retire_after_disconnect(t)
+            print('{"step": "retired"}', flush=True)
+            input()
+finally:
+    if t.coordinator:
+        t.coordinator.release()
+"""
+        with subprocess.Popen([sys.executable, "-I", "-B", "-c", controller_code,
+                               str(Path(__file__).resolve().parent), str(trial.run)],
+                              env=self.env, cwd=self.box, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, creationflags=NO_WINDOW) as control:
+            def send(command):
+                control.stdin.write((command + "\n").encode())
+                control.stdin.flush()
+
+            try:
+                self.assertEqual(read_line(control.stdout, 40)["step"], "open")
+                reader = self.private_editor()
+                for root, cwd in trial.pair.roots.items():
+                    reader.resume(root, cwd)
+                send("attach")
+                self.assertEqual(read_line(control.stdout, 45)["step"], "ready")
+                stage_checked_return(trial)
+                self.assertTrue((trial.run / "Return-Checked.cmd").is_file())
+                with self.assertRaisesRegex(ValueError, "let the controller exit"):
+                    trial.checked_return()
+                self.assertFalse(pipe_present(trial.old.pipe))
+                self.assertTrue(pipe_present(trial.pilot.pipe))
+                from datetime import datetime
+                stamp = datetime.now()
+                host = identities(trial.current())[1][0]
+                (logs / stamp.strftime("outside-%Y%m%d.log")).write_bytes(
+                    (stamp.isoformat(" ", timespec="milliseconds") +
+                     f" INF pid 523, pipe {trial.old.pipe}, folder {trial.pair.cwd2}: inside Gorynych, no tools "
+                     f"(Gorynych.Service.exe {host} is an ancestor; ancestors: codex.exe 193 < node.exe 167 "
+                     f"< Gorynych.Service.exe {host})\r\n").encode())
+                send("back")
+                self.assertEqual(read_line(control.stdout, 45)["step"], "retired")
+                self.release(reader)
+                with self.assertRaisesRegex(ValueError, "let the controller exit"):
+                    trial.checked_return()
+                self.assertFalse(pipe_present(trial.old.pipe))
+                send("exit")
+                self.assertEqual(control.wait(timeout=20), 0)
+            except ValueError:
+                if control.poll() is not None:
+                    self.fail(control.stderr.read().decode(errors="replace")[-1200:])
+                raise
+            finally:
+                control.stdin.close()
+        package = trial.run / "checked-return" / "native_cutover_store.py"
+        original = package.read_bytes()
+        package.write_bytes(original + b"\n")
+        with self.assertRaisesRegex(ValueError, "package"):
+            trial.checked_return()
+        self.assertFalse(pipe_present(trial.old.pipe))
+        package.write_bytes(original)
+        self.assertFalse(pipe_present(trial.pilot.pipe))
+        trial.checked_return()
+        self.assertTrue(pipe_present(trial.old.pipe))
+        self.assertEqual(read_json(trial.run / "returned.json")["outside"]["records"], 1)
+        self.assertFalse(self.calls("session/prompt"))
+        self.assertFalse(self.calls("session/cancel"))
 
     def test_manual_staging_uses_the_copied_controller(self):
         packaged = self.stage_copy()
