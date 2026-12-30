@@ -99,7 +99,7 @@ public static class AcpBridge
             var poll = launch is null ? TimeSpan.FromMilliseconds(300) : TimeSpan.Zero;
             if (await ServicePipe.ConnectAsync(pipe, poll, ct) is { } joined) return joined;
             ct.ThrowIfCancellationRequested();
-            if (launch is not null) return await StartAndConnectAsync(pipe, serviceArgs);
+            if (launch is not null) return await StartAndConnectAsync(pipe, serviceArgs, nativePilot: true);
         }
         while (Environment.TickCount64 < deadline);
         throw new TimeoutException("Another pilot bridge did not finish starting the service.");
@@ -415,14 +415,21 @@ public static class AcpBridge
     /// Starts the service, as <see cref="ServiceLaunch.Decide"/> says, and waits for its pipe: with
     /// the logon task when there is one, else as a detached process, but never from an ssh login.
     /// </summary>
-    static async Task<NamedPipeClientStream> StartAndConnectAsync(string pipe, IReadOnlyList<string> serviceArgs)
+    static async Task<NamedPipeClientStream> StartAndConnectAsync(string pipe, IReadOnlyList<string> serviceArgs,
+        bool nativePilot = false)
     {
         const int wait = 20;
         // A management stop-all is explicit: a bridge or a client must not undo it by starting a service.
         var dataDirectory = DataDirectoryOf(serviceArgs);
         if (ManagementState.Read(dataDirectory).StoppedAll)
-            throw new NotStartedException("Gorynych was stopped by `Gorynych.Service stop --all`. " +
-                "Run `Gorynych.Service start --all` (or `start --agent <name>`) to enable it again.");
+        {
+            // A pilot never saves its launch arguments. Starting a service
+            // from remembered options would lose the selected profile.
+            var hint = nativePilot
+                ? "Run `Gorynych.Service start --agent <name> --pipe <pilot-pipe> --data <pilot-directory>` and relaunch the pilot."
+                : "Run `Gorynych.Service start --all` (or `start --agent <name>`) to enable it again.";
+            throw new NotStartedException("Gorynych was stopped by `Gorynych.Service stop --all`. " + hint);
+        }
         var exe = Environment.ProcessPath ?? throw new InvalidOperationException("no process path");
         List<string> args = ["--pipe", pipe, .. serviceArgs];
         ServiceLaunch.Way way;

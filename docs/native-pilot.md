@@ -85,7 +85,9 @@ launched pilot and fresh authorization of the peer connections.
 
 Avoid `start --all` for an offline pilot. That command starts a service
 from the remembered options. The pilot deliberately leaves its selectors
-and peer pins out of that file.
+and peer pins out of that file. A blocked pilot bridge suggests a
+selective release on the original pipe and data directory. The ordinary
+bridge keeps its existing instructions.
 
 Check `maintenance.json` separately from the native session history when
 planning a switch. A missing, unreadable or malformed file cannot prove

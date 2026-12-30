@@ -80,8 +80,13 @@ public sealed partial class ClientV2FaceTests
             var error = blocked.StandardError.ReadToEndAsync(ct);
             blocked.StandardInput.Close();
             await blocked.WaitForExitAsync(ct);
-            Assert.AreEqual(1, blocked.ExitCode, await error);
-            StringAssert.Contains(await error, "stop --all");
+            var hint = await error;
+            Assert.AreEqual(1, blocked.ExitCode, hint);
+            StringAssert.Contains(hint, "stop --all");
+            StringAssert.Contains(hint, "start --agent");
+            StringAssert.Contains(hint, "--pipe");
+            StringAssert.Contains(hint, "--data");
+            Assert.IsFalse(hint.Contains("start --all", StringComparison.Ordinal), hint);
             Assert.AreEqual("", await output);
         }
         Assert.IsTrue(ManagementState.Read(lab.Data).StoppedAll);
