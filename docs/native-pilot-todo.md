@@ -104,6 +104,8 @@ Keep the previous installation and its data available for rollback.
   input and linked Steer in both directions. Check the archive and local
   cards, then repeat after normal logon with the pilot console closed.
   Keep both backups through this check.
+- [x] [Isolate editor commit](native-daily-handoff.md#editor-memory-during-daily-use)
+  from adapter processes and compare retained ANSI buffers using both long topics.
 - [ ] Measure editor private bytes and system commit separately from
   adapter and service memory during a working day with both long threads.
 
