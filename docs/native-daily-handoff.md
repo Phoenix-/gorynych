@@ -1,0 +1,151 @@
+# Moving from the two-tab operator pilot to native sessions
+
+This Windows handoff targets one reviewed installation of the local
+[native session runtime](native-sessions.md). An operator can start it
+after both current agent turns have finished. It preserves the installed
+path, the existing logon task, both provider names, the editor settings
+and the native profiles. Once switched, the normal Zed shortcut and its
+existing `acp --agent` commands are sufficient. Starting the machine or
+opening two editors does not require the pilot console or a second ACP
+reader per conversation.
+
+## Scope of the transition
+
+* Serve the interactive Codex and Claude catalogs. A missing provider,
+  including OMP, refuses initialization. An editor must never reconcile
+  such a failure as a successful empty directory. Other providers,
+  remote rows and the AHP endpoint are outside this first native setup.
+* Keep all native history in its harness. The application stores a small
+  archive overlay, a peer mailbox and explicit stops. It can communicate
+  between published local roots that have the current access. An open
+  directory page does not itself activate a session. See
+  [coordination](native-automatic-coordination.md).
+* Preserve the old service data in full. Seed only the reviewed archive
+  flags and stop markers with [the offline rehearsal](native-archive-rehearsal.md).
+  The previous task graph, receipt keys, old inbox and report obligations
+  remain in the original copy. Never resubmit the operator pilot's mail.
+  A reply to a message from another mailbox can fail.
+* Keep the ACP v2 subagent tree for harness subagents. The separate
+  interactive parent relationship and its authority are deferred.
+  Do not confer parent privileges by importing a matching root ID.
+
+## Preparation
+
+All scripts below are in `research/probes/windows`. Use Python 3.13 or
+newer on Windows and fresh, private absolute output paths. The scripts
+reject overlapping copies and reparse points. They do not install a
+task, modify editor preferences or agent configuration, or enter a
+model prompt. Preserve the private review files outside version control.
+
+1. Publish the exact Service revision for `win-x64` with
+   `-p:PublishAot=true -p:RequireAdapterBundle=true`. Run the SQLite
+   smoke test, process tests and the normal Release suite separately.
+2. Run `native_daily_stage.py` with the installed package, AOT directory,
+   approved Claude adapter build, full commit, executable digest and
+   fresh output. The release slot stays byte-identical. An independent
+   slot carries the approved Claude Steer modules and their dependencies.
+   The new package includes a file-by-file manifest.
+3. Run `native_daily_catalog.py` against that package with the rehearsed
+   seed and a previously verified catalog. Two ordinary ACP bridges
+   share an isolated endpoint. This check issues only initialization
+   and listing requests to the adapters. It checks every page, explicit
+   archive flags and provider scope, progress through empty cursors when present,
+   previous membership, the missing-provider refusal and the automatic
+   coordinator. It writes session ID digests and counts. Keep its temporary
+   data separate from all installation inputs.
+4. Review the current installation, installer manifest, executable,
+   service settings, editor executable and settings and the catalog
+   summary by SHA-256. Supply the individual digests in a private
+   `--reviewed` JSON file using `oldInstall` (the `folder_hash` over
+   `folder_index`), `manifest`, `service`, `oldSettings`, `zed`,
+   `editorSettings`, `report`, and the Windows `machine` name.
+5. The supplied `--pilot-proof` is specific to the old operator whose
+   private coordinator lost one insertion response during compaction.
+   It pins the old plan and return package, the closed mailbox image,
+   the confirmed count, one outstanding message and its parent, the
+   recipient and the complete ACP input envelope digest. Require one
+   exact user-role event in that recipient's native rollout. This is
+   evidence for the operator. Never synthesize an ACK or mutate the
+   source database. Any other unresolved mail needs a separate review.
+6. Run `native_daily_prepare.py` with these two files, `--package`,
+   `--catalog`, a fresh `--name daily-...` and any individually
+   approved `--keep-local <provider> <uppercase SHA-256>` pairs.
+   It snapshots the closed main Zed channel including WAL, verifies
+   both import mirrors and retains only exact missing cards as local
+   entries in the replacement copy. An unexpected removal or archive
+   discrepancy blocks staging. The output under
+   `%LOCALAPPDATA%\GorynychDaily207` contains a separate complete copy
+   of the original program, an editor settings backup, incoming folders,
+   offline tools, the plan and the operator commands. The existing
+   frozen service backup and the private pilot directory remain required.
+
+## Operator steps
+
+Keep the original pilot operator console open through the first checks.
+Do not start a second editor or type new prompts during the switch.
+Use the command files from the same private handoff directory.
+
+1. `Check-Daily.cmd` verifies inputs without draining either agent. A
+   successful file check does not imply the running turns are idle.
+2. Leave both private pilot tabs attached. Wait for both turns,
+   approvals and background work to finish. Run `Start-Daily.cmd`
+   outside the agent tree. The tool checks the live pipe owner and
+   process generations, the connected readers, replay boundaries, every
+   foreground and background state, editor input counters and preserved
+   mailbox. Only type `SWITCH` when prompted. The command then closes
+   admission and checks again.
+3. When instructed, close the private pilot Zed and press Ctrl+C once
+   in the original `pilot>` console. Press Enter in the new launcher.
+   It verifies clean detachment, closes the idle test service and
+   prevents the old bridges from starting another one. It verifies
+   the complete old service tree against the frozen backup, including
+   the constrained Outside diagnostics check. It requires the main
+   editor to be closed before transferring folders.
+4. The old program moves first and the incoming program last. All six
+   same-volume moves check directory identities. No program at the
+   logon path can start between the two data directories. Afterward,
+   two scoped ACP clients open the ordinary endpoint and check a cold
+   launch, the complete catalog and the coordinator without sending
+   prompts. Wait for the confirmation before using the usual Zed
+   shortcut. The receipt is `verified.json`.
+5. Open both previous topics and check a normal input and Steer. Check
+   a linked peer reply with the other agent during real work. Verify a
+   fresh topic, another workspace, archived visibility and restoration,
+   and a later normal logon. These desktop and live-model checks require
+   the new installation to be active.
+
+## Recovery
+
+If a check fails, keep every directory and the diagnostic. Do not retry
+an input whose acceptance is unknown. A decline before admission leaves
+the pilot running. An interrupted admission requires the same idle pair
+or a review of their recorded final state. A failed transfer attempts to
+reverse completed moves before service launch. A fully installed candidate
+with an interrupted startup check can use `Verify.cmd` after closing Zed.
+Neither a failed launch nor an ambiguous delivery automatically starts a
+different writer.
+
+After the pilot is retired, `Return.cmd` verifies the old source and
+its stop marker, checks for active work, clients and unresolved peer
+deliveries and stops only the verified candidate. It can resume after
+partial folder moves. It preserves newer editor changes by keeping the
+new channel when its files have changed after activation. It preserves
+both sets of service data, restores the prior program and data and
+uses the previous checked startup. This restores the original service
+at the normal endpoint. It does not restart the two-tab pilot or merge
+its inbox. Keep the pilot and backup directories until the transition
+has been reviewed.
+
+The offline tests use `python -B -m unittest discover -s research/probes/windows -p "test_native*.py"`.
+The process rehearsal needs its own Windows build directory and synthetic
+fixtures. Set `GORYNYCH_CUTOVER_LAB` to an isolated build tree with
+`ordinary`, `pilot`, `fake` and `coord-e7750c0e` test packages. Set
+`GORYNYCH_TEST_DAILY_AOT` to the new standalone AOT service. The
+`test_native_daily_process.py` cases clone that tree, use fresh pipes
+and two fake providers, and exercise both rollback outcomes. They
+substitute the desktop, logon task check and console confirmation.
+The synthetic pilot has no unresolved mail. The separate offline tests
+exercise incomplete mail and late user input. Even when the replacement
+service is already down, the return path checks a separate copy of the
+coordinator database and WAL. No test uses the installed pipe for stop
+or startup.

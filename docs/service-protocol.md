@@ -2123,6 +2123,16 @@ generates no host turn end. Reconnecting to the same host grants no new
 permission. The default service retains its own receipts and still assumes
 both stores stayed together.
 
+In the opt-in [native sessions mode](native-sessions.md), the bridge selects
+one local ACP v2 provider. The service forwards one catalog page per call,
+including the exact continuation cursor. It reports an explicit
+`_meta["gorynych/archived"]` value and honors the existing archive and
+sessions-changed extensions. The status response includes
+`_meta["gorynych/nativeSessions"]` with archive availability, peer service
+state and counts of openings, queued, in-flight, held, uncertain and
+rejected work. These are diagnostic fields. The host checks a fresh
+position before closing a session for maintenance.
+
 **The end of a turn.** Before it answers a `session/prompt`, the host reports how it ended:
 `_gorynych/turn_ended {sessionId, turn, promptId?, result | error}`, numbered. The conductor marks
 the end of the turn from it, with its number ([The resumable link](#the-resumable-link)), and the

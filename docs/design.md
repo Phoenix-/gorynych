@@ -158,6 +158,10 @@ flowchart LR
   selected existing root. The host checks stream continuity when forwarding.
   [Delegating a prompt key](native-session-keys.md) requires an additional
   test option and the original live opening created by this conductor.
+  [Native sessions](native-sessions.md) make the catalog available to the
+  two local ACP providers using the same streaming and input boundaries.
+  A revocable peer opening can share a published user reader. A failure
+  in coordination leaves the independent editor transport available.
 - **Adapters are ACP agents.** An external one is an executable that speaks ACP over stdio
   (`kimi acp`); an own one (Claude and Codex) is an assembly with an ACP interface over an
   in-memory link, so moving it into its own process means only wrapping it in JSON-RPC.

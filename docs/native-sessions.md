@@ -7,6 +7,10 @@ each provider's ID. Use the standard `acp --agent codex-acp` and
 editor started after the service exited can start it through the existing
 logon task or directly. Only one native bridge claims a cold launch.
 
+Use the [reviewed handoff](native-daily-handoff.md) to prepare an offline
+editor copy, retain the previous installation and verify a local switch.
+Changing the service data while agents are active is unsafe.
+
 ## Standalone transport
 
 A minimal service `settings.json` in a fresh service data directory follows.
