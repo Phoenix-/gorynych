@@ -39,6 +39,7 @@ internal sealed record ServiceOptions
     public bool JournalShadow { get; set; }
     public bool AcpV2 { get; set; } = true;
     public bool NativeSessions { get; set; }
+    public string[]? NativePeerRoots { get; set; }
     public bool NoChannel { get; set; }
     public bool NoPeers { get; set; }
     public bool PeerTurnReplies { get; set; } = true;

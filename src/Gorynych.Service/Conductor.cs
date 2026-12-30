@@ -49,6 +49,8 @@ public sealed class ConductorOptions
     internal string? NativeHistoryRootForTests { get; init; }
     internal NativeDiscovery? NativeSelection { get; init; }
     internal NativeArchiveOverlay? NativeArchive { get; init; }
+    internal INativeCoordinator? NativePeers { get; init; }
+    internal bool NativePeersRequested { get; init; }
     internal bool FollowNativeHistory { get; init; }
     internal bool ReplayNativeWork { get; init; }
     internal string? NativeNewAdapterForTests { get; init; }
@@ -7633,6 +7635,18 @@ public sealed partial class Conductor : IAsyncDisposable
     JsonObject StatusMetadata()
     {
         JsonObject meta = new() { ["gorynych/serviceSettings"] = options.ServiceSettings?.DeepClone() };
+        if (NativeCatalog)
+        {
+            var status = options.NativePeers?.Status();
+            meta["gorynych/nativeSessions"] = new JsonObject
+            {
+                ["archive"] = NativeArchiveAvailable,
+                ["peers"] = status.HasValue ? "on" : options.NativePeersRequested ? "unavailable" : "off",
+                ["openings"] = status?.Openings, ["pending"] = status?.Pending,
+                ["inFlight"] = status?.InFlight, ["uncertain"] = status?.Uncertain,
+                ["held"] = status?.Held, ["rejected"] = status?.Rejected,
+            };
+        }
         if (coordination is not null)
         {
             meta["gorynych/reportRecovery"] = ReportRecoveryStatus();

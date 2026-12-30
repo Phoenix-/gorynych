@@ -108,7 +108,7 @@ internal static class ServiceSettings
             {
                 "--no-peer-turn-replies" => JsonValue.Create(false),
                 "--upstream-acp-v2" when value is null => JsonValue.Create(true),
-                "--upstream-acp-v2" or "--agents" => new JsonArray(value!.Split(',', StringSplitOptions.TrimEntries).Select(x => (JsonNode?)JsonValue.Create(x)).ToArray()),
+                "--upstream-acp-v2" or "--agents" or "--native-peer-roots" => new JsonArray(value!.Split(',', StringSplitOptions.TrimEntries).Select(x => (JsonNode?)JsonValue.Create(x)).ToArray()),
                 "--unload-after" => JsonValue.Create(double.Parse(value!, CultureInfo.InvariantCulture)),
                 "--ahp" when int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var port) => JsonValue.Create(port),
                 _ when value is null => JsonValue.Create(true),
@@ -134,6 +134,7 @@ internal static class ServiceSettings
         return options with
         {
             Agents = flags.TryGetValue("agents", out var names) ? ReadNames((JsonArray)names) : options.Agents,
+            NativePeerRoots = flags.TryGetValue("nativePeerRoots", out var peers) ? ReadNames((JsonArray)peers) : options.NativePeerRoots,
             UpstreamAcpV2 = new HashSet<string>(upstream, StringComparer.Ordinal),
             ExplicitOptions = command.ServiceOptionTokens(),
         };
@@ -159,14 +160,14 @@ internal static class ServiceSettings
     static void ValidateValue(string option, JsonElement value)
     {
         string? argument;
-        if (option is "--agents" or "--upstream-acp-v2" && value.ValueKind == JsonValueKind.Array)
+        if (option is "--agents" or "--upstream-acp-v2" or "--native-peer-roots" && value.ValueKind == JsonValueKind.Array)
         {
             var names = value.EnumerateArray().Select(v => v.ValueKind == JsonValueKind.String ? v.GetString()! : throw new FormatException("expected an array of strings")).ToArray();
             if (names.Length == 0 || names.Any(n => n.Contains(',') || n != n.Trim())) throw new FormatException("expected a non-empty array of adapter names");
             foreach (var name in names) CommandLine.Check(option, name);
             return;
         }
-        if (option == "--agents") throw new FormatException("expected an array of strings");
+        if (option is "--agents" or "--native-peer-roots") throw new FormatException("expected an array of strings");
         if (CommandLine.ServiceFlags.Contains(option))
         {
             if (value.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) throw new FormatException("expected a boolean");

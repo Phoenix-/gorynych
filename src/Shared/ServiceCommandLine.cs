@@ -35,6 +35,7 @@ internal sealed class CommandLine
         new("--journal-shadow", OptionKind.Flag, true, false, "Write a v1 primary journal and a v2 diagnostic copy"),
         new("--acp-v2", OptionKind.Flag, true, false, "Enable ACP v2"),
         new("--native-sessions", OptionKind.Flag, true, true, "Serve the native Codex and Claude ACP v2 catalogs"),
+        new("--native-peer-roots", OptionKind.Value, true, false, "Restrict native peer tools to comma-separated adapter/session IDs"),
         new("--upstream-acp-v2", OptionKind.OptionalList, true, true, "Enable ACP v2 for upstream adapters"),
         new("--console", OptionKind.Flag, false, true, "Also log to console"),
         new("--adapter", OptionKind.Value, false, true, "Adapter to host"),
@@ -101,6 +102,25 @@ internal sealed class CommandLine
                 break;
             case "--ahp":
                 option = new Option<AhpSetting>(name) { CustomParser = r => { var value = Required(r); if (value is not ("on" or "off") && !(int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var port) && port is > 0 and < 65536)) { r.AddError($"Invalid AHP setting: '{value}'"); return default; } return AhpSetting.Parse(value); } };
+                break;
+            case "--native-peer-roots":
+                option = new Option<string[]>(name)
+                {
+                    Arity = ArgumentArity.ExactlyOne,
+                    CustomParser = r =>
+                    {
+                        var roots = Required(r).Split(',', StringSplitOptions.TrimEntries);
+                        foreach (var address in roots)
+                        {
+                            var slash = address.IndexOf('/');
+                            if (slash < 1 || !UpstreamNames.Contains(address[..slash]) ||
+                                address[(slash + 1)..] is not { Length: > 0 and <= 512 } root ||
+                                root.Trim() != root || root.Any(char.IsControl) || root == "*")
+                                r.AddError("Expected adapter/sessionId for each native peer root.");
+                        }
+                        return roots;
+                    },
+                };
                 break;
             case "--agents":
             case "--upstream-acp-v2":

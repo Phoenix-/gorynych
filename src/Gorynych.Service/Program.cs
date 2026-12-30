@@ -170,9 +170,22 @@ catch (Exception e) when (e is InvalidDataException or UsageException)
 // Report an invalid test selection on stderr only. Creating logs before
 // claiming an empty directory would make the next launch refuse it.
 NativeProcessExperiment? experiment;
+NativePeerAddress[]? nativePeerRoots = null;
 try
 {
     experiment = NativeProcessExperiment.Read(line, options);
+    if (options.NativePeerRoots is { } selected)
+    {
+        nativePeerRoots = selected.Select(entry =>
+        {
+            var slash = entry.IndexOf('/');
+            return new NativePeerAddress(entry[..slash], entry[(slash + 1)..]);
+        }).ToArray();
+        if (!options.NativeSessions || nativePeerRoots.Length == 0 ||
+            nativePeerRoots.Distinct().Count() != nativePeerRoots.Length ||
+            nativePeerRoots.Any(address => !NativeRootFlags.Valid(address) || options.Agents?.Contains(address.Agent) != true))
+            throw new UsageException("Select distinct native peer roots of offered adapters with --native-sessions.");
+    }
     if (options.NativeSessions && (experiment is not null || !options.RunHosts || !options.AcpV2 ||
         options.JournalShadow || options.Ahp.Port is not null || options.Agents is not { Length: > 0 } offered ||
         offered.Any(a => a is not ("codex-acp" or "claude-acp") || !options.UpstreamAcpV2.Contains(a))))
@@ -349,6 +362,24 @@ if (options.NativeSessions)
     }
 }
 
+// The coordinator owns its own storage and pipe. An unavailable mailbox
+// must not prevent the use of either native adapter.
+INativeCoordinator? StartNativePeers()
+{
+    if (!options.NativeSessions || options.NoPeers || nativeArchive is null) return null;
+    try
+    {
+        var path = Path.Combine(dataDirectory, "Gorynych-native-coordination");
+        return NativeCoordinator.Start(new(Environment.ProcessPath!, path, nativePeerRoots), nativeArchive);
+    }
+    catch (Exception e) when (e is not OutOfMemoryException)
+    {
+        ServiceLog.Warn($"Native coordination unavailable ({e.GetType().Name}). Session transport remains available.");
+        return null;
+    }
+}
+
+await using var nativePeers = StartNativePeers();
 await using var conductor = new Conductor(new ConductorOptions
 {
     ServiceSettings = settingsSnapshot,
@@ -362,6 +393,8 @@ await using var conductor = new Conductor(new ConductorOptions
     DefaultAgent = experiment?.Adapter ?? options.DefaultAgent,
     NativeRuntime = nativeRuntime,
     NativeArchive = nativeArchive,
+    NativePeers = nativePeers,
+    NativePeersRequested = options.NativeSessions && !options.NoPeers,
     NativeHistoryRootForTests = experiment?.Root,
     NativeSelection = options.NativeSessions
         ? NativeDiscovery.Catalog(options.DefaultAgent ?? options.Agents![0]) : experiment?.Discovery,

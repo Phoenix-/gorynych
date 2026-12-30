@@ -14,7 +14,7 @@ public sealed partial class ClientV2FaceTests
         internal string? SecondAdapterHome { get; private set; }
         internal bool ListOnly { get; init; }
 
-        internal void ConfigureCatalog(string? second = null, bool peers = false)
+        internal void ConfigureCatalog(string? second = null, bool peers = false, string[]? allowed = null)
         {
             DataFolder.Claim(Data);
             SecondAdapterHome = second;
@@ -26,6 +26,8 @@ public sealed partial class ClientV2FaceTests
                 ["upstreamAcpV2"] = true, ["agents"] = new JsonArray(),
                 ["defaultAgent"] = name,
             };
+            if (allowed is not null)
+                settings["nativePeerRoots"] = new JsonArray(allowed.Select(root => (JsonNode)root).ToArray());
             foreach (var adapter in adapters)
             {
                 settings["agents"]!.AsArray().Add(JsonValue.Create(adapter));

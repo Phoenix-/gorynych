@@ -78,3 +78,21 @@ restoring opens a session. The service sends a list change and the
 explicit flag in a session info update to its active readers. Accepted
 input restores the card. A rejected request leaves it archived. Failure
 to save that flag after insertion never changes the receipt.
+
+## Local coordination
+
+With `nativeSessions` enabled, omit `noPeers` to start one local
+coordinator inside the service. Its files live in
+`Gorynych-native-coordination` under the service data directory.
+`noPeers: true` disables the coordinator. An unavailable coordinator
+leaves native sessions usable. The status extension
+`_meta["gorynych/nativeSessions"]` reports archive availability, peer
+startup state and aggregate queue counts. It contains no grants or text.
+
+Use the optional `nativePeerRoots` array for staged adoption. Each
+element names an exact adapter and native ID, e.g.
+`"codex-acp/01example"`. The command-line form is
+`--native-peer-roots codex-acp/01example,claude-acp/02example`.
+An explicit selection excludes new sessions whose IDs are unknown at
+creation. Omit the selection for both providers. This only controls
+peer tools. Editor access to the adapter catalogs is independent.

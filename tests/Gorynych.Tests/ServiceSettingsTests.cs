@@ -41,6 +41,22 @@ public sealed class ServiceSettingsTests
     }
 
     [TestMethod]
+    public void NativePeerSelectionIsExactAndStaysInsideTheService()
+    {
+        var directory = FileIn("""{"nativeSessions":true,"agents":["codex-acp","claude-acp"],"nativePeerRoots":["codex-acp/a","claude-acp/b"]}""");
+        var fromFile = ServiceSettings.Load(directory, CommandLine.Parse([]));
+        CollectionAssert.AreEqual(new[] { "codex-acp/a", "claude-acp/b" }, fromFile.NativePeerRoots);
+        var fromFlag = ServiceSettings.Load(directory, CommandLine.Parse(["--native-peer-roots", "codex-acp/c"]));
+        CollectionAssert.AreEqual(new[] { "codex-acp/c" }, fromFlag.NativePeerRoots);
+        CollectionAssert.DoesNotContain(fromFlag.AdapterArguments("codex-acp"), "--native-peer-roots");
+        foreach (var value in new[] { "[]", "false", "[\"codex-acp/*\"]", "[\"claude/root\"]", "[\"codex-acp/\"]" })
+        {
+            var invalid = FileIn("{\"nativePeerRoots\":" + value + "}");
+            Assert.ThrowsExactly<InvalidDataException>(() => ServiceSettings.Load(invalid, CommandLine.Parse([])));
+        }
+    }
+
+    [TestMethod]
     public void JournalShadowRequiresExplicitOptIn()
     {
         var plain = CommandLine.Parse([]);
@@ -61,7 +77,7 @@ public sealed class ServiceSettingsTests
     [TestMethod]
     public void EveryServiceOptionIsMappedOrExplicitlyExcluded()
     {
-        string[] supported = ["--default-agent", "--agents", "--claude-model", "--unload-after", "--claude-transport", "--claude-channels", "--omp-executable", "--claude-acp-executable", "--codex-acp-executable", "--hosts", "--ahp", "--no-channel", "--no-peers", "--no-peer-turn-replies", "--journal-shadow", "--acp-v2", "--native-sessions", "--upstream-acp-v2"];
+        string[] supported = ["--default-agent", "--agents", "--claude-model", "--unload-after", "--claude-transport", "--claude-channels", "--omp-executable", "--claude-acp-executable", "--codex-acp-executable", "--hosts", "--ahp", "--no-channel", "--no-peers", "--no-peer-turn-replies", "--journal-shadow", "--acp-v2", "--native-sessions", "--native-peer-roots", "--upstream-acp-v2"];
         CollectionAssert.AreEquivalent(supported.Concat(ServiceSettings.Excluded.Where(x => x != "--console")).ToArray(), CommandLine.ServiceValues.Concat(CommandLine.ServiceFlags).ToArray());
         CollectionAssert.AreEquivalent(supported.Where(x => x != "--no-peer-turn-replies").ToArray(), ServiceSettings.Keys.Values.ToArray());
     }
@@ -300,6 +316,7 @@ public sealed class ServiceSettingsTests
                 "--claude-transport" => "headless",
                 "--claude-channels" => "ask",
                 "--hosts" or "--ahp" => "on",
+                "--native-peer-roots" => "codex-acp/selected",
                 _ => "sample",
             };
             Assert.AreEqual(value, CommandLine.Parse([name, value]).Value(name), name);
