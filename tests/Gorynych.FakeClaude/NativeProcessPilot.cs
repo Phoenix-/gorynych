@@ -77,6 +77,7 @@ internal static partial class NativeProcessAgent
                     NewChild("after-child");
                     return;
                 case "session/resume" when selected is not null:
+                    if (parameters["mcpServers"] is JsonArray { Count: > 0 }) await pause("hold-peer");
                     var headers = new HashSet<string>(StringComparer.Ordinal);
                     foreach (var row in Messages())
                     {

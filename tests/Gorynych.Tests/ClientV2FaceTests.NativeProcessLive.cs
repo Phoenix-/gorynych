@@ -32,6 +32,8 @@ public sealed partial class ClientV2FaceTests
                 if (!f.method) return;
                 if (!root && f.method === 'session/new') creating = f.id;
                 const params = root && f.params?.sessionId === root && f.method !== 'session/new' ? f.params : undefined;
+                if (f.method === 'session/resume' && params?.mcpServers?.length)
+                    params.mcpServers = params.mcpServers.map(s => ({name:s.name, type:s.type}));
                 if (params && f.method === 'session/prompt' && f.id != null) pending.add(f.id);
                 if (params && f.method === '_session/steering' && f.id != null) steers.add(f.id);
                 append('calls.jsonl', {pid:adapter.pid, method:f.method, params});

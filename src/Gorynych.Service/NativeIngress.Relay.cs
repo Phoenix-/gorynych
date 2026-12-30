@@ -20,6 +20,7 @@ internal sealed partial class NativeIngress
         internal readonly CancellationToken Owner = owner;
         internal readonly bool Repeat = repeat;
         internal Cursor? Start, End;
+        internal Cursor? Idle { get; init; }
         internal bool Failed, Released;
         internal CancellationTokenRegistration Disconnect;
         internal bool Reading;
@@ -50,17 +51,30 @@ internal sealed partial class NativeIngress
 
     readonly Dictionary<string, Relay> relays = new(StringComparer.Ordinal);
 
-    internal Guid? ReserveRelay(string root, Guid id, CancellationToken owner, bool repeat)
+    internal Guid? ReserveRelay(string root, Guid id, CancellationToken owner, bool repeat, Cursor? idle = null)
     {
         lock (gate)
         {
             if (id == Guid.Empty || owner.IsCancellationRequested || relays.Count >= NativeDiscovery.Limit ||
                 relays.ContainsKey(root) || repeat && !follows.ContainsKey(root)) return null;
-            var relay = new Relay(root, id, owner, repeat);
+            if (idle is { } cursor && (!repeat || cursor.Root != root || !CoversUnderGate(cursor, unchanged: true)))
+                return null;
+            var relay = new Relay(root, id, owner, repeat) { Idle = idle };
             relays.Add(root, relay);
             relay.Disconnect = owner.Register(() => ReleaseRelay(root, owner, relay.Id));
             return owner.IsCancellationRequested ? null : relay.Id;
         }
+    }
+
+    // A repeat seals ordinary writes, including prompts, until the adapter
+    // answers. Only this reserved repeat can use its own idle checkpoint.
+    internal bool AdmitPeerRefresh(Relay relay)
+    {
+        lock (gate)
+            return relay is { Repeat: true, Failed: false, Released: false, Start: not null, End: null, Idle: { } idle } &&
+                !relay.Owner.IsCancellationRequested && relays.GetValueOrDefault(relay.Root) == relay &&
+                follows.GetValueOrDefault(relay.Root)?.Refreshing == relay &&
+                CoversUnderGate(idle, unchanged: true, refreshing: relay);
     }
 
     internal void ReleaseRelay(string root, CancellationToken owner, Guid id)

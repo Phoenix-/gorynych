@@ -207,12 +207,12 @@ internal sealed partial class NativeIngress
         lock (gate) return CoversUnderGate(after, unchanged: true);
     }
 
-    bool CoversUnderGate(Cursor after, bool forInput = false, bool unchanged = false)
+    bool CoversUnderGate(Cursor after, bool forInput = false, bool unchanged = false, Relay? refreshing = null)
     {
         long floor = position - retained.Count;
         if (after.Connection != connection || string.IsNullOrWhiteSpace(after.Root) ||
             after.Position > position || after.Position < floor) return false;
-        if ((forInput || unchanged) && follows.GetValueOrDefault(after.Root)?.Refreshing is not null)
+        if ((forInput || unchanged) && follows.GetValueOrDefault(after.Root)?.Refreshing != refreshing)
             return false;
         if (after.Position == position) return true;
         foreach (var row in retained)

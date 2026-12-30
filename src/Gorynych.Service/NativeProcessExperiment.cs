@@ -12,6 +12,11 @@ internal sealed record NativeProcessExperiment(string Adapter, string? Root, boo
         var mode = line.Value("--native-test-mode");
         var roots = line.Values("--native-test-root").ToArray();
         var writers = line.Values("--native-test-write-root").ToArray();
+        var pins = line.Values("--native-test-peer-pin").ToArray();
+        if (pins.Length != 0 && (mode != "pilot" || line.Command is not null || writers.Length == 0 ||
+            pins.Length > 2 * NativeDiscovery.Limit || pins.Distinct(StringComparer.Ordinal).Count() != pins.Length ||
+            pins.Any(p => p.Length != 64 || p.Any(c => !char.IsAsciiHexDigitUpper(c)))))
+            throw new UsageException("Peer pins require a directly launched pilot with preselected writers and unique SHA-256 values.");
         var root = roots.FirstOrDefault();
         if (mode is null && root is null && writers.Length == 0) return null;
         if (line.Command is not (null or "acp") || !TestIsolation.Allows(line) ||
@@ -27,7 +32,10 @@ internal sealed record NativeProcessExperiment(string Adapter, string? Root, boo
             if (selected.Length > NativeDiscovery.Limit || selected.Any(string.IsNullOrWhiteSpace) ||
                 selected.Distinct(StringComparer.Ordinal).Count() != selected.Length)
                 throw new UsageException($"Select at most {NativeDiscovery.Limit} distinct pilot roots. Each ID must have one access mode.");
-            return new(adapter, null, true, false) { Discovery = new(adapter, roots, writers) };
+            return new(adapter, null, true, false)
+            {
+                Discovery = new(adapter, roots, writers) { Peers = pins.Length == 0 ? null : new(pins) },
+            };
         }
         if (writers.Length != 0) throw new UsageException("--native-test-write-root requires pilot.");
         if (mode == "read-many")

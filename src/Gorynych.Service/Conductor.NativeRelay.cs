@@ -12,7 +12,8 @@ public sealed partial class Conductor
     // each downstream write. Neither the lease nor its position leaves ACP
     // on the private host link.
     async Task<SessionFeed.NativeReader> StreamNativeAsync(ClientConnection client, SessionUse use,
-        AgentHost host, SessionFeed.NativeStream? previous, SessionOpenTiming timing, Func<bool> ready, CancellationToken ct)
+        AgentHost host, SessionFeed.NativeStream? previous, SessionOpenTiming timing, Func<bool> ready, CancellationToken ct,
+        NativePeerApprovals.Offer? peer)
     {
         var feed = use.Feed;
         var root = feed.SessionId;
@@ -21,12 +22,14 @@ public sealed partial class Conductor
         var rpc = on?.Rpc ?? await host.OpenTargetAsync(root, ct, timing);
         try
         {
+            var refresh = previous is null ? null : await feed.PreparePeersAsync(previous, peer, ct);
             if (host.Links.FirstOrDefault(l => l.Rpc == rpc) is not { NativeRead: true } link ||
                 previous is not null && previous.Link != link || !host.CanLoad || !Current() || !ready())
                 throw NativeHistoryUnavailable();
             bool Current() => !client.Rpc.IsClosed && !rpc.IsClosed &&
                 host.ApplyOpenState(root, rpc, () => feed.RouteEvidenceEpoch == epoch && !feed.Retired &&
-                    (previous is null || previous.IsCurrent()));
+                    (previous is null || previous.IsCurrent()) &&
+                    (refresh is null || feed.PeerStillCurrent(previous!, refresh)));
 
             var id = Guid.NewGuid();
             var work = options.ReplayNativeWorkForTests;
@@ -36,11 +39,12 @@ public sealed partial class Conductor
             Task? pages = null;
             try
             {
-                await NativeHostRead.ReserveRelayAsync(link, root, id, previous is not null, ct);
+                await NativeHostRead.ReserveRelayAsync(link, root, id, previous is not null, ct, refresh?.After);
                 if (!Current() || !ready()) throw NativeHistoryUnavailable();
                 var load = new LoadSessionRequest
                 {
-                    SessionId = root, Cwd = use.Record.Cwd, McpServers = [],
+                    SessionId = root, Cwd = use.Record.Cwd,
+                    McpServers = refresh?.Server is { } server ? [server] : [],
                     Meta = new() { [NativeHostRead.Key] = NativeHostRead.RelayOption(id) },
                 };
                 response = SendOpenRequestAsync(host, rpc, AcpMethods.Agent.SessionLoad,
@@ -56,6 +60,12 @@ public sealed partial class Conductor
                     !host.ApplyOpenState(root, rpc, () => feed.RouteEvidenceEpoch == epoch &&
                         (previous is not null || host.MarkLiveFromOpen(root, rpc))))
                     throw NativeHistoryUnavailable();
+                if (refresh is not null)
+                {
+                    if (refresh.Server is null) feed.ClearedPeers(previous!);
+                    else if (transfer.Activity != "idle" || transfer.Restriction is not null ||
+                        ReadOnlyOf(result["_meta"]) is not null) throw NativeHistoryUnavailable();
+                }
                 transfer.Result = result;
             }
             finally

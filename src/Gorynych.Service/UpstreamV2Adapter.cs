@@ -431,20 +431,26 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 // Check on the ordered RPC reader. A late marker must not turn
                 // a successful but incomplete response into a complete opening.
                 bool marked = false;
-                var pending = await upstream.StartRequestWithResultObserverAsync(V2.AcpMethods.Agent.SessionResume,
-                    parameters, reply =>
+                void Receipt(JsonNode? reply)
+                {
+                    marked = replay.IsCompletedSuccessfully;
+                    if (relay is not null)
                     {
-                        marked = replay.IsCompletedSuccessfully;
-                        if (relay is not null)
-                        {
-                            Ingress!.EndRelay(relay, marked,
-                                reply is JsonObject answer ? Conductor.ReadOnlyOf(answer["_meta"]) : null);
-                            marked &= !relay.Failed;
-                            after = relay.End;
-                        }
-                        else if (follow) marked &= after is { } cursor && Ingress!.SealFollowReply(cursor);
-                        if (follow && marked) session.NativeReplayAnswered();
-                    }, ct);
+                        Ingress!.EndRelay(relay, marked,
+                            reply is JsonObject answer ? Conductor.ReadOnlyOf(answer["_meta"]) : null);
+                        marked &= !relay.Failed;
+                        after = relay.End;
+                    }
+                    else if (follow) marked &= after is { } cursor && Ingress!.SealFollowReply(cursor);
+                    if (follow && marked) session.NativeReplayAnswered();
+                }
+                if (relay is not null && parameters["mcpServers"] is JsonArray { Count: > 0 } && relay.Idle is null)
+                    throw Conductor.NativeHistoryUnavailable();
+                var pending = relay?.Idle is not null
+                    ? await upstream.StartForwardRequestAsync(V2.AcpMethods.Agent.SessionResume, parameters,
+                        () => openSessions.ContainsKey(sessionId) && Ingress!.AdmitPeerRefresh(relay), ct, Receipt)
+                    : await upstream.StartRequestWithResultObserverAsync(V2.AcpMethods.Agent.SessionResume,
+                        parameters, Receipt, ct);
                 result = await pending;
                 if (!marked || result is not JsonObject)
                     throw new JsonRpcException(JsonRpcException.InternalError, "Incomplete native replay response.");

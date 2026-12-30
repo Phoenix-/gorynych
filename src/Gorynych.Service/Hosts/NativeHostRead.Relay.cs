@@ -10,11 +10,13 @@ internal static partial class NativeHostRead
 
     internal static JsonObject RelayOption(Guid id) => new() { ["relay"] = id.ToString("D") };
 
-    internal static async Task ReserveRelayAsync(HostLink link, string root, Guid id, bool repeat, CancellationToken ct)
+    internal static async Task ReserveRelayAsync(HostLink link, string root, Guid id, bool repeat, CancellationToken ct,
+        NativeIngress.Cursor? idle = null)
     {
         var request = RelayOption(id);
         request["root"] = root;
         request["beginRelay"] = repeat;
+        if (idle is { } cursor) request["idle"] = PromptCursor(cursor);
         var reply = await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostState, Envelope(request), ct);
         if (RelayId(reply?["_meta"]?[Key]) != id) throw Conductor.NativeHistoryUnavailable();
     }
@@ -57,9 +59,17 @@ internal static partial class NativeHostRead
     internal static async Task<JsonObject> RelayControlAsync(NativeIngress ingress, CancellationToken lost,
         string root, JsonObject request, bool live)
     {
+        NativeIngress.Cursor? idle = null;
+        if (request.Remove("idle", out var value))
+        {
+            if (InputCursor(value, root) is not { } cursor ||
+                request["beginRelay"] is not JsonValue begin || !begin.TryGetValue<bool>(out var again) || !again)
+                return new();
+            idle = cursor;
+        }
         if (request.Count != 3 || Id(request["relay"]) is not { } id) return new();
         if (request["beginRelay"] is JsonValue start && start.TryGetValue<bool>(out var repeat))
-            return (!repeat || live) && ingress.ReserveRelay(root, id, lost, repeat) == id
+            return (!repeat || live) && ingress.ReserveRelay(root, id, lost, repeat, idle) == id
                 ? Envelope(RelayOption(id)) : new();
         if (request["release"] is JsonValue done && done.TryGetValue<bool>(out var release) && release)
         {

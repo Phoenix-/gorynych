@@ -15,6 +15,7 @@ internal sealed partial class NativeDiscovery(string adapter, IReadOnlyList<stri
     internal const int Limit = 8;
     internal string Adapter => adapter;
     internal bool Pilot => writers is not null;
+    internal NativePeerApprovals? Peers { get; init; }
     internal IReadOnlyList<string> Viewers => viewers;
     internal IReadOnlyList<string> Writers => writers ?? [];
     volatile string[] roots = [.. viewers, .. writers ?? []];

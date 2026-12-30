@@ -304,21 +304,10 @@ python -B research/probes/windows/native_steer_trace.py $user --check-guards
 python -B research/probes/windows/native_steer_trace.py $sender $recipient --check-guards
 ```
 
-This checks the two adapters on newly established connections. The
-existing-root test uses an explicit supervisor and scripted adapters.
-It does not install a peer server into an existing native conversation,
-reconnect an old tool lease or transfer authority from another profile.
-
-For an existing conversation, opening history again can change its
-tools. The pilot sends an empty `mcpServers` list on a fresh resume
-(`Conductor.NativeRelay.cs`). In Claude ACP `276c49c`, resuming the
-active session calls `setMcpServers` with the new list. Codex ACP
-`8128d32` treats an old or new nonempty list as a refresh, even when
-the entries are identical. It refuses that refresh during a turn,
-an outstanding subagent operation or another pending open. Before
-testing peer tools on an existing conversation, bind them to an
-explicitly approved session and connection, and exercise renewal
-and detachment while idle. Reading history does not grant that access.
+These live checks created both roots with their peer servers. Existing
+sessions need a separate check. See [attaching peer tools](native-peer-resume.md)
+for the isolated pilot, including the distinction between an observer
+replaying the conversation and a supervisor explicitly enabling tools.
 
 ## Replaying the live captures offline
 

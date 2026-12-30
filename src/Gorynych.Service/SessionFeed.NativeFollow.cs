@@ -103,6 +103,7 @@ internal sealed partial class SessionFeed
             return Task.CompletedTask;
         // A disconnect does not finish a turn, answer a permission request
         // or stop background work. Another reader may join this same pump.
+        if (stream.PeerOwner == reader) stream.DropPeerUnderGate();
         reader.CaughtUp?.TrySetResult();
         var drain = reader.Active ? reader.Finished.Task : Task.CompletedTask;
         // A pending replay, question or background job may retain this stream.
@@ -366,6 +367,7 @@ internal sealed partial class SessionFeed
                 (KeyWrites is null || KeyWrites.CanClose(feed.SessionId, Frames)))
                 feed.unattended = new(Link, epoch, LastReadUnderGate);
             _ = RevokeKeysUnderGate();
+            if (PeerOwner is not null) DropPeerUnderGate(disconnect: true);
             feed.native = null;
             _ = lifetime.CancelAsync();
             SignalUnderGate();
@@ -466,6 +468,7 @@ internal sealed partial class SessionFeed
                         GuardsInput = tail && guarded;
                         GuardsClose = tail && guardedClose;
                         Restriction = restriction;
+                        if (restriction is not null && PeerOwner is not null) DropPeerUnderGate(disconnect: true);
                         if (rows.Count == 0 && !(initial && replay is not null))
                         {
                             if (tail && SteeringInputs.Count > 0) SignalUnderGate();
@@ -632,7 +635,8 @@ internal sealed partial class SessionFeed
                     feed.DetachNativeUnderGate(Client);
         }
 
-        internal async Task<JsonObject> ReplayAsync(Action<Func<Task>> afterAnswer, CancellationToken ct)
+        internal async Task<JsonObject> ReplayAsync(Action<Func<Task>> afterAnswer, CancellationToken ct,
+            NativePeerApprovals.Offer? peer = null)
         {
             try
             {
@@ -661,6 +665,7 @@ internal sealed partial class SessionFeed
                 ct.ThrowIfCancellationRequested();
                 if (!Current()) throw Conductor.NativeHistoryUnavailable();
                 var result = (Result ?? stream.Result).DeepClone().AsObject();
+                if (peer is not null) feed.EnrollPeer(stream, this, peer);
                 afterAnswer(ActivateAsync);
                 return result;
             }

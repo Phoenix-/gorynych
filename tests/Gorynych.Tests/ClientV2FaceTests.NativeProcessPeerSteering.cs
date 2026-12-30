@@ -85,7 +85,18 @@ public sealed partial class ClientV2FaceTests
     [DataRow("claude-acp", true, false)]
     [DataRow("codex-acp", true, true)]
     [DataRow("claude-acp", true, true)]
-    public async Task NativeProcessPeersSteerTwoExistingRoots(string name, bool replyBySteer, bool paged)
+    public Task NativeProcessPeersSteerTwoExistingRoots(string name, bool replyBySteer, bool paged) =>
+        TwoExistingAsync(name, replyBySteer, paged, false);
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", false, false)]
+    [DataRow("claude-acp", false, false)]
+    [DataRow("codex-acp", true, true)]
+    [DataRow("claude-acp", true, true)]
+    public Task NativeProcessPilotPeersSteerTwoBoundRoots(string name, bool replyBySteer, bool paged) =>
+        TwoExistingAsync(name, replyBySteer, paged, true);
+
+    static async Task TwoExistingAsync(string name, bool replyBySteer, bool paged, bool bind)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var ct = limit.Token;
@@ -106,6 +117,9 @@ public sealed partial class ClientV2FaceTests
         var waiting = Path.Combine(sample.Home, "await-cancel");
         File.WriteAllText(Path.Combine(sample.Home, "steering"), name == "codex-acp" ? "chunk" : "ack-first");
         File.WriteAllText(waiting, sample.Second);
+        var firstOffer = new NativePeerCoordinator.Offer(ToolPipe());
+        var secondOffer = new NativePeerCoordinator.Offer(firstOffer.Pipe);
+        if (bind) lab.PeerPins = [firstOffer.Pin(name, sample.First), secondOffer.Pin(name, sample.Second)];
         await lab.StartAsync(PilotMode, ct);
         NativeMailRoute route, back;
         string letter, reply;
@@ -114,8 +128,8 @@ public sealed partial class ClientV2FaceTests
         await using (var right = await lab.ClientAsync(PilotMode, false, ct))
         await using (var editor = await lab.ClientAsync(PilotMode, true, ct))
         {
-            var a = new NativePeerCoordinator.Creator(name, lab.Pipe, left.Rpc);
-            var b = new NativePeerCoordinator.Creator(name, lab.Pipe, right.Rpc);
+            var a = new NativePeerCoordinator.Creator(name, lab.Pipe, left.Rpc, bind ? firstOffer : null);
+            var b = new NativePeerCoordinator.Creator(name, lab.Pipe, right.Rpc, bind ? secondOffer : null);
             await using var coordinator = new NativePeerCoordinator(a, b, box, reports)
             {
                 BeforeReceiptForTests = method => method switch
@@ -125,10 +139,18 @@ public sealed partial class ClientV2FaceTests
                     _ => false,
                 },
             };
+            if (bind)
+            {
+                await editor.Resume(sample.Second, ct);
+                await editor.Resume(sample.First, ct);
+            }
             await a.ResumeAsync(sample.First, ct);
             await b.ResumeAsync(sample.Second, ct);
-            await editor.Resume(sample.Second, ct);
-            await editor.Resume(sample.First, ct);
+            if (!bind)
+            {
+                await editor.Resume(sample.Second, ct);
+                await editor.Resume(sample.First, ct);
+            }
             route = new NativeMailRoute(a.Address!, b.Address!);
             back = new NativeMailRoute(b.Address!, a.Address!);
             await using var outgoing = new IsolatedTools(coordinator, a);
@@ -202,6 +224,7 @@ public sealed partial class ClientV2FaceTests
         await lab.StopAsync(restart: false);
         box = new MailboxStore(db);
         lab.PilotWriters = [];
+        lab.PeerPins = [];
         lab.PilotViewers = [sample.First, sample.Second];
         await lab.StartAsync(PilotMode, ct);
         await using (var reader = await lab.ClientAsync(PilotMode, true, ct))
@@ -217,9 +240,13 @@ public sealed partial class ClientV2FaceTests
         Assert.HasCount(2, lab.Calls("session/prompt"));
         // Two initial, two editor refetches, two idle observers and
         // two cold reads. No extra resume while either turn is active.
-        Assert.HasCount(paged ? 8 : 4, lab.Calls("session/resume"));
+        Assert.HasCount(paged ? 8 : bind ? 6 : 4, lab.Calls("session/resume"));
+        if (bind)
+            foreach (var (root, offer) in new[] { (sample.First, firstOffer), (sample.Second, secondOffer) })
+                CollectionAssert.AreEqual(paged ? new[] { "", offer.Server, offer.Server, "" } :
+                    new[] { "", offer.Server, "" }, OpenServers(lab, root));
         Assert.IsEmpty(lab.Calls("session/cancel"));
-        lab.CheckDisk(body, answer, letter, reply);
+        lab.CheckDisk(body, answer, letter, reply, firstOffer.Token, secondOffer.Token);
 
         async Task<NativeMailboxOpening?> Watch(NativeMailRoute target) => !paged ? null :
             await NativeMailboxOpening.OpenAsync(box, target, target.Target.Machine, lab.Pipe, ct, steer: true, followNext: true);
