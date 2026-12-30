@@ -315,6 +315,11 @@ internal sealed class ClientConnection
             }
             return IsV2 ? InitializeV2() : AcpJson.ToNode(Initialize());
         }
+        // The native catalog exposes no client MCP transports. Reject
+        // unsupported offers before opening a host or resolving the root.
+        if (IsV2 && conductor.NativeCatalog && request.Method is (AcpMethods.Agent.SessionNew or AcpMethods.Agent.SessionResume) &&
+            request.Params is JsonObject setup && setup["mcpServers"] is not (null or JsonArray { Count: 0 }))
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "This agent does not accept client MCP servers.");
         if (conductor.NativePilot && IsV2 && request.Method == AcpMethods.Agent.SessionResume)
             await conductor.AwaitPilotHostAsync(RequireSession(request), ct);
         if (conductor.NativeRuntime && !NativeRequestAllowed(request)) throw Conductor.NativeHistoryUnavailable();

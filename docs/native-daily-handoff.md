@@ -136,12 +136,19 @@ at the normal endpoint. It does not restart the two-tab pilot or merge
 its inbox. Keep the pilot and backup directories until the transition
 has been reviewed.
 
-The offline tests use `python -B -m unittest discover -s research/probes/windows -p "test_native*.py"`.
-The process rehearsal needs its own Windows build directory and synthetic
-fixtures. Set `GORYNYCH_CUTOVER_LAB` to an isolated build tree with
-`ordinary`, `pilot`, `fake` and `coord-e7750c0e` test packages. Set
-`GORYNYCH_TEST_DAILY_AOT` to the new standalone AOT service. The
-`test_native_daily_process.py` cases clone that tree, use fresh pipes
+Run each group in a fresh shell. Start without any lab variables.
+
+* Offline tests use `python -B -m unittest discover -s research/probes/windows -p "test_native*.py"`.
+* For the original cutover use only `GORYNYCH_CUTOVER_LAB`, pointing
+  to an isolated Windows build tree with `ordinary`, `pilot`, `fake` and
+  `coord-e7750c0e` test packages. Run the same command with the pattern
+  `test_native_cutover_process.py`. The original operator's preflight
+  rejects any `GORYNYCH_TEST_*` environment variable.
+* For the daily rehearsal set `GORYNYCH_CUTOVER_LAB` to the same build
+  tree and `GORYNYCH_TEST_DAILY_AOT` to the new standalone AOT service.
+  Use the pattern `test_native_daily*.py`.
+
+The `test_native_daily_process.py` cases clone that tree, use fresh pipes
 and two fake providers, and exercise both rollback outcomes. They
 substitute the desktop, logon task check and console confirmation.
 

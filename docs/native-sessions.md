@@ -55,6 +55,13 @@ No previous service journal, prompt receipt or ownership grant is
 consulted. An unacknowledged input stays unresolved. Incoming editor
 requests cannot supply peer credentials or select another provider.
 
+The native [v2 session capabilities](https://agentclientprotocol.com/protocol/v2/initialization)
+omit client MCP transports and deletion. An editor can still use the
+[archive](#archive) extension. Following [session setup](https://agentclientprotocol.com/protocol/v2/session-setup),
+the service rejects a nonempty client `mcpServers` with `-32602` before
+starting a host or looking up the session. The service supplies its
+own private tool descriptor independently.
+
 ## Maintenance
 
 Use the usual `status`, `stop --agent <name>` and `start --agent <name>`
@@ -65,6 +72,12 @@ the blocked session. Open that tab again to establish a complete read.
 The host checks the position again at the actual close. An explicit
 cancel remains a separate user action. A start releases the maintenance
 hold and lets the next operation launch the adapter.
+
+A reader can see a terminal state before the service receives the host's
+internal prompt result. If the terminal follows foreground activity for
+that same pending prompt, closing a tab waits for the result without
+an extra cancel. An idle page left over from an earlier turn cannot
+suppress cancellation of a newly acknowledged prompt.
 
 ## Archive
 

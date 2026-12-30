@@ -232,6 +232,8 @@ public sealed partial class ClientV2FaceTests
                 Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.CapPromptReceipt]);
                 if (mode == CatalogMode)
                 {
+                    Assert.IsNull(response?["capabilities"]?["session"]?["mcp"]);
+                    Assert.IsNull(response?["capabilities"]?["session"]?["delete"]);
                     bool? expected = expectCatalogArchive ? true : null;
                     Assert.AreEqual(expected, (bool?)response?["_meta"]?[GorynychProtocol.MetaArchive]);
                     Assert.AreEqual(expected, (bool?)response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaArchive]);

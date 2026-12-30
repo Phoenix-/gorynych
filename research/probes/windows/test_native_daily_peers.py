@@ -24,7 +24,9 @@ class AutomaticPair(FixtureTools):
             editor = old.Editor([*self.target.command("acp"), "--agent", "codex-acp"], self.stand.box, self.env)
             self.stand.editors.append(editor)
             stack.callback(self.stand.release, editor)
-            editor.initialize()
+            session = editor.initialize()["capabilities"]["session"]
+            self.case.assertIsNone(session.get("mcp"))
+            self.case.assertIsNone(session.get("delete"))
             editor.resume(root, cwd)
             self.editors[root] = editor
             history = editor.transcript(root, before_marker=True)

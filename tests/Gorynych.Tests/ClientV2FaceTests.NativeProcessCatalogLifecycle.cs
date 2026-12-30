@@ -107,9 +107,14 @@ public sealed partial class ClientV2FaceTests
                         ["cwd"] = lab.Workspace, ["mcpServers"] = new JsonArray(server.DeepClone()),
                     };
                     if (method == "session/resume") request["sessionId"] = sample.Outside;
-                    await Assert.ThrowsExactlyAsync<JsonRpcException>(() => reader.Rpc.SendRequestAsync(method, request, ct));
+                    var rejection = await Assert.ThrowsExactlyAsync<JsonRpcException>(
+                        () => reader.Rpc.SendRequestAsync(method, request, ct));
+                    Assert.AreEqual(JsonRpcException.InvalidParams, rejection.Code);
                 }
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => reader.Rpc.SendRequestAsync(
+                    "session/delete", new JsonObject { ["sessionId"] = sample.First }, ct));
             }
+            Assert.IsEmpty(lab.Calls("session/delete"));
             await PeerStatus(user, 1, ct);
             Assert.HasCount(1, lab.Calls("session/new"));
             Assert.HasCount(2, lab.Calls("session/resume"));
