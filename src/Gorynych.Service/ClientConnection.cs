@@ -242,6 +242,7 @@ internal sealed class ClientConnection
     {
         GorynychProtocol.MethodStatus or GorynychProtocol.MethodRestart or GorynychProtocol.MethodShutdown => true,
         GorynychProtocol.MethodStop or GorynychProtocol.MethodStart or GorynychProtocol.MethodDoctorStatus => conductor.NativeCatalog,
+        GorynychProtocol.MethodArchive => IsV2 && conductor.NativeArchiveAvailable,
         AcpMethods.Agent.SessionList or AcpMethods.Agent.SessionNew => IsV2,
         AcpMethods.Agent.SessionResume => IsV2 && (conductor.NativeCatalog || conductor.SelectedNativeRoot(RequireSession(request))),
         AcpMethods.Agent.SessionPrompt or AcpMethods.Agent.SessionClose => IsV2 && NativeAction(RequireSession(request)),
@@ -426,7 +427,8 @@ internal sealed class ClientConnection
             case GorynychProtocol.MethodSpawn:
                 return await conductor.SpawnAsync(request, ct);
             case GorynychProtocol.MethodArchive:
-                return await conductor.ArchiveAsync(request, ct);
+                return conductor.NativeCatalog ? await conductor.ArchiveNativeAsync(this, request, ct)
+                    : await conductor.ArchiveAsync(request, ct);
             case GorynychProtocol.MethodRead:
                 return await conductor.ReadMethodAsync(request, ct, timing!, TakesSubagents);
             case GorynychProtocol.MethodMcpMessage:
@@ -656,7 +658,12 @@ internal sealed class ClientConnection
                 if (NativeSteeringIds) legacy["_meta"]![GorynychProtocol.MetaSteeringMessageId] = true;
             }
             else legacy["_meta"]?.AsObject().Remove(GorynychProtocol.MetaSteering);
-            legacy["_meta"]?.AsObject().Remove(GorynychProtocol.MetaArchive);
+            if (conductor.NativeArchiveAvailable)
+            {
+                extensions[GorynychProtocol.MetaArchive] = true;
+                extensions[GorynychProtocol.MetaSessionsChanged] = true;
+            }
+            else legacy["_meta"]?.AsObject().Remove(GorynychProtocol.MetaArchive);
         }
         else
         {

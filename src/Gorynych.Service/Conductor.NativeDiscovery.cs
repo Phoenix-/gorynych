@@ -183,7 +183,7 @@ public sealed partial class Conductor
     // page. In particular an empty filtered page can have a next cursor,
     // and "" is a valid opaque cursor. Listing never registers ownership.
     async Task<ListSessionsResponse> ListNativePageAsync(NativeDiscovery selection, ListSessionsRequest request,
-        string? scope, CancellationToken ct)
+        string? scope, bool includeArchived, CancellationToken ct)
     {
         var name = scope ?? selection.Adapter;
         if (!selection.FullCatalog && name != selection.Adapter || !agents.TryGetValue(name, out var host))
@@ -201,6 +201,7 @@ public sealed partial class Conductor
         {
             var page = await NativePageAsync(host, rpc, selection, request.Cwd, request.Cursor, ct);
             selection.Remember(rpc, request, page);
+            ProjectNativeArchive(name, page, includeArchived);
             return page;
         }
         finally { search?.Release(); }

@@ -230,7 +230,13 @@ public sealed partial class ClientV2FaceTests
                     return reader;
                 }
                 Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.CapPromptReceipt]);
-                Assert.IsNull(response?["_meta"]?[GorynychProtocol.MetaArchive]);
+                if (mode == CatalogMode)
+                {
+                    Assert.AreEqual(true, (bool?)response?["_meta"]?[GorynychProtocol.MetaArchive]);
+                    Assert.AreEqual(true, (bool?)response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaArchive]);
+                    Assert.AreEqual(true, (bool?)response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaSessionsChanged]);
+                }
+                else Assert.IsNull(response?["_meta"]?[GorynychProtocol.MetaArchive]);
                 if (mode is PilotMode or CatalogMode || mode == "new" && steeringIds && !bridge)
                 {
                     Assert.AreEqual(true, (bool?)response?["_meta"]?[GorynychProtocol.MetaSteering]?["supported"]);
@@ -243,7 +249,7 @@ public sealed partial class ClientV2FaceTests
                     Assert.IsNull(response?["_meta"]?[SteeringId]);
                     Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaSteeringEcho]);
                 }
-                Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaArchive]);
+                if (mode != CatalogMode) Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaArchive]);
                 return reader;
             }
             catch { await reader.DisposeAsync(); throw; }

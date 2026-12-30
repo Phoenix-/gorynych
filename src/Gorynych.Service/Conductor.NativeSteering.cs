@@ -91,6 +91,7 @@ public sealed partial class Conductor
                 !host.OnCurrentRoute(root, link.Rpc, route => route == link && feed.ActiveNativeReader(client) == sender, false))
                 throw new IOException("Missing native steering receipt or insertion in this turn.");
 
+            await RestoreNativeAfterInputAsync(root);
             var result = AcpSteering.Result(AcpSteering.Injected);
             if (returnId) result["_meta"] = new JsonObject { [GorynychProtocol.MetaSteeringMessageId] = id };
             return result;

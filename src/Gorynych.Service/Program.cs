@@ -337,6 +337,18 @@ if (hosted)
     ServiceLog.Info($"service: the adapters run in hosts, which a restart leaves running (pipe {Gorynych.Service.Hosts.HostNames.Pipe(pipeName)})");
 }
 
+NativeArchiveOverlay? nativeArchive = null;
+if (options.NativeSessions)
+{
+    try { nativeArchive = new NativeArchiveOverlay(Path.Combine(dataDirectory, "native-archive")); }
+    catch (Exception e) when (e is not OutOfMemoryException)
+    {
+        // Keep existing sessions available but do not publish a misleading
+        // directory without its flags to editors that reconcile archives.
+        ServiceLog.Warn($"Native archive unavailable ({e.GetType().Name}). Listing is disabled.");
+    }
+}
+
 await using var conductor = new Conductor(new ConductorOptions
 {
     ServiceSettings = settingsSnapshot,
@@ -349,6 +361,7 @@ await using var conductor = new Conductor(new ConductorOptions
     ServiceId = state.ServiceId,
     DefaultAgent = experiment?.Adapter ?? options.DefaultAgent,
     NativeRuntime = nativeRuntime,
+    NativeArchive = nativeArchive,
     NativeHistoryRootForTests = experiment?.Root,
     NativeSelection = options.NativeSessions
         ? NativeDiscovery.Catalog(options.DefaultAgent ?? options.Agents![0]) : experiment?.Discovery,

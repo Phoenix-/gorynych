@@ -61,3 +61,20 @@ the blocked session. Open that tab again to establish a complete read.
 The host checks the position again at the actual close. An explicit
 cancel remains a separate user action. A start releases the maintenance
 hold and lets the next operation launch the adapter.
+
+## Archive
+
+Seed `native-archive/archive.json` in the new service data directory
+before the editor makes its first list request. Flags are indexed by
+adapter and exact native ID. A flag by itself cannot create a card.
+The standard Gorynych archive extension remains available on ACP v2.
+`_meta["gorynych/includeArchived"] = true` returns the adapter's entire
+page, with a boolean `gorynych/archived` on each row. Filtering never
+consumes the following cursor. An unreadable archive fails listing
+without blocking a direct restore of a known session.
+
+`_gorynych/archive` updates only this flag. Neither archiving nor
+restoring opens a session. The service sends a list change and the
+explicit flag in a session info update to its active readers. Accepted
+input restores the card. A rejected request leaves it archived. Failure
+to save that flag after insertion never changes the receipt.

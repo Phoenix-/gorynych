@@ -48,6 +48,7 @@ public sealed class ConductorOptions
     internal bool NativeRuntime { get; init; }
     internal string? NativeHistoryRootForTests { get; init; }
     internal NativeDiscovery? NativeSelection { get; init; }
+    internal NativeArchiveOverlay? NativeArchive { get; init; }
     internal bool FollowNativeHistory { get; init; }
     internal bool ReplayNativeWork { get; init; }
     internal string? NativeNewAdapterForTests { get; init; }
@@ -2687,7 +2688,7 @@ public sealed partial class Conductor : IAsyncDisposable
             return new ListSessionsResponse { Sessions = [] };
         }
         if (options.NativeSelection is { } discovery)
-            return await ListNativePageAsync(discovery, request, agentScope, ct);
+            return await ListNativePageAsync(discovery, request, agentScope, includeArchived, ct);
         var found = new Dictionary<string, SessionInfo>(StringComparer.Ordinal);
         var asked = new HashSet<string>(StringComparer.Ordinal);
         foreach (var host in agents.Values)
@@ -4210,6 +4211,7 @@ public sealed partial class Conductor : IAsyncDisposable
             var insertion = new SessionFeed.V2Insertion();
             var turn = SendNativePromptAsync(selected, client, request, insertion, ct);
             await AwaitV2InsertionAsync(client, turn, insertion);
+            await RestoreNativeAfterInputAsync(sessionId);
             return new JsonObject { ["messageId"] = insertion.MessageId };
         }
 
