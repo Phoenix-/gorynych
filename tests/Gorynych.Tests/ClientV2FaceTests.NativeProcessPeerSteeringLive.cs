@@ -25,11 +25,11 @@ public sealed partial class ClientV2FaceTests
         await RunSteeringPairAsync(sender, claude, codex);
     }
 
-    static async Task RunSteeringPairAsync(string sender, string? claude = null, string? codex = null)
+    static async Task RunSteeringPairAsync(string sender, string? claude = null, string? codex = null, bool existing = false)
     {
         var scripted = claude is null && codex is null;
         var target = sender == "codex-acp" ? "claude-acp" : "codex-acp";
-        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(scripted ? 2 : 5));
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(scripted ? 2 : existing ? 8 : 5));
         var ct = limit.Token;
         var origin = new PilotCase();
         var recipient = new PilotCase();
@@ -38,19 +38,36 @@ public sealed partial class ClientV2FaceTests
         var box = new MailboxStore(db);
         var reports = new ReportStore(TestDirs.New(), sqliteDatabase: db);
         Console.WriteLine($"STEER sender={sender} at {origin.Home} target={target} at {recipient.Home} db={db}");
-        await using var a = Prepare(sender, origin);
-        await using var b = Prepare(target, recipient);
-        await a.StartAsync("new", ct);
-        await b.StartAsync("new", ct);
-        await using var left = await a.ClientAsync("new", false, ct);
-        await using var right = await b.ClientAsync("new", false, ct);
-        var from = new NativePeerCoordinator.Creator(sender, a.Pipe, left.Rpc);
-        var to = new NativePeerCoordinator.Creator(target, b.Pipe, right.Rpc);
+        var mode = existing ? PilotMode : "new";
+        var firstOffer = existing ? new NativePeerCoordinator.Offer(ToolPipe()) : null;
+        var secondOffer = existing ? new NativePeerCoordinator.Offer(firstOffer!.Pipe) : null;
+        var first = existing ? await EarlierPeerTurnAsync(origin, sender, scripted ? null : Entry(sender), ct) : null;
+        var second = existing ? await EarlierPeerTurnAsync(recipient, target, scripted ? null : Entry(target), ct) : null;
+        await using var a = Prepare(sender, origin, first, firstOffer);
+        await using var b = Prepare(target, recipient, second, secondOffer);
+        await a.StartAsync(mode, ct);
+        await b.StartAsync(mode, ct);
+        await using var editorA = existing ? await a.ClientAsync(mode, true, ct, requests: false) : null;
+        await using var editorB = existing ? await b.ClientAsync(mode, true, ct, requests: false) : null;
+        await using var left = await a.ClientAsync(mode, false, ct);
+        await using var right = await b.ClientAsync(mode, false, ct);
+        var from = new NativePeerCoordinator.Creator(sender, a.Pipe, left.Rpc, firstOffer);
+        var to = new NativePeerCoordinator.Creator(target, b.Pipe, right.Rpc, secondOffer);
         await using var bus = new NativePeerCoordinator(from, to, box, reports, pauseList: true);
         RestrictPermissions(left, from, ["send_message"]);
         RestrictPermissions(right, to, ["list_agents", "reply_message"]);
-        var targetId = await to.NewAsync(b.Workspace, exe, bus.Pipe, ct);
-        var senderId = await from.NewAsync(a.Workspace, exe, bus.Pipe, ct);
+        if (existing)
+        {
+            await OpenPeerRootAsync(b, second!, editorB!, to, ct);
+            await OpenPeerRootAsync(a, first!, editorA!, from, ct);
+        }
+        else
+        {
+            await to.NewAsync(b.Workspace, exe, bus.Pipe, ct);
+            await from.NewAsync(a.Workspace, exe, bus.Pipe, ct);
+        }
+        var targetId = to.Address!.Root;
+        var senderId = from.Address!.Root;
         await a.CheckHostAsync(left, 1, ct);
         await b.CheckHostAsync(right, 1, ct);
         var route = new NativeMailRoute(from.Address!, to.Address!);
@@ -77,6 +94,18 @@ public sealed partial class ClientV2FaceTests
             File.WriteAllText(Path.Combine(recipient.Home, "await-cancel"), targetId);
         }
 
+        // A resumed reader has already received a complete historical
+        // prefix. Capture the four independent boundaries before any send.
+        var starts = new Dictionary<ProcessReader, int>();
+        if (existing)
+            foreach (var reader in new[] { left, right, editorA!, editorB! })
+            {
+                var history = reader.Rows.ToArray();
+                Assert.AreEqual(1, history.Count(r => (string?)r["sessionUpdate"] == "replay_complete"));
+                starts.Add(reader, history.Length);
+            }
+        var sentAt = starts.GetValueOrDefault(left);
+        var receivedAt = starts.GetValueOrDefault(right);
         var firstInput = await PilotSend(right, targetId, ct, start);
         var listing = receiveTool?.ListPeerAsync(senderId, ct);
         string sentInput;
@@ -85,10 +114,10 @@ public sealed partial class ClientV2FaceTests
         {
             await bus.Listing.WaitAsync(TimeSpan.FromSeconds(75), ct);
             await LinkHarness.Until(() => PilotRunning(right, targetId), "active recipient", 15000).WaitAsync(ct);
-            Assert.IsFalse(right.Rows.Any(TurnEnd));
+            Assert.IsFalse(right.Rows.Skip(receivedAt).Any(TurnEnd));
             sentInput = await PilotSend(left, senderId, ct, send);
             if (scripted) await sendTool!.CallAsync(false, targetId, body, true, ct);
-            await LinkHarness.Until(() => bus.LetterId is not null || !scripted && left.Rows.Any(TurnEnd),
+            await LinkHarness.Until(() => bus.LetterId is not null || !scripted && left.Rows.Skip(sentAt).Any(TurnEnd),
                 "accepted steer letter", 90000).WaitAsync(ct);
             Assert.IsNotNull(bus.LetterId, "No authenticated send_message.");
             Assert.IsEmpty(b.Calls(GorynychProtocol.MethodSteering));
@@ -103,7 +132,8 @@ public sealed partial class ClientV2FaceTests
         Assert.AreEqual(bus.LetterId, letter.Id);
         Console.WriteLine($"letter={letter.Id} native={Input(letter.Id)}");
         if (scripted) await receiveTool!.CallAsync(true, letter.Id, answer, false, ct);
-        await Task.WhenAll(left.WaitForTurn(ct), right.WaitForTurn(ct));
+        await LinkHarness.Until(() => left.Rows.Skip(sentAt).Any(TurnEnd) && right.Rows.Skip(receivedAt).Any(TurnEnd),
+            "both turns completed", 90000).WaitAsync(ct);
         Assert.IsNotNull(bus.ReplyId, "The recipient did not use reply_message.");
         Assert.AreEqual(letter.Id, (string?)box.Find(bus.ReplyId)!["replyTo"]);
         var offset = left.Routed.Count;
@@ -114,6 +144,18 @@ public sealed partial class ClientV2FaceTests
         bus.Revoke();
         Check(right, route, letter.Id, firstInput, start, false);
         Check(left, back, result.Id, sentInput, send, false);
+        if (existing)
+        {
+            await LinkHarness.Until(() => editorA!.Rows.Skip(starts[editorA]).Count(TurnEnd) >= 2 &&
+                editorB!.Rows.Skip(starts[editorB]).Any(TurnEnd),
+                "both editors observed completion", 30000).WaitAsync(ct);
+            Check(editorB!, route, letter.Id, firstInput, start, false);
+            Check(editorA!, back, result.Id, sentInput, send, false);
+            await DetachPeerRootAsync(b, second!, right, to, ct);
+            await DetachPeerRootAsync(a, first!, left, from, ct);
+            await editorB!.DisposeAsync();
+            await editorA!.DisposeAsync();
+        }
         await b.StopAsync(false);
         await a.StopAsync(false);
         box = new MailboxStore(db);
@@ -142,10 +184,14 @@ public sealed partial class ClientV2FaceTests
             await using (var editor = await reopened.ClientAsync("read", true, ct, requests: false))
             {
                 await Task.WhenAll(reader.Resume(address.Root, ct), editor.Resume(address.Root, ct));
+                await reopened.CheckHostAsync(reader, 1, ct);
                 foreach (var client in new[] { reader, editor }) Check(client, path, key, original, prompt, true);
             }
             await reopened.StopAsync(false);
-            Assert.HasCount(1, reopened.Calls("session/resume"));
+            if (existing)
+                CollectionAssert.AreEqual(new[] { "", address == to.Address ? to.Server : from.Server, "", "" },
+                    OpenServers(reopened, address.Root));
+            else Assert.HasCount(1, reopened.Calls("session/resume"));
             Assert.HasCount(address == to.Address ? 1 : 2, reopened.Calls("session/prompt"));
             Assert.HasCount(address == to.Address ? 1 : 0, reopened.Calls(GorynychProtocol.MethodSteering));
             Assert.IsEmpty(reopened.Calls("session/cancel"));
@@ -157,23 +203,40 @@ public sealed partial class ClientV2FaceTests
             var entry = box.Find(id)!;
             var envelope = path.Envelope(entry);
             Assert.IsTrue((bool?)entry["delivered"] == true);
-            Assert.IsTrue(NativeMailboxEvidence.Matches(client.Routed, path.Target.Root, Input(id), envelope, replay));
+            var skip = replay ? 0 : starts.GetValueOrDefault(client);
+            var events = client.Routed.ToArray();
+            Assert.IsFalse(events.Take(skip).Any(e => e.Address == path.Target.Root &&
+                (string?)e.Update["messageId"] == Input(id)));
+            Assert.IsTrue(NativeMailboxEvidence.Matches(events.Skip(skip), path.Target.Root, Input(id), envelope, replay));
             var rows = NativeMessages(client.Rows, trim: false);
             var users = rows.Where(m => m.Kind == "user_message").ToArray();
-            Assert.HasCount(2, users);
-            Assert.AreEqual(("user_message", original, prompt), users[0]);
-            Assert.AreEqual(("user_message", Input(id), envelope), users[1]);
+            Assert.HasCount(existing ? 3 : 2, users);
+            if (existing)
+            {
+                var old = path.Target == to.Address ? second! : first!;
+                Assert.AreEqual(("user_message", old.Input, old.Text), users[0]);
+            }
+            Assert.AreEqual(("user_message", original, prompt), users[^2]);
+            Assert.AreEqual(("user_message", Input(id), envelope), users[^1]);
             if (!scripted)
                 Assert.IsTrue(rows.Any(m => m.Kind == "agent_message" && m.Text.Contains(answer, StringComparison.Ordinal)));
         }
 
         string Input(string key) => (string)box.Find(key)!["acpSubmission"]!["messageId"]!;
         string Entry(string name) => Path.GetFullPath((name == "claude-acp" ? claude : codex)!);
-        ProcessLab Prepare(string agent, PilotCase fixture)
+        ProcessLab Prepare(string agent, PilotCase fixture, EarlierTurn? prior, NativePeerCoordinator.Offer? offer)
         {
-            if (!scripted) return new ProcessLab(agent, fixture.Home, "", NativeProcessTrace(fixture.Home, Entry(agent), ""));
-            var service = fixture.Prepare(agent);
-            File.WriteAllText(Path.Combine(fixture.Home, "steering"), agent == "codex-acp" ? "chunk" : "ack-first");
+            var id = prior?.Root ?? "";
+            var service = scripted ? fixture.Prepare(agent) :
+                new ProcessLab(agent, fixture.Home, id, NativeProcessTrace(fixture.Home, Entry(agent), id));
+            if (scripted)
+                File.WriteAllText(Path.Combine(fixture.Home, "steering"), agent == "codex-acp" ? "chunk" : "ack-first");
+            if (prior is not null)
+            {
+                service.PilotViewers = [];
+                service.PilotWriters = [id];
+                service.PeerPins = [offer!.Pin(agent, id)];
+            }
             return service;
         }
     }

@@ -21,7 +21,7 @@ internal sealed partial class NativeIngress
         internal readonly bool Repeat = repeat;
         internal Cursor? Start, End;
         internal Cursor? Idle { get; init; }
-        internal bool Failed, Released;
+        internal bool Failed, Released, Dispatched;
         internal CancellationTokenRegistration Disconnect;
         internal bool Reading;
         internal long Page;
@@ -66,15 +66,27 @@ internal sealed partial class NativeIngress
         }
     }
 
+    // Install the input fence before joining the upstream writer queue.
+    // Keep using the previous session projection until actual dispatch.
+    internal Relay? StagePeerRefresh(string root, Guid id, bool active)
+    {
+        lock (gate) return relays.GetValueOrDefault(root) is { Idle: not null } queued && queued.Id == id
+            ? StartRelay(root, id, active) : null;
+    }
+
     // A repeat seals ordinary writes, including prompts, until the adapter
     // answers. Only this reserved repeat can use its own idle checkpoint.
     internal bool AdmitPeerRefresh(Relay relay)
     {
         lock (gate)
-            return relay is { Repeat: true, Failed: false, Released: false, Start: not null, End: null, Idle: { } idle } &&
-                !relay.Owner.IsCancellationRequested && relays.GetValueOrDefault(relay.Root) == relay &&
-                follows.GetValueOrDefault(relay.Root)?.Refreshing == relay &&
-                CoversUnderGate(idle, unchanged: true, refreshing: relay);
+        {
+            if (relay is not { Repeat: true, Dispatched: false, Failed: false, Released: false, Start: not null,
+                End: null, Idle: { } idle } || relay.Owner.IsCancellationRequested ||
+                relays.GetValueOrDefault(relay.Root) != relay || follows.GetValueOrDefault(relay.Root)?.Refreshing != relay ||
+                !CoversUnderGate(idle, unchanged: true, refreshing: relay)) return false;
+            relay.Dispatched = true;
+            return true;
+        }
     }
 
     internal void ReleaseRelay(string root, CancellationToken owner, Guid id)
@@ -162,8 +174,11 @@ internal sealed partial class NativeIngress
         var root = update.OwnerSessionId ?? update.SessionId;
         lock (gate)
         {
-            if (relays.GetValueOrDefault(root) is not { Start: not null, End: null } current)
+            if (relays.GetValueOrDefault(root) is not { Start: not null, End: null } current ||
+                current is { Idle: not null, Dispatched: false })
             {
+                // Activity observed before the write belongs to the old
+                // reader and invalidates the sampled idle position.
                 Append(update);
                 return AfterLiveAppendUnderGate(root);
             }

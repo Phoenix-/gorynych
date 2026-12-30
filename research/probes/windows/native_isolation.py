@@ -70,6 +70,12 @@ TRANSPORT = {
     "NativeProcessPilotSteerDoesNotReplayAfterServiceLoss": 4,
     "NativeProcessPilotSteerRestoresBothTabs": 4,
     "NativeProcessPilotSteerCannotBorrowThePilotGrant": 6,
+    "NativeProcessPilotPeersRequireFreshIdleBinding": 4,
+    "NativeProcessPilotPeersRejectUnsignedOrMisaddressedServers": 2,
+    "NativeProcessPilotPeersRequireOneDedicatedConnection": 2,
+    "NativeProcessPilotPeersLeaveActiveTurnAlone": 2,
+    "NativeProcessPilotPeersDisconnectWithoutInterruptingTheEditor": 4,
+    "NativeProcessPilotPeersNeedFreshGrantsOnReturn": 4,
 }
 COORDINATION = {
     "NativeProcessMailboxSurvivesFreshRuntime": 6,
@@ -94,6 +100,8 @@ COORDINATION = {
     "NativeProcessMailboxSteerObserverRetiresWithTheTurn": 2,
     "NativeProcessPeersSteerTwoExistingRoots": 6,
     "NativeProcessPeersSteerDuringAnOpenTool": 2,
+    "NativeProcessPilotPeersSteerTwoBoundRoots": 4,
+    "NativeProcessPilotPeersSteerAfterResume": 2,
 }
 
 

@@ -36,11 +36,12 @@ Keep the previous installation and its data available for rollback.
 - [ ] Repeat the busy transition on isolated native writers. Verify that
   Zed makes the failed reattachment visible and can reopen after idle.
   A read-only native snapshot cannot verify this transition.
-- [ ] Reopen the same two roots by machine, adapter and native session ID.
-  Compare history and replies in Zed. Grant the two peers communication
-  explicitly on their current connections. Exercise reconnection with
-  [peer tools](native-peer-tools.md) on existing roots. The current test
-  provisions tools at creation and reopens history without them.
+- [x] On the scripted stand, [bind peer tools](native-peer-resume.md)
+  to two existing writer roots on their current connections. Require
+  fresh permission after service loss and check the linked reply.
+- [ ] Exercise the same path on isolated native writers. Reopen both
+  roots by machine, adapter and native session ID. Compare their history
+  and replies through the editor bridge.
 - [x] Verify [Steer on the editor bridge and between fresh peers](native-steering.md).
   Check both adapter directions, linked replies and waking an idle sender.
   Match live inputs to replay by root, ID and complete text. Exercise

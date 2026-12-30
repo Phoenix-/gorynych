@@ -25,12 +25,16 @@ internal sealed partial class SessionFeed
         }
     }
 
-    bool MayChangePeersUnderGate(NativeStream stream) =>
+    bool PublishedReader(NativeReader reader) => reader.Active && !reader.Paused &&
+        reader.CurrentUnderGate && !reader.Client.IsClosingV2(SessionId);
+
+    bool MayChangePeersUnderGate(NativeStream stream, bool clearing = false) =>
         stream.CurrentUnderGate && stream.Idle && stream.ForegroundActive == false && !stream.UncertainInput &&
-        stream.GuardsInput && !stream.InputRetired && stream.Restriction is null && !NativeViewerUnderGate &&
+        (clearing ? stream.GuardsClose :
+            stream.GuardsInput && !stream.InputRetired && stream.Restriction is null && !NativeViewerUnderGate) &&
         !stream.AwaitingCreator && stream.KeyOpening is null && !HasNativeWork && !HasBackgroundWork &&
         !AgentTurnRunning && PendingAdapterPrompt is null && Asking == 0 && PendingRequests == 0 &&
-        stream.Readers.Values.Any(r => r.Active && !r.Paused && r.CurrentUnderGate && !r.Client.IsClosingV2(SessionId));
+        stream.Readers.Values.Any(PublishedReader);
 
     internal sealed record PeerRefresh(NativeIngress.Cursor After, McpServerStdio? Server, NativeReader? Owner);
 
@@ -39,12 +43,21 @@ internal sealed partial class SessionFeed
     internal async Task<PeerRefresh?> PreparePeersAsync(NativeStream stream, NativePeerApprovals.Offer? offer,
         CancellationToken ct)
     {
+        NativeReader? publishing = null;
         lock (clientsGate)
+        {
             if (offer is null && stream.PeerOwner is null && !stream.ClearPeers) return null;
+            if (offer is not null && !stream.Readers.Values.Any(PublishedReader))
+                publishing = stream.Readers.Values.FirstOrDefault(r => !r.Active && r.CurrentUnderGate)
+                    ?? throw Conductor.NativeHistoryUnavailable();
+        }
+        if (publishing is not null) await publishing.Client.AwaitNativeReaderAsync(SessionId, ct);
         await stream.RefreshAsync(ct);
         lock (clientsGate)
         {
-            if (!MayChangePeersUnderGate(stream)) throw Conductor.NativeHistoryUnavailable();
+            if (publishing is not null && !PublishedReader(publishing) ||
+                !MayChangePeersUnderGate(stream, clearing: offer is null && stream.PeerOwner is null))
+                throw Conductor.NativeHistoryUnavailable();
             if (stream.PeerOwner is { } owner)
             {
                 if (offer is not null || !owner.Active || owner.Paused || !owner.CurrentUnderGate ||

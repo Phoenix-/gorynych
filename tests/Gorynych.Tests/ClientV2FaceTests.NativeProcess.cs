@@ -306,8 +306,13 @@ public sealed partial class ClientV2FaceTests
             Rpc.SendRequestAsync("session/resume", NativeHistoryCase.Request(root), ct);
         internal Task WaitForTurn(CancellationToken ct) =>
             LinkHarness.Until(() => Rows.Any(TurnEnd), "completed native turn", 90000).WaitAsync(ct);
+        // A live bridge can automatically start a replacement service.
+        // Let a test close it before an intentional final shutdown while
+        // retaining await using for the error path.
+        int disposed;
         public async ValueTask DisposeAsync()
         {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
             await Rpc.DisposeAsync();
             if (process is null) return;
             if (!process.WaitForExit(5000)) process.Kill();

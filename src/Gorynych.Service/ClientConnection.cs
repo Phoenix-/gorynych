@@ -509,6 +509,19 @@ internal sealed class ClientConnection
         });
     }
 
+    // Another RPC can have observed this reader's reply before
+    // AfterResult activates it. Await only its already registered opening.
+    // A lost connection cannot keep the requesting RPC waiting.
+    internal async Task AwaitNativeReaderAsync(string root, CancellationToken ct)
+    {
+        if (nativeOpenings?.GetValueOrDefault(root) is not { } opening)
+            throw Conductor.NativeHistoryUnavailable();
+        var active = opening.Active.Task;
+        if (await Task.WhenAny(active, Rpc.Completion).WaitAsync(ct) != active || !await active ||
+            !ReferenceEquals(nativeOpenings.GetValueOrDefault(root), opening))
+            throw Conductor.NativeHistoryUnavailable();
+    }
+
     async ValueTask<bool> AfterNativeOpenAsync(string session, long sequence, CancellationToken ct)
     {
         return nativeOpenings is not null && nativeOpenings.TryGetValue(session, out var open) && open.Order.MayPrecede(sequence) &&
@@ -601,8 +614,16 @@ internal sealed class ClientConnection
                         BeginV2Close(closing);
                         try
                         {
-                            await conductor.CloseV2Async(this, closing, ct);
-                            if (Volatile.Read(ref peerRoot) == closing) request.AfterResult(() => Rpc.DisposeAsync().AsTask());
+                            if (Volatile.Read(ref peerRoot) == closing)
+                            {
+                                // This dedicated connection is leaving. It
+                                // must never cancel an editor's current turn.
+                                await WithdrawV2RequestsAsync(closing);
+                                await conductor.Feed(closing).DetachV2Async(this, ct);
+                                await conductor.CloseAsync(this, closing, ct);
+                                request.AfterResult(() => Rpc.DisposeAsync().AsTask());
+                            }
+                            else await conductor.CloseV2Async(this, closing, ct);
                         }
                         finally
                         {

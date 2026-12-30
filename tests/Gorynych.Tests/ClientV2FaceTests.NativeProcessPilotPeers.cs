@@ -71,7 +71,6 @@ public sealed partial class ClientV2FaceTests
         var repeat = ingress.StartRelay(Session, id, true);
         Assert.IsFalse(ingress.CoversInput(cursor));
         Assert.IsFalse(ingress.Unchanged(cursor));
-        Assert.IsTrue(ingress.AdmitPeerRefresh(repeat));
         switch (change)
         {
             case "root": ingress.Append(new(Session, null, new() { ["sessionUpdate"] = "state_update", ["state"] = "running" })); break;
@@ -84,6 +83,7 @@ public sealed partial class ClientV2FaceTests
                 break;
         }
         Assert.AreEqual(change == "other", ingress.AdmitPeerRefresh(repeat));
+        Assert.IsFalse(ingress.AdmitPeerRefresh(repeat), "A refresh can enter the adapter writer only once.");
         ingress.EndRelay(repeat, true);
         Assert.IsFalse(ingress.AdmitPeerRefresh(repeat));
         ingress.ReleaseRelay(Session, token, id);
@@ -162,6 +162,7 @@ public sealed partial class ClientV2FaceTests
         Assert.IsEmpty(lab.Calls("session/prompt"));
         Assert.IsEmpty(lab.Calls(GorynychProtocol.MethodSteering));
         Assert.IsEmpty(lab.Calls("session/cancel"));
+        await editor.DisposeAsync();
         await lab.StopAsync(false);
         lab.CheckDisk(first.Token, next.Token, first.Server, next.Server);
     }
@@ -210,6 +211,8 @@ public sealed partial class ClientV2FaceTests
         Assert.IsEmpty(bridge.Rows);
         await Bind(client, a, offer, ct);
         Assert.HasCount(4, lab.Calls("session/resume"));
+        await bridge.DisposeAsync();
+        await editor.DisposeAsync();
         await lab.StopAsync(false);
         lab.CheckDisk(offer.Token);
     }
@@ -269,6 +272,7 @@ public sealed partial class ClientV2FaceTests
         Assert.IsEmpty(lab.Calls("session/new"));
         Assert.IsEmpty(lab.Calls("session/prompt"));
         Assert.IsEmpty(lab.Calls("session/cancel"));
+        await editor.DisposeAsync();
         await lab.StopAsync(false);
         lab.CheckDisk(approval.Token);
     }
@@ -304,6 +308,7 @@ public sealed partial class ClientV2FaceTests
         Assert.HasCount(1, lab.Calls("session/prompt"));
         Assert.HasCount(1, lab.Calls(GorynychProtocol.MethodSteering));
         Assert.IsEmpty(lab.Calls("session/cancel"));
+        await editor.DisposeAsync();
         await lab.StopAsync(false);
         lab.CheckDisk(approval.Token);
     }

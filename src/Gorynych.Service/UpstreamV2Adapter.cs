@@ -397,30 +397,50 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         bool accepted = false;
         if (requestStart) parameters["_meta"]!.AsObject().Remove(Hosts.NativeHostRead.Key);
         NativeIngress.Cursor? after = null;
-        Task replay;
+        Task? replay = null;
         bool opening;
-        Action? acceptReplay;
+        Action? acceptReplay = null;
         // A direct opening and a child's first announcement compete for
         // the same address. Register the marker and root together.
         lock (nativeRoutes)
         {
             if (follow && subagents.RootOf(sessionId) is not null) throw Conductor.NativeHistoryUnavailable();
-            replay = session.BeginReplay(follow);
-            try
+            if (transfer is { } id)
+                relay = Ingress!.StagePeerRefresh(sessionId, id, openSessions.ContainsKey(sessionId));
+            if (relay is null)
             {
-                if (transfer is { } id)
+                replay = session.BeginReplay(follow);
+                try
                 {
-                    relay = Ingress!.StartRelay(sessionId, id, openSessions.ContainsKey(sessionId));
-                    acceptReplay = null;
+                    if (transfer is { } startId)
+                        relay = Ingress!.StartRelay(sessionId, startId, openSessions.ContainsKey(sessionId));
+                    else acceptReplay = Ingress?.BeginReplay(sessionId, out after, follow);
                 }
-                else acceptReplay = Ingress?.BeginReplay(sessionId, out after, follow);
+                catch { session.EndReplay(false); throw; }
             }
-            catch { session.EndReplay(false); throw; }
             opening = openSessions.TryAdd(sessionId, 0);
         }
-        if (name == "codex-acp" || Ingress is not null || ObserveNative is not null || ObserveBinding is not null || Shadow?.Current is not null)
-            foreach (var (child, projected) in sessions)
-                if (subagents.RootOf(child) == sessionId) projected.ResetReplayCompletion();
+        void ResetChildren()
+        {
+            if (name == "codex-acp" || Ingress is not null || ObserveNative is not null || ObserveBinding is not null || Shadow?.Current is not null)
+                foreach (var (child, projected) in sessions)
+                    if (subagents.RootOf(child) == sessionId) projected.ResetReplayCompletion();
+        }
+        // The adapter can still report a live update on the original
+        // subscription while this request waits behind a different write.
+        // Begin classifying history only after that final admission.
+        bool BeginRefresh()
+        {
+            lock (nativeRoutes)
+            {
+                if (!openSessions.ContainsKey(sessionId) || sessions.GetValueOrDefault(sessionId) != session ||
+                    !Ingress!.AdmitPeerRefresh(relay!)) return false;
+                replay = session.BeginReplay(follow);
+                ResetChildren();
+                return true;
+            }
+        }
+        if (replay is not null) ResetChildren();
         try
         {
             parameters["replayFrom"] = new JsonObject { ["type"] = "start" };
@@ -433,7 +453,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 bool marked = false;
                 void Receipt(JsonNode? reply)
                 {
-                    marked = replay.IsCompletedSuccessfully;
+                    marked = replay?.IsCompletedSuccessfully == true;
                     if (relay is not null)
                     {
                         Ingress!.EndRelay(relay, marked,
@@ -448,7 +468,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                     throw Conductor.NativeHistoryUnavailable();
                 var pending = relay?.Idle is not null
                     ? await upstream.StartForwardRequestAsync(V2.AcpMethods.Agent.SessionResume, parameters,
-                        () => openSessions.ContainsKey(sessionId) && Ingress!.AdmitPeerRefresh(relay), ct, Receipt)
+                        BeginRefresh, ct, Receipt)
                     : await upstream.StartRequestWithResultObserverAsync(V2.AcpMethods.Agent.SessionResume,
                         parameters, Receipt, ct);
                 result = await pending;
@@ -458,7 +478,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             else
             {
                 result = await upstream.SendRequestAsync(V2.AcpMethods.Agent.SessionResume, parameters, ct);
-                await WaitForPeerAsync(replay, ct);
+                await WaitForPeerAsync(replay!, ct);
             }
             if (result is JsonObject obj) obj["sessionId"] = sessionId;
             var opened = OpenResult(result, sessionId, request);
@@ -493,7 +513,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             if (opening) ForgetSession(sessionId);
             throw;
         }
-        finally { session.EndReplay(accepted); }
+        finally { if (replay is not null) session.EndReplay(accepted); }
     }
 
     void ForgetSession(string id)

@@ -37,6 +37,12 @@ before the coordinator has any authority to send on its behalf.
 
 ## Lifetime
 
+A published ordinary reader anchors the opening. If the editor has seen
+the response but the service is still publishing the subscription, the
+supervisor waits for that exact reader or a disconnect. The final check
+runs at the adapter writer. Activity ahead of that write belongs to the
+live stream and invalidates the sampled idle position.
+
 A new reader can share a short replay. When another native resume is
 necessary, ACP replaces the active MCP declarations. Claude ACP
 `276c49c` calls `setMcpServers`. Codex ACP `8128d32` can refuse a refresh
@@ -52,6 +58,25 @@ This does not promise immediate termination of an MCP subprocess in the
 harness. A replacement coordinator needs a fresh grant. A normal service
 restart has no saved grant. The test supervisor is responsible for issuing
 new tokens when starting a new service.
+
+Both a disconnect and an explicit `session/close` on the dedicated
+connection detach that reader without cancelling work started in an
+editor. A negative answer or a read-only result cannot publish an owner.
+
+## Checks
+
+The scripted suite covers both adapter profiles, a shared host with two
+roots and separate services. `NativeProcessPilotPeersSteerAfterResume`
+first opens each existing root through a normal editor bridge. The
+coordinator then opens the two dedicated connections, steers the active
+recipient and delivers the linked reply to the idle sender. On release
+each root must reopen without tools. Two readers check the cold history
+against the original input and both new addressed messages.
+
+`NativeProcessPilotPeersResumeLive` is separate and opt-in. It creates
+temporary native test conversations without peer tools, records the
+first user IDs and stops their hosts before opening the pilot. The test
+accepts no existing session IDs from its environment.
 
 This is a local integration fixture. It has no settings switch, persistent
 registry, unattended enrollment or automatic resend. Existing user
