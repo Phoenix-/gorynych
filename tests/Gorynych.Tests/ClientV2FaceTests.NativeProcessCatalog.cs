@@ -9,6 +9,30 @@ public sealed partial class ClientV2FaceTests
 {
     const string CatalogMode = "catalog";
 
+    [TestMethod, DoNotParallelize]
+    [DataRow("omp")]
+    [DataRow("missing-adapter")]
+    public async Task NativeProcessCatalogRefusesAnUnavailableProviderBeforeSync(string missing)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare("codex-acp");
+        lab.ConfigureCatalog();
+        await lab.StartAsync(CatalogMode, ct);
+        // A complete, empty listing would tell a client to discard imported cards.
+        var error = await Assert.ThrowsExactlyAsync<JsonRpcException>(async () =>
+        {
+            await using var unexpected = await lab.ClientAsync(CatalogMode, true, ct, scope: missing);
+        });
+        Assert.AreEqual(JsonRpcException.InvalidParams, error.Code);
+        StringAssert.Contains(error.Message, missing);
+        Assert.IsFalse(File.Exists(Path.Combine(sample.Home, "calls.jsonl")));
+        await using (var user = await lab.ClientAsync(CatalogMode, true, ct))
+            Assert.IsNotEmpty((await DiscoveryList(user, null, ct))["sessions"]!.AsArray());
+        await lab.StopAsync(restart: false);
+    }
+
     sealed partial class ProcessLab
     {
         internal string? SecondAdapterHome { get; private set; }
