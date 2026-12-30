@@ -142,6 +142,18 @@ the test window. Run the printed `native_pilot.py --steer --check`
 command for the recorded directory. It verifies adapter calls and
 records independently of what the editor displayed.
 
+### Manual run on Windows
+
+On 30 December 2026 the installed Zed Gorynych opened a disposable
+profile at `e9952a5e` in Restricted Mode. The operator selected Amber
+and used the **Steer** button on the second input. The window showed
+`start 207` and `update 207` exactly once each, then `received` with
+the complete ID of the second input. The independent log check found
+one prompt, one `_session/steering` and one answer on that same root.
+There was no second turn or cancellation. The Claude ACP test double
+returned its ACK before the input echo. This checks the editor UI
+without a model call or any change to the installed editor profile.
+
 ## Reopening after a correction
 
 When a long history no longer fits in the shared opening, a second
@@ -292,21 +304,11 @@ python -B research/probes/windows/native_steer_trace.py $user --check-guards
 python -B research/probes/windows/native_steer_trace.py $sender $recipient --check-guards
 ```
 
-This checks the two adapters on newly established connections. The
-existing-root test uses an explicit supervisor and scripted adapters.
-It does not install a peer server into an existing native conversation,
-reconnect an old tool lease or transfer authority from another profile.
-
-For an existing conversation, opening history again can change its
-tools. The pilot sends an empty `mcpServers` list on a fresh resume
-(`Conductor.NativeRelay.cs`). In Claude ACP `276c49c`, resuming the
-active session calls `setMcpServers` with the new list. Codex ACP
-`8128d32` treats an old or new nonempty list as a refresh, even when
-the entries are identical. It refuses that refresh during a turn,
-an outstanding subagent operation or another pending open. Before
-testing peer tools on an existing conversation, bind them to an
-explicitly approved session and connection, and exercise renewal
-and detachment while idle. Reading history does not grant that access.
+These live checks created both roots with their peer servers. A
+[separate pilot run](native-peer-resume.md#native-runs-on-windows)
+attached the tools after an earlier turn and a complete host restart.
+An ordinary observer could replay the conversation before the
+supervisor enabled the tools.
 
 ## Replaying the live captures offline
 

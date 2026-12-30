@@ -34,7 +34,7 @@ public sealed partial class ClientV2FaceTests
         internal NativeSessionLab(string name = "codex-acp", int ring = 128, Func<string, Task>? answering = null,
             string? existing = null, bool work = true, bool keys = false, NativeIngress? keySource = null,
             bool process = false, bool viewer = false, ManualTime? idleClock = null, TimeSpan? unloadAfter = null,
-            bool pilot = false)
+            bool pilot = false, NativePeerApprovals? peers = null)
         {
             Name = name;
             Ingress = new NativeIngress(ring, 128 * 1024);
@@ -87,7 +87,7 @@ public sealed partial class ClientV2FaceTests
                 NativeNewAdapterForTests = existing is null ? name : null, FollowNativeHistoryForTests = true, Answering = answering,
                 NativeHistoryRootForTests = existing is null ? null : Session,
                 NativeContinueAdapterForTests = pilot ? name : viewer ? null : existing,
-                NativeDiscoveryForTests = pilot ? new(name, [], existing is null ? [] : [Session]) : null,
+                NativeDiscoveryForTests = pilot ? new(name, [], existing is null ? [] : [Session]) { Peers = peers } : null,
                 TakingHost = pilot ? id => Hosts.TakingHost?.Invoke(id) ?? Task.CompletedTask : null,
                 NativeProcessForTests = process, ReplayNativeWorkForTests = (existing is not null || process) && work,
                 NativePromptKeysForTests = keys,

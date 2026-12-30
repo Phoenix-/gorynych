@@ -20,7 +20,9 @@ internal sealed partial class NativeIngress
         internal readonly CancellationToken Owner = owner;
         internal readonly bool Repeat = repeat;
         internal Cursor? Start, End;
-        internal bool Failed, Released;
+        internal Cursor? Idle { get; init; }
+        internal bool Failed, Released, Dispatched;
+        internal bool WaitingForQuiet;
         internal CancellationTokenRegistration Disconnect;
         internal bool Reading;
         internal long Page;
@@ -50,16 +52,41 @@ internal sealed partial class NativeIngress
 
     readonly Dictionary<string, Relay> relays = new(StringComparer.Ordinal);
 
-    internal Guid? ReserveRelay(string root, Guid id, CancellationToken owner, bool repeat)
+    internal Guid? ReserveRelay(string root, Guid id, CancellationToken owner, bool repeat, Cursor? idle = null)
     {
         lock (gate)
         {
             if (id == Guid.Empty || owner.IsCancellationRequested || relays.Count >= NativeDiscovery.Limit ||
                 relays.ContainsKey(root) || repeat && !follows.ContainsKey(root)) return null;
-            var relay = new Relay(root, id, owner, repeat);
+            if (idle is { } cursor && (!repeat || cursor.Root != root || !CoversUnderGate(cursor, unchanged: true)))
+                return null;
+            var relay = new Relay(root, id, owner, repeat) { Idle = idle };
             relays.Add(root, relay);
             relay.Disconnect = owner.Register(() => ReleaseRelay(root, owner, relay.Id));
             return owner.IsCancellationRequested ? null : relay.Id;
+        }
+    }
+
+    // Install the input fence before joining the upstream writer queue.
+    // Keep using the previous session projection until actual dispatch.
+    internal Relay? StagePeerRefresh(string root, Guid id, bool active)
+    {
+        lock (gate) return relays.GetValueOrDefault(root) is { Idle: not null } queued && queued.Id == id
+            ? StartRelay(root, id, active) : null;
+    }
+
+    // A repeat seals ordinary writes, including prompts, until the adapter
+    // answers. Only this reserved repeat can use its own idle checkpoint.
+    internal bool AdmitPeerRefresh(Relay relay)
+    {
+        lock (gate)
+        {
+            if (relay is not { Repeat: true, Dispatched: false, Failed: false, Released: false, Start: not null,
+                End: null, Idle: { } idle } || relay.Owner.IsCancellationRequested ||
+                relays.GetValueOrDefault(relay.Root) != relay || follows.GetValueOrDefault(relay.Root)?.Refreshing != relay ||
+                !CoversUnderGate(idle, unchanged: true, refreshing: relay)) return false;
+            relay.Dispatched = true;
+            return true;
         }
     }
 
@@ -109,11 +136,18 @@ internal sealed partial class NativeIngress
             if (relay.Repeat && follows.GetValueOrDefault(relay.Root) is { } state && state.Refreshing == relay)
             {
                 state.Refreshing = null;
+                // The ordered answer is the boundary. An idle advertised
+                // after it cannot make this reset safe retrospectively.
+                if (relay.WaitingForQuiet)
+                {
+                    Forget(relay.Root);
+                    success = false;
+                }
                 // The answer belongs to the adapter session, even when
                 // the requesting client left or could not consume a page.
                 // Publish only its input restriction to existing readers.
                 // This also fences old cursors before any subsequent write.
-                if (restriction is not null)
+                else if (restriction is not null)
                 {
                     var meta = new JsonObject();
                     Conductor.DescribeNativeViewer(meta, restriction);
@@ -148,13 +182,32 @@ internal sealed partial class NativeIngress
         var root = update.OwnerSessionId ?? update.SessionId;
         lock (gate)
         {
-            if (relays.GetValueOrDefault(root) is not { Start: not null, End: null } current)
+            if (relays.GetValueOrDefault(root) is not { Start: not null, End: null } current ||
+                current is { Idle: not null, Dispatched: false })
             {
+                // Activity observed before the write belongs to the old
+                // reader and invalidates the sampled idle position.
                 Append(update);
                 return AfterLiveAppendUnderGate(root);
             }
             relay = current;
             history = update.History || UpdateMetadata.Text(update.Update["sessionUpdate"]) == "replay_complete";
+            // Codex can reset the root between replay_complete and the
+            // response to a server replacement. Preserve both updates,
+            // including unknown. Only explicit idle with no background
+            // before the reply resolves that uncertainty.
+            if (relay.Dispatched && !history && update.OwnerSessionId is null &&
+                UpdateMetadata.Text(update.Update["sessionUpdate"]) == "state_update")
+            {
+                var state = UpdateMetadata.Text(update.Update["state"]);
+                if (state == "unknown")
+                {
+                    relay.WaitingForQuiet = true;
+                    update = update with { PeerReset = true };
+                }
+                else if (state == "idle" && update.Update["background"] is JsonArray { Count: 0 })
+                    relay.WaitingForQuiet = false;
+            }
             // Current state after a marker is live for existing readers too.
             // A second resume must never replay history to the first reader.
             if (!history) Append(update);

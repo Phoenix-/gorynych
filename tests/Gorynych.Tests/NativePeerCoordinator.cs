@@ -10,10 +10,30 @@ namespace Gorynych.Tests;
 // endpoint. Neither session service can open the coordinator's stores.
 internal sealed partial class NativePeerCoordinator : IAsyncDisposable
 {
-    internal sealed class Creator(string agent, string pipe, JsonRpcConnection rpc)
+    internal sealed class Offer(string pipe)
     {
+        internal readonly string Pipe = pipe;
         internal readonly string Token = Guid.NewGuid().ToString("N");
         internal readonly string Server = "pair_" + Guid.NewGuid().ToString("N")[..10];
+        internal string Pin(string adapter, string root) =>
+            NativePeerApprovals.Fingerprint(adapter, root, Server, Pipe, Token);
+
+        internal JsonObject Resume(string root, string exe) => new()
+        {
+            ["sessionId"] = root, ["replayFrom"] = new JsonObject { ["type"] = "start" },
+            ["mcpServers"] = new JsonArray(new JsonObject
+            {
+                ["type"] = "stdio", ["name"] = Server, ["command"] = exe,
+                ["args"] = new JsonArray("peers", "--pipe", Pipe, "--token", Token), ["env"] = new JsonArray(),
+            }),
+        };
+    }
+
+    internal sealed class Creator(string agent, string pipe, JsonRpcConnection rpc, Offer? binding = null)
+    {
+        internal readonly string? Coordinator = binding?.Pipe;
+        internal readonly string Token = binding?.Token ?? Guid.NewGuid().ToString("N");
+        internal readonly string Server = binding?.Server ?? "pair_" + Guid.NewGuid().ToString("N")[..10];
         internal readonly string Pipe = pipe;
         internal NativeMailAddress? Address { get; private set; }
         internal bool Active => Address is not null && !rpc.IsClosed;
@@ -24,10 +44,12 @@ internal sealed partial class NativePeerCoordinator : IAsyncDisposable
         internal async Task ResumeAsync(string root, CancellationToken ct)
         {
             if (Interlocked.Exchange(ref issued, 1) != 0) throw Denied();
-            var result = await rpc.SendRequestAsync("session/resume", new JsonObject
+            var request = binding?.Resume(root, Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_EXE")
+                ?? BridgeTests.ServiceExe()) ?? new JsonObject
             {
                 ["sessionId"] = root, ["replayFrom"] = new JsonObject { ["type"] = "start" },
-            }, ct);
+            };
+            var result = await rpc.SendRequestAsync("session/resume", request, ct);
             if (rpc.IsClosed || (bool?)result?["_meta"]?[GorynychProtocol.MetaSessionSteering] != true)
                 throw Denied();
             Address = new NativeMailAddress("test-station", agent, root);
@@ -35,7 +57,8 @@ internal sealed partial class NativePeerCoordinator : IAsyncDisposable
 
         internal async Task<string> NewAsync(string cwd, string executable, string coordinator, CancellationToken ct)
         {
-            if (Interlocked.Exchange(ref issued, 1) != 0) throw new InvalidOperationException("Creator already used.");
+            if (binding is not null || Interlocked.Exchange(ref issued, 1) != 0)
+                throw new InvalidOperationException("This connection cannot create another root.");
             var request = new JsonObject
             {
                 ["cwd"] = cwd,
@@ -56,7 +79,7 @@ internal sealed partial class NativePeerCoordinator : IAsyncDisposable
         }
     }
 
-    internal readonly string Pipe = "gyn207-tools-" + Guid.NewGuid().ToString("N");
+    internal readonly string Pipe;
     readonly Creator parent, child;
     readonly MailboxStore box;
     readonly ReportStore reports;
@@ -81,6 +104,8 @@ internal sealed partial class NativePeerCoordinator : IAsyncDisposable
     internal NativePeerCoordinator(Creator parent, Creator child, MailboxStore box, ReportStore reports,
         bool pauseList = false)
     {
+        if (parent.Coordinator != child.Coordinator || parent.Token == child.Token) throw Denied();
+        Pipe = parent.Coordinator ?? "gyn207-tools-" + Guid.NewGuid().ToString("N");
         this.parent = parent;
         this.child = child;
         this.box = box;

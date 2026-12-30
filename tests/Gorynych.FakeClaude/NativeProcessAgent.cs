@@ -39,9 +39,12 @@ internal static partial class NativeProcessAgent
                 File.Exists(Path.Combine(directory, "recorded-writers")) &&
                 (string?)parameters?["sessionId"] == File.ReadAllText(Path.Combine(directory, "recorded-writers")))
                 target = (string)parameters!["sessionId"]!;
+            var logged = peers is not null && method == "session/new" ? null : parameters?.DeepClone();
+            if (method == "session/resume" && logged?["mcpServers"] is JsonArray { Count: > 0 } tools)
+                foreach (var server in tools.OfType<JsonObject>()) server.Remove("args");
             File.AppendAllText(calls, new JsonObject
             {
-                ["pid"] = Environment.ProcessId, ["method"] = method, ["params"] = peers is not null && method == "session/new" ? null : parameters?.DeepClone(),
+                ["pid"] = Environment.ProcessId, ["method"] = method, ["params"] = logged,
             }.ToJsonString() + "\n");
             if (frame["id"] is null && (pilot is null || method != "session/cancel")) continue;
             void Reply(JsonObject result) => Console.WriteLine(new JsonObject

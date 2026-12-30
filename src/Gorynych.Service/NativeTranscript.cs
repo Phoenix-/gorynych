@@ -25,6 +25,8 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
     readonly HashSet<string> marked = new(StringComparer.Ordinal);
     readonly Dictionary<string, string> parents = new(StringComparer.Ordinal);
     bool hasState, opened, requiresRootBackground;
+    internal bool AwaitingQuiet { get; private set; }
+    internal bool ExplicitIdle { get; private set; }
     long bytes;
     int count;
 
@@ -33,7 +35,7 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
         // Every marker has a known, distinct session. Children can finish
         // earlier or later than their parent, including an empty replay.
         if (opened) return;
-        if (!isNew && (marked.Count != parents.Count + 1 || !hasState))
+        if (AwaitingQuiet || !isNew && (marked.Count != parents.Count + 1 || !hasState))
             throw Conductor.NativeHistoryUnavailable();
         opened = true;
         initialized.Clear();
@@ -69,19 +71,23 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
         }
         else if (kind == "state_update")
         {
-            // When reopening an unloaded thread Codex may report its
-            // previous loss of observability here, then an idle without
-            // background, then a current snapshot. Keep the updates in order.
-            // Neither the marker nor a foreground-only update can settle it.
-            if (session == root && streaming && follow && !isNew && !opened && !hasState && !requiresRootBackground &&
+            // On a normal reopen Codex may report the previous unload
+            // after the marker. Only a later state with a valid background
+            // list before the reply can settle it. A dispatched peer reset
+            // still requires explicit idle with an empty list.
+            var initialUnknown = session == root && streaming && follow && !isNew &&
+                !opened && !hasState && !requiresRootBackground && !item.PeerReset &&
                 UpdateMetadata.Text(row["state"]) == "unknown" && item.ForegroundInterval is null &&
                 row["stopReason"] is null && row["error"] is null &&
-                row["background"] is null or JsonArray { Count: 0 })
-                requiresRootBackground = true;
-            else
+                row["background"] is null or JsonArray { Count: 0 };
+            if (initialUnknown) requiresRootBackground = true;
+            else CheckState(session, row, peerReset: item.PeerReset);
+            if (session == root)
             {
-                CheckState(session, row);
-                if (session == root) hasState = !requiresRootBackground || row["background"] is JsonArray;
+                ExplicitIdle = UpdateMetadata.Text(row["state"]) == "idle" && row["background"] is JsonArray { Count: 0 };
+                if (item.PeerReset) AwaitingQuiet = true;
+                else if (ExplicitIdle) AwaitingQuiet = false;
+                hasState = !initialUnknown && (!requiresRootBackground || row["background"] is JsonArray);
             }
         }
         else if (kind is not ("session_info_update" or "usage_update" or "config_option_update" or "available_commands_update"))

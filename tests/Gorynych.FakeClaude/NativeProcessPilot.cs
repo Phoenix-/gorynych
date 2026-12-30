@@ -77,6 +77,16 @@ internal static partial class NativeProcessAgent
                     NewChild("after-child");
                     return;
                 case "session/resume" when selected is not null:
+                    if (parameters["mcpServers"] is JsonArray { Count: > 0 }) await pause("hold-peer");
+                    var opening = Path.Combine(home, "peer-opening.jsonl");
+                    if (File.Exists(opening))
+                    {
+                        // This capture includes its own marker and the live
+                        // status updates before the original adapter reply.
+                        foreach (var line in File.ReadLines(opening)) emit(JsonNode.Parse(line)!.AsObject(), root);
+                        reply([]);
+                        return;
+                    }
                     var headers = new HashSet<string>(StringComparer.Ordinal);
                     foreach (var row in Messages())
                     {
@@ -112,6 +122,34 @@ internal static partial class NativeProcessAgent
                         emit(new JsonObject { ["sessionUpdate"] = "replay_complete" }, child);
                     }
                     emit(new JsonObject { ["sessionUpdate"] = "replay_complete" }, root);
+                    var background = Path.Combine(home, "peer-background");
+                    if (File.Exists(background))
+                    {
+                        var stage = File.ReadAllText(background);
+                        if ((stage == "opening") == (parameters["mcpServers"] is not JsonArray { Count: > 0 }))
+                        {
+                            if (stage == "overwritten") State("idle");
+                            emit(new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "idle", ["background"] = null }, root);
+                            reply([]);
+                            return;
+                        }
+                    }
+                    var refresh = Path.Combine(home, "peer-refresh");
+                    if (File.Exists(refresh) && parameters["mcpServers"] is JsonArray { Count: > 0 })
+                    {
+                        var result = File.ReadAllText(refresh);
+                        // Codex can reset its projection while replacing the MCP set.
+                        // The first idle alone does not establish a quiet background.
+                        emit(new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "unknown", ["background"] = null }, root);
+                        emit(new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "idle", ["background"] = null }, root);
+                        await pause("hold-peer-reset");
+                        if (result != "complete")
+                        {
+                            reply([]);
+                            if (result == "late") State("idle");
+                            return;
+                        }
+                    }
                     if (Scenario == "resume-running" && !Messages().Any(r => (string?)r["messageId"] == "middle-0"))
                     {
                         awaiting.Add(root!);

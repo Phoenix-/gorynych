@@ -79,21 +79,96 @@ public sealed partial class ClientV2FaceTests
         lab.CheckDisk("old reply", PilotText);
     }
 
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", true)]
+    [DataRow("codex-acp", false)]
+    [DataRow("claude-acp", true)]
+    [DataRow("claude-acp", false)]
+    public async Task NativeProcessPilotReopenedEditorNeedsFreshIdleForPeers(string name, bool quiet)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        var root = sample.First;
+        var offer = new NativePeerCoordinator.Offer(ToolPipe());
+        await using var lab = sample.Prepare(name);
+        lab.PeerPins = [offer.Pin(name, root)];
+        File.WriteAllText(Path.Combine(sample.Home, "steering"), "chunk");
+        await lab.StartAsync(PilotMode, ct);
+        await using (var first = await lab.ClientAsync(PilotMode, true, ct))
+        {
+            await first.Resume(root, ct);
+            await lab.CheckHostAsync(first, 1, ct);
+            await DiscoveryClose(first, root, ct);
+        }
+        Assert.HasCount(1, lab.Calls("session/close"));
+        var events = File.ReadLines(Path.Combine(sample.Home, "pilot-events.jsonl"))
+            .Select(line => JsonNode.Parse(line)!).Where(e => (string?)e["sessionId"] == root)
+            .Select(e => e["update"]!.ToJsonString()).ToList();
+        if (!quiet) events.Add("""{"sessionUpdate":"terminal_update","terminalId":"log"}""");
+        events.Add("""{"sessionUpdate":"replay_complete"}""");
+        events.Add("""{"sessionUpdate":"state_update","state":"unknown","background":null}""");
+        events.Add("""{"sessionUpdate":"state_update","state":"idle","background":null}""");
+        events.Add(quiet ? """{"sessionUpdate":"state_update","state":"idle","background":[]}"""
+            : """{"sessionUpdate":"state_update","state":"idle","background":[{"type":"terminal","terminalId":"log"}]}""");
+        File.WriteAllLines(Path.Combine(sample.Home, "peer-opening.jsonl"), events);
+
+        await using var editor = await lab.ClientAsync(PilotMode, true, ct);
+        await editor.Resume(root, ct);
+        await lab.CheckHostAsync(editor, 1, ct);
+        var displayed = editor.Rows.Last(r => (string?)r["sessionUpdate"] == "state_update");
+        Assert.AreEqual("idle", (string?)displayed["state"]);
+        Assert.HasCount(quiet ? 0 : 1, displayed["background"]!.AsArray());
+        await using var owner = await lab.ClientAsync(PilotMode, false, ct);
+        if (quiet)
+        {
+            await Bind(owner, root, offer, ct);
+            CollectionAssert.AreEqual(new[] { "", "", offer.Server }, OpenServers(lab, root));
+            await LinkHarness.Until(() => editor.Rows.Count(r => (string?)r["state"] == "idle") == 4,
+                "confirmed reset after reopen").WaitAsync(ct);
+            CollectionAssert.AreEqual(NativeMessages(editor.Rows), NativeMessages(owner.Rows));
+        }
+        else
+        {
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => owner.Rpc.SendRequestAsync("session/resume",
+                offer.Resume(root, PeerExecutable()), ct));
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => PilotSend(owner, root, ct));
+            CollectionAssert.AreEqual(new[] { "", "" }, OpenServers(lab, root));
+        }
+        Assert.HasCount(2, NativeMessages(editor.Rows));
+        Assert.AreEqual(1, editor.Rows.Count(r => (string?)r["sessionUpdate"] == "replay_complete"));
+        Assert.IsEmpty(lab.Calls("session/prompt"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+        await lab.StopAsync(false);
+        lab.CheckDisk(offer.Token);
+    }
+
+    // Only the ordinary reopening can complete with a background hold.
     [TestMethod]
-    public void NativeStreamingRestoresABackgroundHoldAfterInitialUnknown()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void NativeStreamingRestoresABackgroundHoldAfterInitialUnknown(bool peerReset)
     {
         var transcript = new NativeTranscript(Session, follow: true, work: true, streaming: true);
         transcript.Project(new(Session, null, new() { ["sessionUpdate"] = "terminal_update", ["terminalId"] = "log" })
             { History = true });
         transcript.Project(new(Session, null, new() { ["sessionUpdate"] = "replay_complete" }));
         var lost = FollowRow("""{"sessionUpdate":"state_update","state":"unknown","background":null}""");
-        transcript.Project(new(Session, null, lost));
+        transcript.Project(new(Session, null, lost) { PeerReset = peerReset });
         transcript.Project(new(Session, null, FollowRow("""{"sessionUpdate":"state_update","state":"idle"}""")));
         transcript.Project(new(Session, null, FollowRow("""
             {"sessionUpdate":"state_update","state":"idle","background":[{"type":"terminal","terminalId":"log"}]}
             """)));
-        transcript.ValidateOpening();
         Assert.IsTrue(transcript.HasBackground);
+        Assert.IsFalse(transcript.ExplicitIdle);
+        Assert.AreEqual(peerReset, transcript.AwaitingQuiet);
+        if (peerReset)
+        {
+            Assert.IsFalse(transcript.CanSnapshot);
+            Assert.ThrowsExactly<JsonRpcException>(transcript.ValidateOpening);
+            return;
+        }
+        transcript.ValidateOpening();
         Assert.IsTrue(transcript.CanSnapshot);
         Assert.ThrowsExactly<JsonRpcException>(() => transcript.Project(new(Session, null, lost)));
         Assert.IsTrue(transcript.HasBackground);

@@ -103,6 +103,7 @@ internal sealed partial class SessionFeed
             return Task.CompletedTask;
         // A disconnect does not finish a turn, answer a permission request
         // or stop background work. Another reader may join this same pump.
+        if (stream.PeerOwner == reader) stream.DropPeerUnderGate();
         reader.CaughtUp?.TrySetResult();
         var drain = reader.Active ? reader.Finished.Task : Task.CompletedTask;
         // A pending replay, question or background job may retain this stream.
@@ -325,7 +326,7 @@ internal sealed partial class SessionFeed
         internal bool? ForegroundActive;
         internal Guid? SteerInterval;
         internal readonly HashSet<NativeSteer> SteeringInputs = [];
-        internal bool Idle;
+        internal bool Idle, ExplicitIdle;
         internal Task? PublishedTerminal; // clientsGate, set only by a root terminal
         internal bool CanSnapshot;
         internal readonly JsonObject Result = result;
@@ -366,6 +367,7 @@ internal sealed partial class SessionFeed
                 (KeyWrites is null || KeyWrites.CanClose(feed.SessionId, Frames)))
                 feed.unattended = new(Link, epoch, LastReadUnderGate);
             _ = RevokeKeysUnderGate();
+            if (PeerOwner is not null) DropPeerUnderGate(disconnect: true);
             feed.native = null;
             _ = lifetime.CancelAsync();
             SignalUnderGate();
@@ -463,9 +465,13 @@ internal sealed partial class SessionFeed
                         if (!CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
                         if (tail) next = cursor;
                         paced = tail && pace;
-                        GuardsInput = tail && guarded;
-                        GuardsClose = tail && guardedClose;
+                        // Publish alongside the cursor. A concurrent pull can
+                        // already be decoding a newer state outside this gate.
+                        ExplicitIdle = transcript.ExplicitIdle;
+                        GuardsInput = tail && guarded && !transcript.AwaitingQuiet;
+                        GuardsClose = tail && guardedClose && !transcript.AwaitingQuiet;
                         Restriction = restriction;
+                        if (restriction is not null && PeerOwner is not null) DropPeerUnderGate(disconnect: true);
                         if (rows.Count == 0 && !(initial && replay is not null))
                         {
                             if (tail && SteeringInputs.Count > 0) SignalUnderGate();
@@ -484,14 +490,14 @@ internal sealed partial class SessionFeed
                             // As in the host projection, a foreground must
                             // precede idle. A stop reason alone cannot bind
                             // a stale snapshot to a newly submitted prompt.
-                            Idle = activity == "idle";
+                            Idle = activity == "idle" && !transcript.AwaitingQuiet;
                             if (!Idle) PublishedTerminal = null;
                             else if (feed.PendingAdapterPrompt is { Insertion.ForwardedForAcceptance: true } pending &&
                                 pending.Route == Link && (ForegroundActive == true ||
                                     rows.Any(f => f.Session == feed.SessionId && f.Kind == "state_update" &&
                                         UpdateMetadata.Text(f.Value["state"]) is "running" or "requires_action")))
                                 PublishedTerminal = pending.NativeTurn;
-                            ForegroundActive = activity is "running" or "requires_action";
+                            ForegroundActive = transcript.AwaitingQuiet ? null : activity is "running" or "requires_action";
                             SteerInterval = activity == "running" ? interval : null;
                         }
                         var busy = work && ForegroundActive == true;
@@ -632,7 +638,8 @@ internal sealed partial class SessionFeed
                     feed.DetachNativeUnderGate(Client);
         }
 
-        internal async Task<JsonObject> ReplayAsync(Action<Func<Task>> afterAnswer, CancellationToken ct)
+        internal async Task<JsonObject> ReplayAsync(Action<Func<Task>> afterAnswer, CancellationToken ct,
+            NativePeerApprovals.Offer? peer = null)
         {
             try
             {
@@ -661,6 +668,7 @@ internal sealed partial class SessionFeed
                 ct.ThrowIfCancellationRequested();
                 if (!Current()) throw Conductor.NativeHistoryUnavailable();
                 var result = (Result ?? stream.Result).DeepClone().AsObject();
+                if (peer is not null) feed.EnrollPeer(stream, this, peer);
                 afterAnswer(ActivateAsync);
                 return result;
             }

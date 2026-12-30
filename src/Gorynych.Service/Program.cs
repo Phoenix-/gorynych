@@ -41,7 +41,8 @@ catch (UsageException e)
     Console.Error.Write(e.Help ?? CommandLine.Usage);
     return CommandLine.UsageExitCode;
 }
-if ((testIsolation || line.Flag("--native-test-mode") || line.Flag("--native-test-root") || line.Flag("--native-test-write-root") || line.Flag("--native-test-ingress")) &&
+if ((testIsolation || line.Flag("--native-test-mode") || line.Flag("--native-test-root") || line.Flag("--native-test-write-root") ||
+    line.Flag("--native-test-peer-pin") || line.Flag("--native-test-ingress")) &&
     !TestIsolation.Allows(line))
 {
     Console.Error.WriteLine("Gorynych test isolation requires an explicit non-default --pipe and --data where supported.");

@@ -14,7 +14,7 @@ public sealed partial class ClientV2FaceTests
     [DataRow("claude-acp")]
     public async Task NativePilotRollbackRestoresAStoppedStoreAfterNewInputs(string name)
     {
-        const string control = "stored";
+        const string control = OrdinaryFixture;
         const string before = "before pilot", key = "retained-key";
         const string during = "pilot input", correction = "pilot correction";
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
@@ -23,10 +23,8 @@ public sealed partial class ClientV2FaceTests
         await using var pilot = sample.Prepare(name);
         string Fixture(string file) => Path.Combine(sample.Home, file);
         string[] roots = [sample.First, sample.Second];
-        ProcessLab Control(string stage) => new(name, Fixture(stage), roots[0], cwd: pilot.Workspace)
-        {
-            StoredFixture = sample.Home,
-        };
+        ProcessLab Control(string stage) => new(name, sample.Home, roots[0],
+            dataFolder: Path.Combine(stage, "service"));
         await using var original = Control("original");
         await using var restored = Control("restore");
         var receipts = new Dictionary<string, string>();

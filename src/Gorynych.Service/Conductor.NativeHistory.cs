@@ -71,15 +71,15 @@ public sealed partial class Conductor
     // The test root can be read once or followed. Readers following the
     // same opening share its source, never their downstream writes.
     async Task<JsonObject> OpenNativeHistoryAsync(ClientConnection client, SessionUse use,
-        SessionOpenTiming timing, Action<Func<Task>> afterAnswer, CancellationToken ct)
+        SessionOpenTiming timing, Action<Func<Task>> afterAnswer, CancellationToken ct, NativePeerApprovals.Offer? peer)
     {
         if (NativePilot) await use.Feed.NativeResume.WaitAsync(ct);
-        try { return await OpenNativeReaderAsync(client, use, timing, afterAnswer, ct); }
+        try { return await OpenNativeReaderAsync(client, use, timing, afterAnswer, ct, peer); }
         finally { if (NativePilot) use.Feed.NativeResume.Release(); }
     }
 
     async Task<JsonObject> OpenNativeReaderAsync(ClientConnection client, SessionUse use,
-        SessionOpenTiming timing, Action<Func<Task>> afterAnswer, CancellationToken ct)
+        SessionOpenTiming timing, Action<Func<Task>> afterAnswer, CancellationToken ct, NativePeerApprovals.Offer? peer)
     {
         var feed = use.Feed;
         var record = use.Record;
@@ -95,7 +95,7 @@ public sealed partial class Conductor
                 HostPrompts: null or { Count: 0 } } current && current.Agent == record.Agent;
 
         await host.AwaitHostOfAsync(record, ct);
-        if (NativePilot) await feed.DrainRefetchTerminalAsync(client, ct);
+        if (NativePilot) await feed.DrainRefetchTerminalAsync(client, ct, peer is not null);
         bool follow = options.FollowNativeHistoryForTests;
         SessionFeed.NativeReader? reader = null;
         (HostLink Link, NativeIngress.Cursor Start)? opening = null;
@@ -105,7 +105,8 @@ public sealed partial class Conductor
         try
         {
             var neighbor = feed.Adopted is null && feed.ReturningNativeBackground is null ? PilotNeighbor(host, root) : null;
-            previous = follow && NativePilot ? feed.RefetchFor(client) : null;
+            previous = follow && NativePilot ? feed.RefetchFor(client, peer is not null) : null;
+            if (peer is not null && previous is null) throw NativeHistoryUnavailable();
             if (previous is not null)
             {
                 if (neighbor is not null || !previous.OnRoute() || feed.HasNativeWork || feed.AgentTurnRunning ||
@@ -173,14 +174,14 @@ public sealed partial class Conductor
             try
             {
                 reader = await StreamNativeAsync(client, use, host, previous, timing,
-                    () => previous?.OnRoute() ?? Ready(), ct);
+                    () => previous?.OnRoute() ?? Ready(), ct, peer);
             }
             finally { feed.Relaying = false; }
         }
         timing.FirstHistory = "native replay from start";
         if (reader is not null)
         {
-            var result = await reader.ReplayAsync(afterAnswer, ct);
+            var result = await reader.ReplayAsync(afterAnswer, ct, peer);
             if (NativePilot || client.NativeSteeringIds)
                 (result["_meta"] ??= new JsonObject())[GorynychProtocol.MetaSessionSteering] =
                     !feed.NativeViewOnly && SteeringAdapter(client, root, reader) is not null && NativeSteerSupported(reader.Link);

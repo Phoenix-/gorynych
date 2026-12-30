@@ -91,6 +91,8 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
 internal readonly record struct NativeSessionUpdate(string SessionId, string? OwnerSessionId, JsonObject Update)
 {
     public bool History { get; init; }
+    // Only the host can identify a reset during an admitted tool refresh.
+    internal bool PeerReset { get; init; }
     internal long Position { get; init; }
     // A connection-local interval, never a durable execution ID. A gap breaks attribution.
     public Guid? ForegroundInterval { get; init; }
@@ -397,30 +399,50 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         bool accepted = false;
         if (requestStart) parameters["_meta"]!.AsObject().Remove(Hosts.NativeHostRead.Key);
         NativeIngress.Cursor? after = null;
-        Task replay;
+        Task? replay = null;
         bool opening;
-        Action? acceptReplay;
+        Action? acceptReplay = null;
         // A direct opening and a child's first announcement compete for
         // the same address. Register the marker and root together.
         lock (nativeRoutes)
         {
             if (follow && subagents.RootOf(sessionId) is not null) throw Conductor.NativeHistoryUnavailable();
-            replay = session.BeginReplay(follow);
-            try
+            if (transfer is { } id)
+                relay = Ingress!.StagePeerRefresh(sessionId, id, openSessions.ContainsKey(sessionId));
+            if (relay is null)
             {
-                if (transfer is { } id)
+                replay = session.BeginReplay(follow);
+                try
                 {
-                    relay = Ingress!.StartRelay(sessionId, id, openSessions.ContainsKey(sessionId));
-                    acceptReplay = null;
+                    if (transfer is { } startId)
+                        relay = Ingress!.StartRelay(sessionId, startId, openSessions.ContainsKey(sessionId));
+                    else acceptReplay = Ingress?.BeginReplay(sessionId, out after, follow);
                 }
-                else acceptReplay = Ingress?.BeginReplay(sessionId, out after, follow);
+                catch { session.EndReplay(false); throw; }
             }
-            catch { session.EndReplay(false); throw; }
             opening = openSessions.TryAdd(sessionId, 0);
         }
-        if (name == "codex-acp" || Ingress is not null || ObserveNative is not null || ObserveBinding is not null || Shadow?.Current is not null)
-            foreach (var (child, projected) in sessions)
-                if (subagents.RootOf(child) == sessionId) projected.ResetReplayCompletion();
+        void ResetChildren()
+        {
+            if (name == "codex-acp" || Ingress is not null || ObserveNative is not null || ObserveBinding is not null || Shadow?.Current is not null)
+                foreach (var (child, projected) in sessions)
+                    if (subagents.RootOf(child) == sessionId) projected.ResetReplayCompletion();
+        }
+        // The adapter can still report a live update on the original
+        // subscription while this request waits behind a different write.
+        // Begin classifying history only after that final admission.
+        bool BeginRefresh()
+        {
+            lock (nativeRoutes)
+            {
+                if (!openSessions.ContainsKey(sessionId) || sessions.GetValueOrDefault(sessionId) != session ||
+                    !Ingress!.AdmitPeerRefresh(relay!)) return false;
+                replay = session.BeginReplay(follow);
+                ResetChildren();
+                return true;
+            }
+        }
+        if (replay is not null) ResetChildren();
         try
         {
             parameters["replayFrom"] = new JsonObject { ["type"] = "start" };
@@ -431,20 +453,26 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 // Check on the ordered RPC reader. A late marker must not turn
                 // a successful but incomplete response into a complete opening.
                 bool marked = false;
-                var pending = await upstream.StartRequestWithResultObserverAsync(V2.AcpMethods.Agent.SessionResume,
-                    parameters, reply =>
+                void Receipt(JsonNode? reply)
+                {
+                    marked = replay?.IsCompletedSuccessfully == true;
+                    if (relay is not null)
                     {
-                        marked = replay.IsCompletedSuccessfully;
-                        if (relay is not null)
-                        {
-                            Ingress!.EndRelay(relay, marked,
-                                reply is JsonObject answer ? Conductor.ReadOnlyOf(answer["_meta"]) : null);
-                            marked &= !relay.Failed;
-                            after = relay.End;
-                        }
-                        else if (follow) marked &= after is { } cursor && Ingress!.SealFollowReply(cursor);
-                        if (follow && marked) session.NativeReplayAnswered();
-                    }, ct);
+                        Ingress!.EndRelay(relay, marked,
+                            reply is JsonObject answer ? Conductor.ReadOnlyOf(answer["_meta"]) : null);
+                        marked &= !relay.Failed;
+                        after = relay.End;
+                    }
+                    else if (follow) marked &= after is { } cursor && Ingress!.SealFollowReply(cursor);
+                    if (follow && marked) session.NativeReplayAnswered();
+                }
+                if (relay is not null && parameters["mcpServers"] is JsonArray { Count: > 0 } && relay.Idle is null)
+                    throw Conductor.NativeHistoryUnavailable();
+                var pending = relay?.Idle is not null
+                    ? await upstream.StartForwardRequestAsync(V2.AcpMethods.Agent.SessionResume, parameters,
+                        BeginRefresh, ct, Receipt)
+                    : await upstream.StartRequestWithResultObserverAsync(V2.AcpMethods.Agent.SessionResume,
+                        parameters, Receipt, ct);
                 result = await pending;
                 if (!marked || result is not JsonObject)
                     throw new JsonRpcException(JsonRpcException.InternalError, "Incomplete native replay response.");
@@ -452,7 +480,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             else
             {
                 result = await upstream.SendRequestAsync(V2.AcpMethods.Agent.SessionResume, parameters, ct);
-                await WaitForPeerAsync(replay, ct);
+                await WaitForPeerAsync(replay!, ct);
             }
             if (result is JsonObject obj) obj["sessionId"] = sessionId;
             var opened = OpenResult(result, sessionId, request);
@@ -487,7 +515,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             if (opening) ForgetSession(sessionId);
             throw;
         }
-        finally { session.EndReplay(accepted); }
+        finally { if (replay is not null) session.EndReplay(accepted); }
     }
 
     void ForgetSession(string id)

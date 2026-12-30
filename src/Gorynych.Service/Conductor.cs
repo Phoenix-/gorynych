@@ -4014,7 +4014,8 @@ public sealed partial class Conductor : IAsyncDisposable
     /// from <c>{"type": "start"}</c>; a plain resume replays nothing.
     /// </summary>
     internal async Task<JsonNode?> ResumeAsync(ClientConnection client, ResumeSessionRequest request,
-        Action<Func<Task>> afterAnswer, CancellationToken ct, SessionOpenTiming timing)
+        Action<Func<Task>> afterAnswer, CancellationToken ct, SessionOpenTiming timing,
+        NativePeerApprovals.Offer? peer = null)
     {
         RefuseSystemPrompt(request.SystemPrompt);
         var after = ReplayFrom(request.Meta?[GorynychProtocol.MetaReplayFrom]);
@@ -4023,7 +4024,8 @@ public sealed partial class Conductor : IAsyncDisposable
         using var use = await UseClientSessionAsync(client, request.SessionId, request.Meta, ct, timing,
             nativeStart: client.IsV2 && after == 0);
         if (use.Feed.NativeHistoryOnly)
-            return await OpenNativeHistoryAsync(client, use, timing, afterAnswer, ct);
+            return await OpenNativeHistoryAsync(client, use, timing, afterAnswer, ct, peer);
+        if (peer is not null) throw NativeHistoryUnavailable();
         return await ResumeUnderUseAsync(client, request, use, after, afterAnswer, ct, timing);
     }
 

@@ -3,7 +3,9 @@
 This profile combines [multi-session discovery](native-multi-session.md)
 and [plain text submission](native-process-integration.md) on one hosted
 ACP v2 connection. It is an experiment with a dedicated pipe, directory
-and adapter. The ordinary service and the peer tools are outside this run.
+and adapter. By default this profile has no peer tools. A separate
+[coordinator experiment](native-peer-resume.md) enables them for
+explicitly selected roots.
 See the [daily pilot TODO](native-pilot-todo.md) for the switch to two
 existing sessions and the deferred migration work.
 
@@ -89,6 +91,9 @@ pilot and a restored instance sequentially, with three private data
 directories and three different pipes. An independent scripted adapter
 keeps the native history across all three instances. The original and
 restored instances use the same test binary with SQLite available.
+As in the [switch rehearsal](native-switch-rehearsal.md), the ordinary
+phases can also use an isolated copy of a previous service binary selected
+by `GORYNYCH_TEST_ORDINARY_EXE`.
 
 * Open two roots with identical first inputs and different replies.
   Use the same idempotency key and prompt on both. Retain the service
@@ -111,8 +116,15 @@ restored instances use the same test binary with SQLite available.
   its respective marker. Repeating each old key must return the old
   receipt for that root without an extra prompt to the adapter.
 
-This is a storage-mode test. It cannot certify a different installed
-build or a switch involving actual work, pending mail or stopped agents.
+The ordinary phases also passed on Windows with a private copy of
+`a04c1a71`. Each backup had 19 files. Both profiles retained distinct
+receipt IDs for the same key on two different roots. The second reader
+saw all messages and the old keys triggered no extra native input.
+
+These synthetic checks cannot certify a switch involving actual work.
+In particular, count `handoffUncertain` separately. The [held message
+control](native-switch-rehearsal.md) has one pending letter and one
+uncertain handoff already marked `delivered`.
 Never restore a native harness history to the time of the service backup.
 Reconcile all inputs received since the copy against each root's current
 history. Treat missing evidence as unresolved and avoid automatic retries.
@@ -309,7 +321,8 @@ restart](native-mailbox-recovery.md#mail-to-a-created-tab). Losing the
 host also requires the user to select that tab again. The
 [delegation test](native-delegation-client.md) adds an independent
 coordinator and retained report. Both use direct client connections.
-The pilot itself never offers peer tools.
+Neither the editor bridge nor an ordinary pilot opening grants access
+to the peer tools.
 
 For just the pilot on a managed build, run the following command at the
 repository root.

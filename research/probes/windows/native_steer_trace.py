@@ -72,9 +72,9 @@ def check_user(data):
             and answers[-1][1].strip() == code, "user correction was not answered")
 
 
-def check_pair(sender, target):
-    a, left, replies, outgoing = check_stream(sender, False)
-    b, right, answers, incoming = check_stream(target, True)
+def check_pair(sender, target, stream=check_stream):
+    a, left, replies, outgoing = stream(sender, False)
+    b, right, answers, incoming = stream(target, True)
     require(a != b and [t[2] for t in outgoing] == ["send_message"] and
             [t[2] for t in incoming] == ["list_agents", "reply_message"], "unexpected peers")
     _, origin, _, send, first = outgoing[0]

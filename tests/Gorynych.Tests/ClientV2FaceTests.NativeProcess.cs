@@ -13,26 +13,25 @@ public sealed partial class ClientV2FaceTests
 {
     // One workspace, one named pipe and a private service directory.
     // Rollback tests can restore an offline copy before the ordinary service starts.
-    sealed class ProcessLab(string name, string home, string root, string? entry = null, string? cwd = null) : IAsyncDisposable
+    sealed class ProcessLab(string name, string home, string root, string? entry = null, string? cwd = null,
+        string dataFolder = "service") : IAsyncDisposable
     {
         internal readonly string Pipe = "gyn207-" + Guid.NewGuid().ToString("N");
-        internal readonly string Data = Directory.CreateDirectory(Path.Combine(home, "service")).FullName;
+        internal readonly string Data = Directory.CreateDirectory(Path.Combine(home, dataFolder)).FullName;
         internal readonly string Workspace = cwd ?? Directory.CreateDirectory(Path.Combine(home, "workspace")).FullName;
         internal readonly string Root = root;
         internal bool ScriptedPeers { get; init; }
-        // Only the storage control uses the ordinary service. Its distinct
-        // directory shares just the fake adapter's source with the pilot.
-        internal string? StoredFixture { get; init; }
         internal string? Recording { get; init; }
         internal string? TreeRecording { get; init; }
         internal string[] OtherRoots { get; init; } = [];
         internal string[] PilotWriters { get; set; } = [];
         internal string[] PilotViewers { get; set; } = [];
+        internal string[] PeerPins { get; set; } = [];
         readonly string exe = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_EXE") ?? BridgeTests.ServiceExe();
         Process? service;
         Task<string>? stderr;
         string? slot;
-        bool detached;
+        bool detached, ordinary;
         readonly HashSet<string> hosts = new(StringComparer.Ordinal);
 
         internal async Task CheckHostAsync(ProcessReader reader, int expected, CancellationToken ct)
@@ -44,12 +43,12 @@ public sealed partial class ClientV2FaceTests
             while (true)
             {
                 status = (await reader.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), timeout.Token))!;
-                var agents = status["agents"]!.AsArray();
-                if (StoredFixture is null) Assert.HasCount(1, agents);
-                else
-                    foreach (var other in agents.Where(a => (string?)a!["name"] != name))
-                        Assert.IsEmpty(other!["hosts"]!.AsArray(), "Only the scripted adapter should run.");
-                attached = agents.Single(a => (string?)a!["name"] == name)!["hosts"]!.AsArray();
+                var catalog = status["agents"]!.AsArray();
+                if (ordinary)
+                    Assert.IsFalse(catalog.Any(agent => (string?)agent!["name"] != name &&
+                        agent?["hosts"] is JsonArray { Count: > 0 }));
+                var selected = ordinary ? catalog.Single(agent => (string?)agent!["name"] == name) : catalog.Single();
+                attached = selected!["hosts"]!.AsArray();
                 if (attached.Count > 0) break;
                 await Task.Delay(50, timeout.Token);
             }
@@ -69,23 +68,19 @@ public sealed partial class ClientV2FaceTests
             string[] args = [command, "--pipe", Pipe, "--data", Data, "--agents", name, "--default-agent", name,
                 "--hosts", "on", "--upstream-acp-v2", name, "--no-peers", "--no-channel",
                 $"--{name}-executable", entry ?? ClaudeHeadlessTests.FakeClaude()];
-            var info = new ProcessStartInfo(exe, args)
+            if (mode == OrdinaryFixture)
+                Assert.IsNull(entry, "A rollback rehearsal can only open the synthetic adapter.");
+            else args = [.. args, "--native-test-mode", mode];
+            var binary = mode == OrdinaryFixture ? Environment.GetEnvironmentVariable("GORYNYCH_TEST_ORDINARY_EXE") ?? exe : exe;
+            var info = new ProcessStartInfo(binary, args)
             {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
                 RedirectStandardInput = command == "acp", RedirectStandardOutput = command == "acp",
             };
-            if (StoredFixture is not null)
+            if (mode == OrdinaryFixture)
             {
-                Assert.IsNull(entry);
-                Assert.AreEqual("stored", mode);
-                Assert.AreEqual(Path.GetDirectoryName(home), StoredFixture);
-                Assert.IsTrue(File.Exists(Path.Combine(StoredFixture, "pilot.json")));
+                Assert.IsTrue(File.Exists(Path.Combine(home, "pilot.json")));
                 info.Environment["GORYNYCH_TEST_REQUIRE_ISOLATION"] = "1";
-            }
-            else
-            {
-                info.ArgumentList.Add("--native-test-mode");
-                info.ArgumentList.Add(mode);
             }
             if (mode is "read" or "continue" or "read-many")
             {
@@ -100,6 +95,12 @@ public sealed partial class ClientV2FaceTests
             }
             if (mode == "pilot")
             {
+                if (command == "serve")
+                    foreach (var pin in PeerPins)
+                    {
+                        info.ArgumentList.Add("--native-test-peer-pin");
+                        info.ArgumentList.Add(pin);
+                    }
                 foreach (var id in PilotViewers)
                 {
                     info.ArgumentList.Add("--native-test-root");
@@ -122,7 +123,7 @@ public sealed partial class ClientV2FaceTests
                 var tool = Path.Combine(home, TestDirs.Exe(name.Split('-')[0]));
                 if (!File.Exists(tool)) File.WriteAllText(tool, "");
                 info.Environment["PATH"] = home + Path.PathSeparator + info.Environment["PATH"];
-                info.Environment["GORYNYCH_TEST_NATIVE_FIXTURE"] = StoredFixture ?? home;
+                info.Environment["GORYNYCH_TEST_NATIVE_FIXTURE"] = home;
                 if (ScriptedPeers) info.Environment["GORYNYCH_TEST_NATIVE_PEERS_EXE"] = exe;
                 info.Environment["GORYNYCH_TEST_NATIVE_RECORDING"] = Recording;
                 info.Environment["GORYNYCH_TEST_NATIVE_TREE_RECORDING"] = TreeRecording;
@@ -133,6 +134,7 @@ public sealed partial class ClientV2FaceTests
         internal async Task<int> StartAsync(string mode, CancellationToken ct)
         {
             Assert.IsNull(service);
+            ordinary = mode == OrdinaryFixture;
             service = Process.Start(Command("serve", mode))!;
             detached = false;
             stderr = service.StandardError.ReadToEndAsync();
@@ -210,7 +212,11 @@ public sealed partial class ClientV2FaceTests
                     ["_meta"] = requests ? null : new JsonObject { [GorynychProtocol.MetaRequests] = false },
                 }, ct);
                 Assert.AreEqual(2, (int?)response?["protocolVersion"]);
-                if (StoredFixture is not null) return reader;
+                if (mode == OrdinaryFixture)
+                {
+                    Assert.AreEqual(true, (bool?)response?["_meta"]?[GorynychProtocol.MetaArchive]);
+                    return reader;
+                }
                 Assert.IsNull(response?["capabilities"]?["_meta"]?[GorynychProtocol.CapPromptReceipt]);
                 Assert.IsNull(response?["_meta"]?[GorynychProtocol.MetaArchive]);
                 if (mode == PilotMode || mode == "new" && steeringIds && !bridge)
@@ -321,8 +327,13 @@ public sealed partial class ClientV2FaceTests
             Rpc.SendRequestAsync("session/resume", NativeHistoryCase.Request(root), ct);
         internal Task WaitForTurn(CancellationToken ct) =>
             LinkHarness.Until(() => Rows.Any(TurnEnd), "completed native turn", 90000).WaitAsync(ct);
+        // A live bridge can automatically start a replacement service.
+        // Let a test close it before an intentional final shutdown while
+        // retaining await using for the error path.
+        int disposed;
         public async ValueTask DisposeAsync()
         {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
             await Rpc.DisposeAsync();
             if (process is null) return;
             if (!process.WaitForExit(5000)) process.Kill();

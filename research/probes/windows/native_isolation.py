@@ -70,6 +70,22 @@ TRANSPORT = {
     "NativeProcessPilotSteerDoesNotReplayAfterServiceLoss": 4,
     "NativeProcessPilotSteerRestoresBothTabs": 4,
     "NativeProcessPilotSteerCannotBorrowThePilotGrant": 6,
+    "NativeProcessPilotSteerReloadsAfterLosingALongBusyTab": 4,
+    "NativePilotPeerPinsAreExplicitAndVolatile": 1,
+    "NativePilotPeerRefreshRechecksIdleAtTheAdapterWriter": 6,
+    "NativePilotPeerInputBetweenReservationAndAdapterWriteIsLive": 2,
+    "NativePilotPeerWaitsForPublicationOnTheEarlierReader": 2,
+    "NativePilotPeerCleansFailedUpstreamOpens": 2,
+    "NativePilotPeerResetBindsToTheOrderedReply": 4,
+    "NativeProcessPilotPeersRequireConfirmedIdleAfterReset": 4,
+    "NativeProcessPilotPeersRequireReportedBackground": 6,
+    "NativeProcessPilotPeersRequireFreshIdleBinding": 4,
+    "NativeProcessPilotPeersRejectUnsignedOrMisaddressedServers": 2,
+    "NativeProcessPilotPeersRequireOneDedicatedConnection": 2,
+    "NativeProcessPilotPeersLeaveActiveTurnAlone": 2,
+    "NativeProcessPilotPeersDisconnectWithoutInterruptingTheEditor": 4,
+    "NativeProcessPilotPeersNeedFreshGrantsOnReturn": 4,
+    "NativeProcessPilotPeersRequireFreshGrantsAfterClose": 2,
 }
 COORDINATION = {
     "NativeProcessMailboxSurvivesFreshRuntime": 6,
@@ -94,6 +110,9 @@ COORDINATION = {
     "NativeProcessMailboxSteerObserverRetiresWithTheTurn": 2,
     "NativeProcessPeersSteerTwoExistingRoots": 6,
     "NativeProcessPeersSteerDuringAnOpenTool": 2,
+    "NativeProcessPilotPeersSteerTwoBoundRoots": 4,
+    "NativeProcessPilotPeersSteerAfterResume": 2,
+    "NativeProcessPilotPeersSteerOnOneHost": 2,
 }
 
 

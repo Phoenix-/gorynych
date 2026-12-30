@@ -221,6 +221,20 @@ internal sealed class ClientConnection
     };
 
     internal bool NativeSteeringIds { get; private set; }
+    // A peer enrollment uses a dedicated direct connection. Its end also
+    // invalidates that external coordinator's authority over this reader.
+    // null until the first opening, "" on a regular multi-tab connection,
+    // the selected ID on a dedicated one. Coordinate even different roots,
+    // since the normal lifecycle semaphore is per session.
+    string? peerRoot;
+
+    void ChooseNativeReader(string opening)
+    {
+        if (!conductor.NativePilot) return;
+        var prior = Interlocked.CompareExchange(ref peerRoot, opening, null);
+        if (prior is not null && (prior.Length != 0 || opening.Length != 0))
+            throw Conductor.NativeHistoryUnavailable();
+    }
 
     // Restrict the isolated process to the selected root, even before a
     // client initializes or when an old catalog survives a service restart.
@@ -495,6 +509,19 @@ internal sealed class ClientConnection
         });
     }
 
+    // Another RPC can have observed this reader's reply before
+    // AfterResult activates it. Await only its already registered opening.
+    // A lost connection cannot keep the requesting RPC waiting.
+    internal async Task AwaitNativeReaderAsync(string root, CancellationToken ct)
+    {
+        if (nativeOpenings?.GetValueOrDefault(root) is not { } opening)
+            throw Conductor.NativeHistoryUnavailable();
+        var active = opening.Active.Task;
+        if (await Task.WhenAny(active, Rpc.Completion).WaitAsync(ct) != active || !await active ||
+            !ReferenceEquals(nativeOpenings.GetValueOrDefault(root), opening))
+            throw Conductor.NativeHistoryUnavailable();
+    }
+
     async ValueTask<bool> AfterNativeOpenAsync(string session, long sequence, CancellationToken ct)
     {
         return nativeOpenings is not null && nativeOpenings.TryGetValue(session, out var open) && open.Order.MayPrecede(sequence) &&
@@ -506,6 +533,7 @@ internal sealed class ClientConnection
         switch (request.Method)
         {
             case AcpMethods.Agent.SessionNew:
+                ChooseNativeReader("");
                 var create = request with { Params = V2ClientProjection.SessionRequest(request.Params) };
                 var created = await conductor.NewSessionAsync(this, create.ParamsAs<NewSessionRequest>(), request.AfterResult, ct);
                 var result = V2ClientProjection.SessionResult(AcpJson.ToNode(created));
@@ -540,8 +568,10 @@ internal sealed class ClientConnection
                 }
                 finally { configGate.Release(); }
             case AcpMethods.Agent.SessionResume:
+                var peer = conductor.CheckNativePeers(this, RequireSession(request), request.Params?["mcpServers"]);
                 var parameters = V2ClientProjection.SessionRequest(request.Params);
                 var resume = (request with { Params = parameters }).ParamsAs<ResumeSessionRequest>();
+                if (peer is not null && parameters["replayFrom"] is null) throw Conductor.NativeHistoryUnavailable();
                 if (parameters["replayFrom"] is { } replay)
                 {
                     if (replay is not JsonObject || UpdateMetadata.Text(replay["type"]) != "start")
@@ -554,7 +584,17 @@ internal sealed class ClientConnection
                 try
                 {
                     if (!held.ContainsKey(resume.SessionId)) ResetV2Requests(resume.SessionId);
-                    var resumed = V2ClientProjection.SessionResult(await conductor.ResumeAsync(this, resume, request.AfterResult, ct, timing!));
+                    ChooseNativeReader(peer is null ? "" : resume.SessionId);
+                    JsonObject resumed;
+                    try
+                    {
+                        resumed = V2ClientProjection.SessionResult(await conductor.ResumeAsync(this, resume, request.AfterResult, ct, timing!, peer));
+                    }
+                    catch
+                    {
+                        if (peer is not null) Interlocked.Exchange(ref peerRoot, null);
+                        throw;
+                    }
                     TrackNativeOpening(request, resume.SessionId);
                     return resumed;
                 }
@@ -572,7 +612,19 @@ internal sealed class ClientConnection
                     if (held.ContainsKey(closing))
                     {
                         BeginV2Close(closing);
-                        try { await conductor.CloseV2Async(this, closing, ct); }
+                        try
+                        {
+                            if (Volatile.Read(ref peerRoot) == closing)
+                            {
+                                // This dedicated connection is leaving. It
+                                // must never cancel an editor's current turn.
+                                await WithdrawV2RequestsAsync(closing);
+                                await conductor.Feed(closing).DetachV2Async(this, ct);
+                                await conductor.CloseAsync(this, closing, ct);
+                                request.AfterResult(() => Rpc.DisposeAsync().AsTask());
+                            }
+                            else await conductor.CloseV2Async(this, closing, ct);
+                        }
                         finally
                         {
                             EndV2Close(closing);

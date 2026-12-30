@@ -15,14 +15,15 @@ internal sealed partial class SessionFeed
     // host's internal prompt result. Only join that particular turn. An
     // idle snapshot before the next prompt starts is no reason to await it.
     // The usual route, work and turn checks still run under OpenGate.
-    internal async Task DrainRefetchTerminalAsync(ClientConnection client, CancellationToken ct)
+    internal async Task DrainRefetchTerminalAsync(ClientConnection client, CancellationToken ct, bool bindPeer = false)
     {
         NativeStream stream;
         Task ending;
         lock (clientsGate)
         {
-            if (native is not { Partial: true, Idle: true, CurrentUnderGate: true,
+            if (native is not { Idle: true, CurrentUnderGate: true,
                     PublishedTerminal: { IsCompleted: false } terminal } current ||
+                !current.Partial && !bindPeer && !current.ClearPeers ||
                 current.Readers.ContainsKey(client) || nativeUse is not null) return;
             stream = current;
             ending = terminal;
@@ -32,11 +33,11 @@ internal sealed partial class SessionFeed
             if (!stream.CurrentUnderGate) throw Conductor.NativeHistoryUnavailable();
     }
 
-    internal NativeStream? RefetchFor(ClientConnection client)
+    internal NativeStream? RefetchFor(ClientConnection client, bool bindPeer = false)
     {
         lock (clientsGate)
         {
-            if (native is not { Partial: true } stream) return null;
+            if (native is not { } stream || !stream.Partial && !bindPeer && !(stream.ClearPeers && stream.Idle)) return null;
             if (stream.AwaitingCreator || stream.Readers.ContainsKey(client) || !stream.CurrentUnderGate ||
                 stream.Readers.Values.Any(r => r.Paused) || stream.KeyOpening is not null)
                 throw Conductor.NativeHistoryUnavailable();

@@ -51,12 +51,14 @@ def bridge(home, stage, role):
     with prefix.with_suffix(".jsonl").open("xb", buffering=0) as trace:
         try:
             require(not stopping(), "Opening withdrawn.")
-            relay(args, env, workspace, root, prefix, trace, stopping)
+            relay(args, env, workspace, [root], prefix, trace, stopping)
         finally:
             prefix.with_suffix(".closed").touch()
 
 
-def relay(args, env, workspace, root, prefix, trace, stopping):
+def relay(args, env, workspace, roots, prefix, trace, stopping):
+    allowed = set(roots)
+    require(allowed and len(allowed) == len(roots), "Expected distinct addresses.")
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=workspace, env=env,
                           creationflags=subprocess.CREATE_NO_WINDOW) as tool:
         prefix.with_suffix(".pid").write_text(str(tool.pid), encoding="ascii")
@@ -72,14 +74,13 @@ def relay(args, env, workspace, root, prefix, trace, stopping):
 
         threading.Thread(target=withdraw, daemon=True).start()
         lock = threading.Lock()
-        opened = None
+        opening = {}
 
         def record(direction, frame):
             with lock:
                 trace.write((json.dumps({"direction": direction, "rpc": frame}) + "\n").encode())
 
         def upstream():
-            nonlocal opened
             try:
                 seen = set()
                 # A withdrawal can arrive while Zed still holds its write end.
@@ -96,10 +97,11 @@ def relay(args, env, workspace, root, prefix, trace, stopping):
                         require(params["protocolVersion"] == 2, "Expected ACP v2.")
                         params.setdefault("_meta", {})["gorynych/requests"] = False
                         raw = (json.dumps(frame) + "\n").encode()
-                    elif (method == "session/resume" and opened is None and params.get("sessionId") == root
+                    elif (method == "session/resume" and params.get("sessionId") in allowed
+                          and params["sessionId"] not in opening
                           and Path(params.get("cwd", "")) == workspace
                           and params.get("replayFrom") == {"type": "start"} and not params.get("mcpServers")):
-                        opened = frame["id"]
+                        opening[params["sessionId"]] = key
                     elif method != "session/list":
                         record("blocked", {"method": method})
                         return
@@ -113,19 +115,26 @@ def relay(args, env, workspace, root, prefix, trace, stopping):
                 tool.stdin.close()
 
         threading.Thread(target=upstream, daemon=True).start()
-        replayed = False
+        replayed, joined = set(), set()
         for raw in tool.stdout:
             frame = json.loads(raw)
             params = frame.get("params", {})
-            require(params.get("sessionId", root) == root, "Unexpected session from the bridge.")
+            if "sessionId" in params:
+                require(params["sessionId"] in allowed, "Unexpected session from the bridge.")
             if frame.get("method") == "session/update" and params["update"]["sessionUpdate"] == "replay_complete":
-                replayed = True
+                address = params["sessionId"]
+                require(address in opening and address not in replayed, "Unexpected replay boundary.")
+                replayed.add(address)
             record("response", frame)
             sys.stdout.buffer.write(raw)
             sys.stdout.buffer.flush()
-            if opened is not None and frame.get("id") == opened and frame.get("result", {}).get("sessionId") == root:
-                require(replayed, "Open without a replay boundary.")
-                prefix.with_suffix(".joined").touch(exist_ok=False)
+            result = frame.get("result")
+            root = result.get("sessionId") if isinstance(result, dict) else None
+            if root in allowed and root in opening and frame.get("id") == opening[root]:
+                require(root in replayed and root not in joined, "Open without a unique replay boundary.")
+                joined.add(root)
+                if joined == allowed:
+                    prefix.with_suffix(".joined").touch(exist_ok=False)
         require(tool.wait(10) == 0, "Bridge failed.")
 
 
@@ -144,8 +153,6 @@ def window(home, stage):
     workspace.mkdir(exist_ok=True)
     (workspace / "PAIR-207.txt").write_text(
         "Isolated Gorynych pair. Open both threads. Observe only. The test drives all input.\n", encoding="utf-8")
-    config = profile / "config"
-    config.mkdir(parents=True)
     servers = {}
     for role in ROLES:
         target = endpoint(home, stage, role)
@@ -154,6 +161,12 @@ def window(home, stage):
             "args": ["-B", "-u", str(Path(__file__).resolve()), "--bridge", home.name, stage, role],
             "auto_import_sessions": True,
         }
+    return zed_window(profile, workspace, servers)
+
+
+def zed_window(profile, workspace, servers):
+    config = profile / "config"
+    config.mkdir(parents=True)
     settings = {
         "feature_flags": {"acp-beta": "on"},
         "auto_update": False, "telemetry": {"diagnostics": False, "metrics": False},
@@ -172,30 +185,57 @@ def window(home, stage):
 def exercise(home, stage, role):
     # Run the same command without a GUI to check the observer before involving Zed.
     target = endpoint(home, stage, role)
-    process = subprocess.Popen([sys.executable, "-B", "-u", __file__, "--bridge", home.name, stage, role],
+    return exercise_opens([__file__, "--bridge", home.name, stage, role], [target])
+
+
+def exercise_opens(command, targets):
+    process = subprocess.Popen([sys.executable, "-B", "-u", *command],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
 
     def send():
+        counter = 0
+
+        def call(method, params):
+            nonlocal counter
+            key, counter = counter, counter + 1
+            request = dict(jsonrpc="2.0", method=method, params=params, id=key)
+            process.stdin.write((json.dumps(request) + "\n").encode())
+            process.stdin.flush()
+            while True:
+                line = process.stdout.readline()
+                require(line, "Editor command quit before answering.")
+                frame = json.loads(line)
+                if "id" in frame:
+                    require(frame["id"] == key and "result" in frame, "Editor RPC failed.")
+                    return frame["result"]
+
         try:
-            for n, (method, params) in enumerate((
-                    ("initialize", {"protocolVersion": 2, "info": {"name": "pair-check", "version": "1"},
-                                    "capabilities": {}}),
-                    ("session/list", {}),
-                    ("session/resume", {"sessionId": target["root"], "cwd": target["workspace"],
-                                        "replayFrom": {"type": "start"}}))):
-                request = dict(jsonrpc="2.0", method=method, params=params, id=n)
-                process.stdin.write((json.dumps(request) + "\n").encode())
-                process.stdin.flush()
-                while True:
-                    line = process.stdout.readline()
-                    require(line, "Editor command quit before answering.")
-                    frame = json.loads(line)
-                    if "id" in frame:
-                        require(frame["id"] == n and "result" in frame, "Editor RPC failed.")
-                        break
+            call("initialize", {"protocolVersion": 2, "info": {"name": "pair-check", "version": "1"},
+                                "capabilities": {}})
+            # Filtering a native catalog can leave whole pages empty.
+            # Only a missing or null nextCursor finishes the scan.
+            expected = {target["root"]: Path(target["workspace"]) for target in targets}
+            listed, used = set(), set()
+            params = {}
+            while True:
+                page = call("session/list", params)
+                for item in page["sessions"]:
+                    root = item["sessionId"]
+                    require(root in expected and Path(item["cwd"]) == expected[root], "Unexpected thread.")
+                    listed.add(root)
+                cursor = page.get("nextCursor")
+                if cursor is None:
+                    break
+                require(isinstance(cursor, str) and cursor not in used, "Invalid or repeated list cursor.")
+                used.add(cursor)
+                params = {"cursor": cursor}
+            require(listed == set(expected), "Missing thread.")
+            for target in targets:
+                call("session/resume", {"sessionId": target["root"], "cwd": target["workspace"],
+                                        "replayFrom": {"type": "start"}})
             for _ in process.stdout:
                 pass
-        except (OSError, ValueError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             process.stdin.close()
 
     threading.Thread(target=send, daemon=True).start()

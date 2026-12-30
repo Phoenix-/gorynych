@@ -421,6 +421,11 @@ list before the adapter answers. Listed work retains its hold.
 
 A child's state, a title or a status in `_meta` cannot discharge that
 requirement. Even a complete snapshot after the reply comes too late.
+A [peer refresh](native-peer-resume.md) can have a similar sequence.
+When the host marks that reset, the new reader must see explicit idle with
+an empty list. A background hold lets an ordinary viewer resume but blocks
+changes to the peer tools. Neither path retries the previous input.
+
 An established reader, an existing foreground interval and a creation
 are outside this exception. The client must still receive a successful
 response before sending input. A viewer remains read-only.

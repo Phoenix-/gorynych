@@ -114,6 +114,7 @@ internal sealed class CommandLine
             case "--env":
             case "--native-test-root":
             case "--native-test-write-root":
+            case "--native-test-peer-pin":
                 option = new Option<string[]>(name) { Arity = ArgumentArity.OneOrMore, AllowMultipleArgumentsPerToken = false, CustomParser = r => r.Tokens.Select(t => t.Value).ToArray() };
                 break;
             default:
@@ -124,11 +125,11 @@ internal sealed class CommandLine
         if (name.StartsWith("--native-test-", StringComparison.Ordinal)) option.Hidden = true;
         option.Validators.Add(r =>
         {
-            bool selector = name is "--native-test-root" or "--native-test-write-root";
+            bool selector = name is "--native-test-root" or "--native-test-write-root" or "--native-test-peer-pin";
             if (!selector && name != "--env" && r.IdentifierTokenCount > 1)
                 r.AddError($"{name} may be specified once");
             if (selector && r.Tokens.Count != r.IdentifierTokenCount)
-                r.AddError($"Each {name} requires one session ID.");
+                r.AddError(name == "--native-test-peer-pin" ? $"Each {name} requires one pin." : $"Each {name} requires one session ID.");
             if (r.Tokens.Any(t => t.Value.Length == 0 || t.Value.StartsWith("--", StringComparison.Ordinal))) r.AddError($"{name} requires a value");
         });
         return option;
@@ -187,7 +188,8 @@ internal sealed class CommandLine
         var serviceFlags = ServiceFlags.Concat(["--console"]).ToArray();
         // Isolated process fixtures only. Keep these out of settings, saved options and tasks.
         var launchValues = ServiceValues.Concat(["--native-test-mode", "--native-test-root", "--native-test-write-root"]);
-        Declare(root, launchValues, serviceFlags);
+        var directValues = launchValues.Append("--native-test-peer-pin");
+        Declare(root, directValues, serviceFlags);
         Command Add(Command parent, string name, IEnumerable<string> values, IEnumerable<string> flags, bool positional = false)
         {
             var command = new Command(name) { Description = name switch { "serve" => "Run the service", "acp" => "Run the ACP bridge", "peer" => "Connect or manage machine peers", "status" => "Show service status", "doctor" => "Diagnose the installation", "setup" => "Configure the installation", "host" => "Run an adapter host", _ => name + " service resources" } };
@@ -195,7 +197,7 @@ internal sealed class CommandLine
             Declare(command, values, flags, positional);
             return command;
         }
-        Add(root, "serve", launchValues, serviceFlags);
+        Add(root, "serve", directValues, serviceFlags);
         Add(root, "acp", launchValues.Append("--agent"), ServiceFlags);
         var peer = Add(root, "peer", ServiceValues, ServiceFlags);
         Add(peer, "add", ["--data", "--env"], [], true);

@@ -79,12 +79,14 @@ The probe makes a pair of disposable service directories under
 and a missing-library failure in the runtime copy. Both test phases use
 the second copy. The queue retains its own SQLite library. The probe
 selects scripted inputs only and leaves the two TRX reports and smoke logs
-in the printed directory. The transport phase covers 154 cases. There
-are 31 discovery checks and 117 [pilot checks](native-pilot.md) on one
-hosted adapter at a time. Of those pilot cases, 47 cover
-[steering](native-steering.md). Six further checks verify that other
-profiles cannot borrow the pilot's steering grant.
-The queue phase has 104 cases. The original 26 cover delivery, interruption
+in the printed directory. The transport phase covers 213 cases.
+There are 31 discovery checks, 78 [pilot checks](native-pilot.md),
+57 [steering checks](native-steering.md) including six denials outside
+the pilot, and 47 [peer opening checks](native-peer-resume.md). These
+last checks exercise authorization, idle admission, closing and recovery
+before mail can be delivered.
+
+The queue phase has 112 cases. The original 26 cover delivery, interruption
 and the [round trip between two services](native-mailbox-input.md#a-question-and-a-reply-across-two-runtimes).
 Another 44 exercise authorization after restart, competing input,
 [mail to created tabs](native-mailbox-recovery.md#mail-to-a-created-tab),
@@ -100,7 +102,9 @@ list and loss of either creator before and during dispatch. Two further
 delegation and replay it again after replacing the services and hosts.
 Twenty-two [steered mail cases](native-steering.md#steered-mail) check
 the opening and dispatch, interruption, two existing roots and an open
-tool call on a newly created pair.
+tool call on a newly created pair. Eight further checks exercise two
+[reopened roots](native-peer-resume.md) with separate permissions,
+including two sessions on one adapter host.
 
 Both phases require every selected case to pass. The check compares
 the number of cases per method and rejects duplicate case names, missing
