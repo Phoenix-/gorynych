@@ -144,8 +144,16 @@ fixtures. Set `GORYNYCH_CUTOVER_LAB` to an isolated build tree with
 `test_native_daily_process.py` cases clone that tree, use fresh pipes
 and two fake providers, and exercise both rollback outcomes. They
 substitute the desktop, logon task check and console confirmation.
-The synthetic pilot has no unresolved mail. The separate offline tests
-exercise incomplete mail and late user input. Even when the replacement
-service is already down, the return path checks a separate copy of the
-coordinator database and WAL. No test uses the installed pipe for stop
-or startup.
+Set `GORYNYCH_TEST_DAILY_FAULT=1` for the additional two-minute
+rehearsal. It uses the current Release fake adapter, a real private pilot
+mailbox, two tool clients and an editor bridge. The adapter holds a
+linked Steer until the old coordinator expires. The bridge receives
+the actual envelope after expiry. Only the native rollout container is
+synthetic. The test verifies the operator fence, retirement, repeated
+inspection after retirement, the daily startup and the return. The old
+ledger must remain byte-identical with one missing receipt and there
+must be no additional adapter input or cancellation.
+
+Even when the replacement service is already down, the return path
+checks a separate copy of the coordinator database and WAL. No test
+uses the installed pipe for stop or startup.

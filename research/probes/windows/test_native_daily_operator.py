@@ -1,5 +1,6 @@
 """Synthetic fixtures only. No real desktop, logon task or user service is consulted."""
 
+import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -151,6 +152,64 @@ class IdleEvidence(unittest.TestCase):
         self.views[1]["roots"].clear()
         with self.assertRaisesRegex(ValueError, "tabs"):
             self.check()
+
+    def simulate(self, proof, operator, *, mail=None, check=None):
+        d = self.trial.run
+        packet = dict(confirmed=20, unconfirmed=1, foundInHistory=1)
+        self.trial.finish_retirement = Mock(side_effect=AssertionError("Must not retire"))
+        (d / "scratch").mkdir(exist_ok=True)
+        with (patch.object(pilot, "operator_only"),
+              patch.object(pilot, "inspect_trial", return_value=(self.trial, self.bridge, self.host)),
+              patch.object(pilot, "review_mail", return_value=packet, side_effect=mail),
+              patch.object(pilot, "check_views", side_effect=check),
+              patch.object(pilot.time, "sleep"),
+              patch.object(pilot, "alive", return_value=False),
+              patch.object(pilot, "verify_detached"),
+              patch("builtins.input", side_effect=operator)):
+            pilot.retire_pair(d, proof, d / "scratch")
+
+    def test_operator_decline_leaves_open_tabs_writable(self):
+        for command in ("", "NO", "switch", "RETURN"):
+            with self.assertRaisesRegex(ValueError, "cancelled"):
+                self.simulate({"mail": "anchor"}, lambda _: command)
+            self.assertFalse((self.trial.run / "drain").exists())
+            self.assertFalse((self.trial.run / "scratch/admission.json").exists())
+
+    def test_late_change_after_fence_never_grants_a_shutdown(self):
+        d = self.trial.run
+        with self.assertRaisesRegex(ValueError, "active"):
+            self.simulate({"mail": "anchor"}, lambda _: "SWITCH",
+                          check=[None, None, None, ValueError("active")])
+        self.assertTrue((d / "drain").is_file())
+        self.assertFalse((d / "scratch/admission.json").exists())
+        self.assertFalse((d / "closed").exists())
+
+    def test_mail_change_during_confirmation_leaves_fence_but_no_seal(self):
+        d = self.trial.run
+        with self.assertRaisesRegex(ValueError, "mail changed"):
+            self.simulate({"mail": "anchor"}, lambda _: "SWITCH",
+                          mail=[dict(confirmed=20), ValueError("mail changed")])
+        self.assertTrue((d / "drain").is_file())
+        self.assertFalse((d / "scratch/admission.json").exists())
+
+    def test_resumed_handoff_checks_owner_host_and_ledger_without_reprompting(self):
+        d = self.trial.run
+        scratch = d / "scratch"
+        scratch.mkdir()
+        (d / "drain").touch()
+        seal = dict(service=self.trial.instance, host=self.host, mail="anchor")
+        path = scratch / "admission.json"
+        for changed in (dict(mail="other"), dict(service=[13, 1]), dict(host=[12, 1])):
+            path.write_text(json.dumps(seal | changed), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "admission evidence"):
+                self.simulate({"mail": "anchor"}, AssertionError("Unexpected second confirmation"))
+        path.write_text(json.dumps(seal), encoding="utf-8")
+        write_json(d / "disconnected.json",
+                   dict(delivered=20, unconfirmed=1, inHistory=1, held=[False, False],
+                        source="faulted pilot, preserved without redelivery", mail="anchor"))
+        with self.assertRaisesRegex(ValueError, "closing evidence"):
+            self.simulate({"mail": "anchor"}, AssertionError("Unexpected second confirmation"))
+        self.assertFalse((d / "closed").exists())
 
     def test_changed_during_confirmation_never_drains_a_new_turn(self):
         self.trial.run.joinpath("scratch").mkdir()

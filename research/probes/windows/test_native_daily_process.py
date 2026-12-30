@@ -43,7 +43,11 @@ class DailyTransition(unittest.TestCase):
         # directory will move during the switch.
         for slot in ("ordinary", "pilot", "fake", "coord-e7750c0e"):
             (build / slot).mkdir()
-            copy_files(lab / slot, build / slot, folder_index(lab / slot))
+            source = lab / slot
+            if slot == "fake" and self._testMethodName == "test_return_after_late_steer":
+                source = Path(__file__).resolve().parents[3] / "tests/Gorynych.FakeClaude/bin/Release/net10.0"
+                self.assertTrue((source / "Gorynych.FakeClaude.exe").is_file())
+            copy_files(source, build / slot, folder_index(source))
         stack.enter_context(patch.dict(os.environ, GORYNYCH_CUTOVER_LAB=str(build)))
         stand = self.stand = old.SwitchTest()
         self.addCleanup(lambda: self.assertTrue(stand.doCleanups()))
@@ -66,7 +70,7 @@ class DailyTransition(unittest.TestCase):
         stack.enter_context(patch.dict(os.environ, stand.env, GORYNYCH_TEST_NATIVE_SECOND=str(second)))
         self.saved = folder_index(stand.old.exe.parent)
 
-    def retire_fixture(self):
+    def retire_fixture(self, interrupted=False):
         stand, trial = self.stand, self.trial
         trial.freeze()
         self.assertEqual(stand.child.wait(15), 0)
@@ -75,6 +79,8 @@ import os, sys
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
 from native_cutover import Trial
+from native_cutover_process import read_line
+import json
 t = Trial(Path(sys.argv[2]), env=os.environ.copy())
 assert os.environ['GORYNYCH_TEST_REQUIRE_ISOLATION'] == '1'
 assert t.run.parent == Path(os.environ["GORYNYCH_TEST_NATIVE_FIXTURE"]).parent
@@ -85,9 +91,20 @@ try:
         t.attach()
         t.enable()
         print('{"step":"ready"}', flush=True)
-        if input() == 'drain':
-            t.drain()
-            print('{"step":"released"}', flush=True)
+        while True:
+            command = input()
+            if command == 'status':
+                tool = t.coordinator.process
+                tool.stdin.write(b"status" + bytes([10]))
+                tool.stdin.flush()
+                state = read_line(tool.stdout, 12)
+                print(json.dumps({k: state[k] for k in ('state','attached','pending','uncertain',
+                                                         'delivered','roots')}), flush=True)
+                continue
+            if command == 'drain':
+                t.drain()
+                print('{"step":"released"}', flush=True)
+            break
 finally:
     if t.coordinator:
         t.coordinator.release()
@@ -101,6 +118,9 @@ finally:
                 for root, cwd in stand.pair.roots.items():
                     tabs.resume(root, cwd)
                     self.assertEqual(2, len(tabs.transcript(root, before_marker=True)))
+                if interrupted:
+                    from test_native_daily_fault import LateSteer
+                    pending = LateSteer(self)
                 control.stdin.write(b"attach\n")
                 control.stdin.flush()
                 self.assertEqual(read_line(control.stdout, 45)["step"], "ready")
@@ -110,8 +130,11 @@ finally:
                 trial, bridge, host = inspect_trial(trial.run, self.proof, stand.env)
                 with self.assertRaisesRegex(ValueError, "Exit the private"):
                     verify_detached(trial, bridge, host)
-                # The healthy test pair has no mail. The separate evidence
-                # tests cover the lost insertion reply in the original pilot.
+                if interrupted:
+                    pending.retire(tabs, control, trial)
+                    self.assertFalse(pipe_present(stand.old.pipe) or pipe_present(trial.pilot.pipe))
+                    return
+                # The ordinary test pair has no mail.
                 control.stdin.write(b"drain\n")
                 control.stdin.flush()
                 self.assertEqual(read_line(control.stdout, 30)["step"], "released")
@@ -160,8 +183,14 @@ finally:
                                "candidate": folder_index(layout.incoming / "channel")}}
         return job
 
-    def exercise(self, editing):
-        self.retire_fixture()
+    def exercise(self, editing, interrupted=False):
+        self.retire_fixture(interrupted)
+        def admissions():
+            return tuple(len(self.stand.calls(method)) for method in
+                         ("session/prompt", "_session/steering", "session/cancel"))
+
+        expected = (2, 1, 0) if interrupted else (0, 0, 0)
+        self.assertEqual(admissions(), expected)
         job = self.replacement()
         stand = self.stand
         with ExitStack() as stack:
@@ -180,7 +209,7 @@ finally:
             self.assertEqual(read_json(job.home / "verified.json")["build"], first["build"])
             self.assertEqual({name: row["count"] for name, row in first["providers"].items()},
                              {"codex-acp": 4, "claude-acp": 4})
-            self.assertFalse(stand.calls("session/prompt") or stand.calls("session/cancel"))
+            self.assertEqual(admissions(), expected)
             self.assertFalse((job.target.data / "gorynych.db").exists())
             env = dict(os.environ)
             if editing:
@@ -202,13 +231,19 @@ finally:
             self.assertEqual(status(job.target, stand.env)["build"], job.original["originalBuild"])
             self.assertTrue((job.layout.incoming / "data/Gorynych-native-coordination").is_dir())
             self.assertFalse(pipe_present(self.trial.pilot.pipe))
-            self.assertFalse(stand.calls("session/prompt") or stand.calls("session/cancel"))
+            self.assertEqual(admissions(), expected)
+            if interrupted:
+                self.assertEqual(digest(self.trial.mail / "gorynych.db"), self.proof["mail"])
             verify_tree(self.trial.copy, read_json(self.trial.run / "backup.json"))
             if editing:
                 self.assertEqual(b"fresh", (job.paths["channel"] / "draft").read_bytes())
                 self.assertEqual(b"old", (job.layout.saved / "channel/old").read_bytes())
             else:
                 self.assertEqual(b"old", (job.paths["channel"] / "old").read_bytes())
+
+    @unittest.skipUnless(os.environ.get("GORYNYCH_TEST_DAILY_FAULT") == "1", "Needs the real pilot timeout")
+    def test_return_after_late_steer(self):
+        self.exercise(False, interrupted=True)
 
     def test_return_without_editor_changes(self):
         self.exercise(False)
