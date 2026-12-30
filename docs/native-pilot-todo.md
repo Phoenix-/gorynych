@@ -29,6 +29,10 @@ Keep the previous installation and its data available for rollback.
   leaves the buffer and repeat across service restart and crash. Require a
   fresh open when idle before accepting input. Verify the accepted turn
   finishes once and the opening includes its reply.
+- [x] [Share one service launch](native-steering.md#two-bridges-on-one-service)
+  between concurrent pilot bridges. Confirm a single adapter host after
+  reconnecting and check that shutdown leaves no waiting service able
+  to take over. Cover a cold start, a crash and a planned restart.
 - [ ] Repeat the busy transition on isolated native writers. Verify that
   Zed makes the failed reattachment visible and can reopen after idle.
   A read-only native snapshot cannot verify this transition.

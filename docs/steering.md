@@ -245,7 +245,7 @@ bug in another harness).
 
 Automatic reports use the report outbox. For a busy `codex` or `codex-acp` parent the
 outbox uses the same insert-only steering operation with report provenance. Headless
-Claude keeps its [report-note path](service-protocol.md#headless-claude-report-note-receipts-c2).
+Claude keeps its [report-note path](service-protocol.md#headless-claude-report-note-receipts-iteration-2-c2).
 
 ## The adapters
 

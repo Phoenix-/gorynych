@@ -181,6 +181,13 @@ file lock in the protected data folder on Unix. Neither is the service
 instance lock. Use the same private pipe, directory and selection on
 both bridges.
 
+The Windows stand reproduced the extra service in all six original
+cases. After the fix, four cold starts, four restarts and two recorded
+history tests each observed one bridge launch and a closed pipe after
+shutdown. For the restart cases this count excludes the initial service,
+which the test starts directly. The managed copy without SQLite also
+passed all eight scripted cases.
+
 ## Two tabs on one bridge
 
 [The recovery test](../tests/Gorynych.Tests/ClientV2FaceTests.NativeProcessSteeringRestore.cs)
@@ -197,9 +204,9 @@ longer than a minute. Each root then has 2,048 additional messages of
 slows down the first 600 updates after reconnection. While the first
 tab is making progress, both tabs share the recovery timeout on that
 bridge. Before this change all four cases timed out before either tab
-could accept an input. On the combined Windows Release build the second
-tab began replay 74.2 to 74.3 seconds after the first in all four cases.
-Each case recovered both histories before sending the two prompts.
+could accept an input. Across managed Release and Native AOT on Windows,
+the second tab began replay 74.3 to 74.6 seconds after the first. All
+eight cases recovered both histories before sending the two prompts.
 
 The same editor connection then starts both turns with identical text.
 Both adapters in this scripted test assign `input-2` within each root.
@@ -224,8 +231,8 @@ dotnet test --project tests/Gorynych.Tests -c Release --filter 'FullyQualifiedNa
 
 On Windows, all four restart cases passed both on a managed service
 without `e_sqlite3.dll` and on Native AOT. On the managed copy the
-observer saw the idle close after 600.54 s for Codex and 600.55 s for
-Claude. On Native AOT it observed 600.04 s and 600.02 s respectively.
+observer saw the idle close after 600.55 s for Codex and 600.54 s for
+Claude. On Native AOT it observed 600.05 s and 600.02 s respectively.
 Each trace used one adapter process and distinct IDs for the identical
 initial text and correction.
 
@@ -326,3 +333,16 @@ from tool updates. A non-null value in this fixture fails the check.
 No recorded tool is executed. The adapter log must contain one
 initialization, two resumes per address and no new session, prompt,
 Steer or cancel.
+
+The Windows rerun at `b9f13db4` compared 11 Claude messages in 32 visible
+updates and 12 Codex messages in 30 updates. Both sets included three
+tool events. Managed Release, its copy without SQLite and Native AOT
+produced the same sequences.
+
+A separate load check gave six bridges the six possible opening orders
+of these three addresses. All started together and reconnected across
+four service restarts. On each build and adapter profile the upstream
+log had one initialization and 15 resumes, one per address per pass.
+The six clients together saw 90 complete histories. Each stand started
+the service five times and left no open pipe. No tool ran and the
+captured inputs stayed unchanged.
