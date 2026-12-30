@@ -11,11 +11,12 @@ Keep the previous installation and its data available for rollback.
   restore the backup to a separate directory and check that both pilot
   turns are visible. Use separate pipes and data directories and allow
   only one active writer per native root.
-- [ ] Recheck pending mail, unfinished handoffs, report reservations and
-  explicit user and parent stops at the switch. Keep held sessions out of
-  automatic wake-up until explicitly released. Preserve external replies
-  for collection. Keep ambiguous deliveries for review without resending
-  them. A fresh database cannot establish that an input was never sent.
+- [ ] [Recheck pending mail](native-switch-rehearsal.md#reviewing-a-stopped-copy),
+  unfinished handoffs, report reservations and explicit user and parent
+  stops at the switch. Keep held sessions out of automatic wake-up until
+  explicitly released. Preserve external replies for collection. Keep
+  ambiguous deliveries for review without resending them. A fresh
+  database cannot establish that an input was never sent.
 - [x] [Stream pilot history](native-streaming.md) beyond the former
   65,536-row and 64 MiB limits and discard delivered live messages.
   Check a second reader, cancellation, a missing child marker and two

@@ -45,6 +45,42 @@ This check needs the regular SQLite-enabled build. The separate
 [transport isolation test](native-mailbox-client.md#reproduction) removes
 SQLite only from its private runtime copy.
 
+## Reviewing a stopped copy
+
+[Review the copy](../research/probes/windows/native_switch_review.py)
+on the source machine after verifying the file manifest. Pass a private
+offline copy with no writers. The probe opens the schema 5 database in
+[SQLite read-only immutable mode](https://www.sqlite.org/uri.html).
+SQLite skips locks and change detection in this mode. A clean marker and
+the extra file checks cannot make a live database safe for this inspection.
+
+```powershell
+python -B research/probes/windows/native_switch_review.py $copy --root $first --root $second
+python -B -m unittest discover -s research/probes/windows -p 'test_native_switch_review.py'
+```
+
+The optional root columns use argument order. The totals cover the entire
+copy, including hidden sessions. The probe outputs counts only. No session
+IDs, titles, message bodies, tokens or local paths appear in the report.
+
+* Count inbound mail at its recipient and outbound mail at its sender.
+  The two columns refer to the same letters. Count uncertain handoffs even
+  when their stored delivery flag is true. Pending mail for an outside reader
+  still needs collection.
+* Check the adapter and global stop record separately from user and parent
+  holds. Confirm the adapter state independently if there is no maintenance
+  file. A missing selected session, an invalid stop flag, a SQLite sidecar
+  or conflicting delivery flags prevent the probe from giving counts.
+  Keep all files and inspect how the copy was taken.
+* Open assignments, pending coordinator notices, report reservations
+  and producer acknowledgements are separate indicators. Counts can
+  overlap. The probe does not resolve report pins, check remote peers,
+  start services or decide that a message can be retried.
+
+A successful command means that the inventory could be read. Decide
+which roots to authorize only after comparing against live harness state,
+the current owner of each turn and the outstanding coordination records.
+
 ## Before any real switch
 
 Use a separate pilot pipe, service directory and launch configuration.
