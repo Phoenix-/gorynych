@@ -29,7 +29,7 @@ class ZedCopyTests(unittest.TestCase):
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
             PRAGMA wal_autocheckpoint=0;
-            CREATE TABLE sidebar_threads(agent_id, session_id, remote_connection, archived, folder_paths);
+            CREATE TABLE sidebar_threads(agent_id, session_id, remote_connection, archived, folder_paths, main_worktree_paths);
             CREATE TABLE auto_import_known_sessions_by_source(agent_id, remote, session_id, imported, archived);
             CREATE TABLE auto_import_known_sessions(agent_id, session_id, imported, archived);
         """)
@@ -50,8 +50,8 @@ class ZedCopyTests(unittest.TestCase):
 
     def add(self, root, server=CODEX, remote=None, archived=0, imported=1, thread=True, folder="dir"):
         if thread:
-            self.db.execute("INSERT INTO sidebar_threads VALUES (?,?,?,?,?)",
-                            (server, root, remote, archived, folder))
+            self.db.execute("INSERT INTO sidebar_threads VALUES (?,?,?,?,?,?)",
+                            (server, root, remote, archived, folder, folder))
         self.db.execute("INSERT INTO auto_import_known_sessions_by_source VALUES (?,?,?,?,?)",
                         (server, remote or "", root, imported, archived))
         if not remote:
@@ -84,6 +84,20 @@ class ZedCopyTests(unittest.TestCase):
             self.assertEqual(zed.compare_profile(db, self.lists, self.rows), result)
         self.assertEqual(start, zed.manifest(self.folder))
         self.assertEqual([], list(self.scratch.iterdir()))
+
+    def test_only_matching_nonempty_worktree_lists_share_archive_changes(self):
+        # Zed treats a damaged path pair from an older migration as folderless.
+        # Distinct but parallel checkout and main paths are perfectly valid.
+        for main in (None, "", "one", "one\ntwo", "one\ntwo\nthree"):
+            with self.subTest(main=main):
+                self.db.execute("""UPDATE sidebar_threads SET folder_paths=?, main_worktree_paths=?
+                                WHERE agent_id=? AND session_id='listed'""", ("a\nb", main, CODEX))
+                result = zed.compare_profile(self.db, self.lists, [])
+                provider = result["providers"][C]
+                expected = int(main == "one\ntwo")
+                self.assertEqual(provider["applyRestore"], expected)
+                self.assertEqual(provider["wouldRestoreWithoutOverlay"], expected)
+                self.assertEqual(provider["folderless"], 2 - expected)
 
     def test_removal_report_only_names_remaining_local_imports_by_digest(self):
         self.add("second missing card")
@@ -134,7 +148,7 @@ class ZedCopyTests(unittest.TestCase):
             zed.rehearse_local_cards(self.db, self.lists, self.rows, [(C, zed.identity("missing"))])
 
     def test_duplicate_local_threads_are_not_coalesced_by_id(self):
-        self.db.execute("INSERT INTO sidebar_threads VALUES (?, 'missing', NULL, 0, 'dir')", (CODEX,))
+        self.db.execute("INSERT INTO sidebar_threads VALUES (?, 'missing', NULL, 0, 'dir', 'dir')", (CODEX,))
         with self.assertRaises(ValueError):
             zed.compare_profile(self.db, self.lists, self.rows)
 

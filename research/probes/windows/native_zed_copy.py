@@ -112,9 +112,14 @@ def compare_profile(db, lists, rows, show_missing=False):
     threads = {a: {} for a in (*PROVIDERS, "omp")}
     known = {a: {} for a in threads}
     outside = Counter()
+    # Zed 72e664259a deserializes two newline-delimited PathLists. Its
+    # worktree_paths_from_columns defaults to an empty WorktreePaths on
+    # mismatched lengths. Compare the counts without returning paths.
     for server, root, remote, archived, worktree in db.execute("""
         SELECT agent_id, session_id, remote_connection IS NOT NULL, coalesce(archived,0),
-               coalesce(folder_paths,'')<>''
+               coalesce(folder_paths,'')<>'' AND coalesce(main_worktree_paths,'')<>''
+               AND length(folder_paths) - length(replace(folder_paths,char(10),'')) =
+                   length(main_worktree_paths) - length(replace(main_worktree_paths,char(10),''))
         FROM sidebar_threads"""):
         if remote:
             outside["remoteThreads"] += 1

@@ -89,7 +89,9 @@ and `_gorynych/sessions_changed` on the list.
 The check assumes all tabs closed and compares rows by local provider and
 exact session ID. An unchanged reported flag lets an edited local flag
 flow back to the service. A changed reported flag wins. With no previous
-report an archive on either side wins. Folderless threads are exempt.
+report an archive on either side wins. Folderless threads are exempt. Zed also
+treats a thread as folderless if the stored main and checkout path
+lists have different lengths. The review counts both lists in SQLite.
 Previously known sessions with missing sidebar rows stay suppressed. A
 hash list cannot prove work directories for newly discovered rows, so the
 probe counts those as candidates only.
