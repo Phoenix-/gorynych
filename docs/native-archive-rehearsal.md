@@ -126,5 +126,17 @@ Optional Windows checks take `GORYNYCH_RECORDED_ZED_SETTINGS`,
 settings are read into memory. No configured command is executed.
 `NativeProcessZedCopyStartsBothProvidersWithAnExistingArchive` uses fake
 adapters and generated IDs with real ordinary bridges in both launch
-orders. These checks cover the profile and ACP boundary. They do not test
+orders. `NativeProcessZedCopyProjectsBothCatalogsWithoutOpeningAnyRoot`
+uses generated IDs at the size of one rehearsal. It verifies all flags
+and page cursors through two ordinary bridges, with and without archived
+sessions, including consecutive empty pages.
+
+| Scripted adapter | Pages | Session IDs | Archived in list | Flags without a row | Visible |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Codex | 24 | 596 | 323 | 27 | 273 |
+| Claude | 1 | 228 | 96 | 13 | 132 |
+
+These are fixture sizes. They impose no limits on a future catalog.
+The test requires no root openings, no input and unchanged flag bytes.
+These checks cover the profile and ACP boundary. They do not test
 rendering, installation, logon or an actual switch.
