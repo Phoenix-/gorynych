@@ -35,6 +35,10 @@ public sealed partial class ClientV2FaceTests
     [TestMethod, DoNotParallelize]
     [DataRow("codex-acp", "recipient-first")]
     [DataRow("claude-acp", "recipient-first")]
+    [DataRow("codex-acp", "approved")]
+    [DataRow("claude-acp", "approved")]
+    [DataRow("codex-acp", "different-elevated-workspace")]
+    [DataRow("claude-acp", "different-elevated-workspace")]
     [DataRow("codex-acp", "different-workspace")]
     [DataRow("claude-acp", "different-workspace")]
     [DataRow("codex-acp", "ordinary")]
@@ -46,16 +50,19 @@ public sealed partial class ClientV2FaceTests
         var sample = new PilotCase();
         await using var lab = sample.Prepare(name);
         string cwd = SetupPair(sample, lab, false);
-        bool replaced = order == "different-workspace";
+        bool otherElevated = order == "different-elevated-workspace";
+        bool replaced = order == "different-workspace" || otherElevated;
         bool ordinary = order == "ordinary";
+        bool allow = order == "approved";
         lab.ConfigureCatalog(peers: true);
         var id = await QueueBeforeCatalogStart(lab, sample, name, replaced ? TestDirs.New() : lab.Workspace, cwd, ct);
         await using var observed = new PairObserver(sample.Home, ordinary ? 1 : 2);
-        if (!ordinary)
+        void Elevate(string root)
         {
             var mode = name == "codex-acp" ? "agent-full-access" : "bypassPermissions";
-            File.WriteAllLines(Path.Combine(sample.Home, "peer-mode"), [sample.Second, mode, "reply"]);
+            File.WriteAllLines(Path.Combine(sample.Home, "peer-mode"), [root, mode, "reply"]);
         }
+        if (!ordinary) Elevate(otherElevated ? sample.First : sample.Second);
         await lab.StartAsync(CatalogMode, ct);
         var cards = new ConcurrentQueue<string>();
         await using (var user = await lab.ClientAsync(CatalogMode, true, ct))
@@ -66,7 +73,7 @@ public sealed partial class ClientV2FaceTests
                 cards.Enqueue((string)req.Params!["sessionId"]!);
                 return Task.FromResult<JsonNode?>(new JsonObject
                 {
-                    ["outcome"] = new JsonObject { ["outcome"] = "selected", ["optionId"] = "decline" },
+                    ["outcome"] = new JsonObject { ["outcome"] = "selected", ["optionId"] = allow ? "ask" : "decline" },
                 });
             };
             await PeerStatus(user, 0, ct, pending: 1);
@@ -74,6 +81,7 @@ public sealed partial class ClientV2FaceTests
             {
                 await user.Resume(sample.First, ct);
                 await PeerStatus(user, 1, ct, pending: 1);
+                if (otherElevated) Elevate(sample.Second);
             }
             await user.Resume(sample.Second, ct);
             if (ordinary)
@@ -87,7 +95,8 @@ public sealed partial class ClientV2FaceTests
                 await PeerStatus(user, 1, ct, pending: 1);
                 Assert.IsEmpty(cards);
                 await user.Resume(sample.First, ct);
-                await PeerStatus(user, 2, ct, rejected: 1);
+                if (allow) await PilotWait(user, sample.Second, "Blue reply 2", ct);
+                await PeerStatus(user, 2, ct, rejected: allow ? 0 : 1);
                 Assert.AreEqual(sample.First, cards.Single());
             }
             else
@@ -105,9 +114,16 @@ public sealed partial class ClientV2FaceTests
         // A terminal refusal also leaves the queue. Only a successful
         // insertion has an ACP receipt and no error.
         Assert.AreEqual(!replaced, (bool?)saved["delivered"] == true);
-        Assert.AreEqual(ordinary, saved["acpSubmission"]?["messageId"] is not null);
-        Assert.AreEqual(!ordinary && !replaced, saved["error"] is not null);
-        Assert.HasCount(ordinary ? 1 : 0, lab.Calls("session/prompt"));
+        Assert.AreEqual(ordinary || allow, saved["acpSubmission"]?["messageId"] is not null);
+        Assert.AreEqual(!ordinary && !replaced && !allow, saved["error"] is not null);
+        var prompts = lab.Calls("session/prompt");
+        Assert.HasCount(ordinary || allow ? 1 : 0, prompts);
+        if (prompts.Length > 0)
+        {
+            var request = prompts[0]["params"]!;
+            Assert.AreEqual(sample.Second, (string?)request["sessionId"]);
+            StringAssert.Contains((string)request["prompt"]![0]!["text"]!, "message_id " + id);
+        }
         Assert.IsEmpty(lab.Calls("_session/steering"));
         Assert.IsEmpty(lab.Calls("session/cancel"));
     }
