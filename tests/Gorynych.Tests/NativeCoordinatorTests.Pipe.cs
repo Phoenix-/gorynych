@@ -26,6 +26,29 @@ public sealed partial class NativeCoordinatorTests
     }
 
     [TestMethod]
+    public async Task AQueuedUnixClientSurvivesRecyclingTheLastPeerListener()
+    {
+        if (OperatingSystem.IsWindows()) Assert.Inconclusive("Unix socket accept queue.");
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = limit.Token;
+        var name = "gyn-queue-" + Id();
+        using var endpoint = PipeListener.KeepUnixEndpoint(name);
+        using var first = PipeListener.Create(name);
+        using var active = await ServicePipe.ConnectAsync(name, TimeSpan.FromSeconds(3), ct);
+        Assert.IsNotNull(active);
+        await first.WaitForConnectionAsync(ct);
+        using var queued = await ServicePipe.ConnectAsync(name, TimeSpan.FromSeconds(3), ct);
+        Assert.IsNotNull(queued);
+        await queued.WriteAsync(new byte[] { 42 }, ct);
+        first.Dispose();
+        using var next = PipeListener.Create(name);
+        await next.WaitForConnectionAsync(ct);
+        var data = new byte[1];
+        Assert.AreEqual(1, await next.ReadAsync(data, ct));
+        Assert.AreEqual(42, (int)data[0]);
+    }
+
+    [TestMethod]
     public async Task SilentToolConnectionsCannotOccupyEveryListenerIndefinitely()
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));

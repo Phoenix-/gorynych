@@ -17,6 +17,7 @@ internal sealed partial class NativeCoordinator
     {
         try
         {
+            using var endpoint = PipeListener.KeepUnixEndpoint(pipe);
             while (!stop.IsCancellationRequested)
             {
                 await using var port = PipeListener.Create(pipe);

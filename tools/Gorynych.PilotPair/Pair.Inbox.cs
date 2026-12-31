@@ -28,6 +28,7 @@ internal sealed partial class Pair
     {
         try
         {
+            using var endpoint = PipeListener.KeepUnixEndpoint(inbox);
             while (!stop.IsCancellationRequested)
             {
                 await using var port = PipeListener.Create(inbox);

@@ -46,6 +46,13 @@ public static partial class PipeListener
         }
     }
 
+    // On Unix, all instances of a named pipe share one listening socket.
+    // Disposing the last instance also drops clients queued for accept.
+    // Keep a reference across successive short-lived RPCs. This instance
+    // never accepts a client. Windows instances are independent endpoints.
+    internal static IDisposable? KeepUnixEndpoint(string name) =>
+        OperatingSystem.IsWindows() ? null : Create(name);
+
     /// <summary>
     /// Only the current user may open the pipe, and on Windows only from this machine:
     /// <c>PIPE_REJECT_REMOTE_CLIENTS</c> refuses clients over the network (SMB), while a local
