@@ -146,6 +146,7 @@ AUTOMATIC = {
     "NativeProcessCatalogKeepsPlansAcrossLiveAndReplay": 1,
     "NativeProcessCatalogRecoversWithPendingForm": 6,
     "NativeProcessCatalogRejoinDeliversWhileAsyncFormRemainsOpen": 1,
+    "NativeProcessCatalogRejoinRequiresReturningSenderApproval": 2,
     "NativeProcessCatalogKeepsUserStopAfterBusyRetake": 4,
     "NativeProcessCatalogLateReceiptCannotReleaseANewerUserStop": 2,
     "NativeProcessCatalogRetakenStopNeedsAnAcceptedSteer": 4,
