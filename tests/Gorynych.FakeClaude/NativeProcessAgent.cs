@@ -105,6 +105,8 @@ internal static partial class NativeProcessAgent
                     if (File.Exists(Path.Combine(directory, "rich-input")))
                         welcome["capabilities"]!["session"]!["prompt"] = JsonNode.Parse("""{"image":{},"embeddedContext":{}}""");
                     pilot?.AdvertiseSteering(parameters, welcome);
+                    if (File.Exists(Path.Combine(directory, "settings-enabled")))
+                        welcome["capabilities"]!["session"]!["title"] = new JsonObject();
                     Reply(welcome);
                     break;
                 case "session/list" when discovery is not null:

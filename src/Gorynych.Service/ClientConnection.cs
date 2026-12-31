@@ -244,6 +244,7 @@ internal sealed class ClientConnection
         GorynychProtocol.MethodStatus or GorynychProtocol.MethodRestart or GorynychProtocol.MethodShutdown => true,
         GorynychProtocol.MethodStop or GorynychProtocol.MethodStart or GorynychProtocol.MethodDoctorStatus => conductor.NativeCatalog,
         GorynychProtocol.MethodArchive => IsV2 && conductor.NativeArchiveAvailable,
+        AcpMethods.Agent.SessionSetConfigOption or "session/set_title" => IsV2 && conductor.NativeCatalog,
         AcpMethods.Agent.SessionList or AcpMethods.Agent.SessionNew => IsV2,
         AcpMethods.Agent.SessionResume => IsV2 && (conductor.NativeCatalog || conductor.SelectedNativeRoot(RequireSession(request))),
         AcpMethods.Agent.SessionPrompt or AcpMethods.Agent.SessionClose => IsV2 && NativeAction(RequireSession(request)),
@@ -566,14 +567,19 @@ internal sealed class ClientConnection
                 var prompt = V2ClientProjection.SessionRequest(request.Params);
                 prompt.Remove("idempotencyKey");
                 return await conductor.PromptV2Async(this, request with { Params = prompt }, sessionId, key, ct);
+            case "session/set_title" when conductor.NativeCatalog:
+                return await conductor.RenameNativeAsync(this, request, RequireSession(request), ct);
             case AcpMethods.Agent.SessionSetConfigOption:
                 var configuring = RequireSession(request);
                 var configGate = SessionLifecycle(configuring);
                 await configGate.WaitAsync(ct);
                 try
                 {
-                    if (!held.ContainsKey(configuring) || IsClosingV2(configuring))
+                    if (conductor.NativeCatalog && !await AfterNativeOpenAsync(configuring, request.Sequence, ct) ||
+                        !held.ContainsKey(configuring) || IsClosingV2(configuring))
                         throw new JsonRpcException(-32002, "Session is not active on this connection.");
+                    if (conductor.NativeCatalog)
+                        return await conductor.ChangeNativeSettingAsync(this, request, configuring, ct);
                     return await conductor.ForwardAsync(request with { Params = V2ClientProjection.SessionRequest(request.Params) },
                         configuring, ct, configV2: true);
                 }
@@ -684,6 +690,7 @@ internal sealed class ClientConnection
         var prompt = capabilities.PromptCapabilities;
         var session = new V2.SessionCapabilities
         {
+            Title = conductor.NativeCatalog ? new JsonObject() : null,
             Prompt = conductor.NativeRuntime && !conductor.NativeCatalog ? null : new V2.PromptCapabilities
             {
                 Image = prompt?.Image == true ? new V2.PromptImageCapabilities() : null,

@@ -31,8 +31,10 @@ public sealed partial class Conductor
             from.CurrentAutomatic() is { } grant && grant.Agent == sender.Agent && grant.IsSenderOf(input) ? grant : null;
         var source = Source();
         bool approved = false;
-        bool Permitted() => !target.FullAccess || source is not null &&
-            source == Source() && (source.FullAccess || approved);
+        bool Changing() => target.Changing || source?.Changing == true;
+        bool Permitted() => !Changing() && (!target.FullAccess || source is not null &&
+            source == Source() && (source.FullAccess || approved));
+        if (Changing()) return null;
 
         if (!Permitted())
         {

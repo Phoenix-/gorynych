@@ -87,6 +87,30 @@ internal static partial class NativeProcessAgent
 
             switch ((string)frame["method"]!)
             {
+                case "session/set_config_option" when selected is not null:
+                    if (parameters["value"]?.ToString() == "refused") { Error(-32602); return; }
+                    var key = (string)parameters["configId"]!;
+                    var option = new JsonObject
+                    {
+                        ["configId"] = key, ["name"] = key, ["type"] = "select",
+                        ["category"] = key == "mode" ? "mode" : "model",
+                        ["currentValue"] = parameters["value"]!.DeepClone(),
+                        ["options"] = new JsonArray(new JsonObject { ["value"] = parameters["value"]!.DeepClone(), ["name"] = "selected" }),
+                    };
+                    if ((string?)parameters["type"] == "boolean")
+                    {
+                        option["type"] = "boolean";
+                        option.Remove("options");
+                        option.Remove("category");
+                    }
+                    reply(new JsonObject { ["configOptions"] = new JsonArray(option) });
+                    return;
+                case "session/set_title" when selected is not null:
+                    var title = ((string)parameters["title"]!).Trim();
+                    selected["title"] = title;
+                    File.WriteAllText(catalog, sessions.ToJsonString());
+                    reply(new JsonObject { ["title"] = title });
+                    return;
                 case "session/list":
                     reply(new JsonObject { ["sessions"] = sessions.DeepClone() });
                     return;
