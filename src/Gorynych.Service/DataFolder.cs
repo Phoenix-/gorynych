@@ -340,7 +340,9 @@ static class DataFolder
     {
         if (Recognized(full)) return null;
         var first = Directory.EnumerateFileSystemEntries(full).Take(4).Select(Path.GetFileName).ToList();
-        if (first.Count == 0) return null;
+        // Another bridge can claim an empty directory between the fast
+        // path and enumeration. Check the actual marker again before refusal.
+        if (first.Count == 0 || Recognized(full)) return null;
         return $"it holds other things ({string.Join(", ", first.Take(3))}{(first.Count > 3 ? ", …" : "")}) and is not a Gorynych data folder";
     }
 
