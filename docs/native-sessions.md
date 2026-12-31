@@ -67,7 +67,8 @@ own private tool descriptor independently.
 In the full catalog, `session/set_config_option` uses the caller's active
 writable opening. The adapter receives the ACP v2 typed selection and returns
 the current configuration. The host checks the stream position before the
-write. An operation holding the turn gate can temporarily prevent changes.
+write. The adapter decides whether a change is allowed during a turn and
+when it takes effect. Waiting for its answer does not hold the input writer.
 The service never retries a failed write or opens another session to apply it.
 
 `session/set_title` also works on stored roots in the selected provider.

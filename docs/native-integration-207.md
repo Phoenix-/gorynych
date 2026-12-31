@@ -42,7 +42,9 @@ immediately after creation or resume, a second reader joining after a
 change, live updates, refusals, and stored and open titles. With peers
 enabled, change the recipient's permission through the editor, decline the
 approval and check that no prompt reached the adapter. Restore ordinary
-access and verify exactly one delivery.
+access and verify exactly one delivery. Repeat with Steer on a running
+turn. Setting changes and refusals must leave the original turn active
+until the editor explicitly cancels it.
 
 Exercise `NativeProcessCatalogRecoversWithPendingForm`,
 `NativeProcessCatalogRejoinDeliversWhileAsyncFormRemainsOpen`,

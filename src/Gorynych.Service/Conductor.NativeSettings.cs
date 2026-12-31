@@ -34,55 +34,59 @@ public sealed partial class Conductor
         await feed.OpenGate.WaitAsync(ct);
         try
         {
-            if (feed.Relaying || !feed.TurnGate.Wait(0))
-                throw new JsonRpcException(JsonRpcException.InvalidRequest, "Wait for the current operation before changing settings.");
+            if (feed.Relaying) throw NativeHistoryUnavailable();
+            await reader.RefreshAsync(ct);
+            var cursor = reader.InputCursor();
+            var parameters = new JsonObject
+            {
+                ["sessionId"] = root, ["configId"] = args["configId"]!.DeepClone(),
+                ["type"] = args["type"]!.DeepClone(), ["value"] = value.DeepClone(),
+                ["_meta"] = new JsonObject { [NativeHostRead.Key] = NativeHostRead.PromptCursor(cursor) },
+            };
+            bool Admit() => !Draining && !ct.IsCancellationRequested && !IsStopping(agent) &&
+                host.OnCurrentRoute(root, link.Rpc, route => route == link && !route.Stopping &&
+                    !feed.Relaying && !feed.NativeViewOnly && feed.ActiveNativeReader(client) == reader, false);
+            var peers = feed.CurrentAutomatic();
+            await feed.ForwardGate.WaitAsync(ct);
+            peers?.BeginConfiguration();
             try
             {
-                await reader.RefreshAsync(ct);
-                var cursor = reader.InputCursor();
-                var parameters = new JsonObject
-                {
-                    ["sessionId"] = root, ["configId"] = args["configId"]!.DeepClone(),
-                    ["type"] = args["type"]!.DeepClone(), ["value"] = value.DeepClone(),
-                    ["_meta"] = new JsonObject { [NativeHostRead.Key] = NativeHostRead.PromptCursor(cursor) },
-                };
-                bool Admit() => !Draining && !ct.IsCancellationRequested && !IsStopping(agent) &&
-                    host.OnCurrentRoute(root, link.Rpc, route => route == link && !route.Stopping &&
-                        !feed.Relaying && !feed.NativeViewOnly && feed.ActiveNativeReader(client) == reader, false);
-                var peers = feed.CurrentAutomatic();
-                peers?.BeginConfiguration();
+                // Once written the result belongs to the opening, even if the requesting tab goes away.
+                JsonNode? response;
                 try
                 {
-                    // Once written the result belongs to the opening, even if the requesting tab goes away.
-                    JsonNode? response;
+                    // Order the write with prompts, Steer and cancel. The adapter
+                    // decides whether this setting can change during a turn.
+                    Task<JsonNode?> pending;
                     try
                     {
-                        response = await link.Rpc.ForwardRequestAsync(request.Method, parameters, Admit, CancellationToken.None);
+                        pending = await link.Rpc.StartForwardRequestAsync(request.Method, parameters, Admit, CancellationToken.None);
                     }
-                    catch (JsonRpcException)
-                    {
-                        // An adapter refusal does not invalidate the opening.
-                        // Consume any independent changes ordered before it.
-                        await reader.RefreshAsync(CancellationToken.None);
-                        throw;
-                    }
-                    if (response?["configOptions"] is not JsonArray)
-                    {
-                        peers?.Dispose();
-                        throw new JsonRpcException(JsonRpcException.InternalError, "Adapter returned no configuration.");
-                    }
-                    await reader.RefreshAsync(CancellationToken.None);
-                    return response;
+                    finally { feed.ForwardGate.Release(); }
+                    response = await pending;
                 }
-                catch (Exception error) when (error is not JsonRpcException)
+                catch (JsonRpcException)
                 {
-                    // A lost response cannot establish the new authority.
-                    peers?.Dispose();
+                    // An adapter refusal does not invalidate the opening.
+                    // Consume any independent changes ordered before it.
+                    await reader.RefreshAsync(CancellationToken.None);
                     throw;
                 }
-                finally { peers?.EndConfiguration(); }
+                if (response?["configOptions"] is not JsonArray)
+                {
+                    peers?.Dispose();
+                    throw new JsonRpcException(JsonRpcException.InternalError, "Adapter returned no configuration.");
+                }
+                await reader.RefreshAsync(CancellationToken.None);
+                return response;
             }
-            finally { feed.TurnGate.Release(); }
+            catch (Exception error) when (error is not JsonRpcException)
+            {
+                // A lost response cannot establish the new authority.
+                peers?.Dispose();
+                throw;
+            }
+            finally { peers?.EndConfiguration(); }
         }
         finally { feed.OpenGate.Release(); }
     }

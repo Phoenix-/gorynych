@@ -61,9 +61,51 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod, DoNotParallelize]
-    [DataRow("codex-acp", "agent-full-access")]
-    [DataRow("claude-acp", "bypassPermissions")]
-    public async Task NativeProcessCatalogSettingsGuardPeerInput(string name, string elevated)
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task NativeProcessCatalogSettingsDuringTurn(string name)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        SetupPair(sample, lab, false);
+        lab.ConfigureCatalog(peers: false);
+        var root = sample.First;
+        File.WriteAllText(Path.Combine(sample.Home, "settings-enabled"), "");
+        File.WriteAllText(Path.Combine(sample.Home, "await-cancel"), root);
+        await lab.StartAsync(CatalogMode, ct);
+        await using var editor = await lab.ClientAsync(CatalogMode, true, ct);
+        await editor.Resume(root, ct);
+        await PilotSend(editor, root, ct);
+        await LinkHarness.Until(() => PilotRunning(editor, root), "active prompt").WaitAsync(ct);
+        try
+        {
+            var reply = await ChangeSetting(editor, root, "reasoning_effort", "high", ct);
+            Assert.AreEqual("high", (string?)reply!["configOptions"]![0]!["currentValue"]);
+            var refused = await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
+                ChangeSetting(editor, root, "model", "refused", ct));
+            Assert.AreEqual(-32602, refused.Code);
+            Assert.HasCount(2, lab.Calls("session/set_config_option"));
+            Assert.IsFalse(editor.Rows.Any(TurnEnd));
+            Assert.IsEmpty(lab.Calls("session/cancel"));
+        }
+        finally
+        {
+            await editor.Rpc.SendNotificationAsync("session/cancel", new JsonObject { ["sessionId"] = root });
+            await editor.WaitForTurn(ct);
+        }
+        Assert.HasCount(1, lab.Calls("session/prompt"));
+        Assert.HasCount(1, lab.Calls("session/resume"));
+        Assert.HasCount(1, lab.Calls("session/cancel"));
+    }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp", "agent-full-access", false)]
+    [DataRow("claude-acp", "bypassPermissions", false)]
+    [DataRow("codex-acp", "agent-full-access", true)]
+    [DataRow("claude-acp", "bypassPermissions", true)]
+    public async Task NativeProcessCatalogSettingsGuardPeerInput(string name, string elevated, bool steer)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         var ct = limit.Token;
@@ -91,14 +133,30 @@ public sealed partial class ClientV2FaceTests
         await PeerStatus(sender, 2, ct);
         await using var tools = PairTools((await observer.Servers.WaitAsync(ct))[sample.First]);
         await tools.InitializeAsync(ct);
+        if (steer)
+        {
+            File.WriteAllText(Path.Combine(sample.Home, "await-cancel"), sample.Second);
+            await PilotSend(recipient, sample.Second, ct);
+            await LinkHarness.Until(() => PilotRunning(recipient, sample.Second), "active recipient").WaitAsync(ct);
+        }
         await ChangeSetting(recipient, sample.Second, "mode", elevated, ct);
         await Assert.ThrowsExactlyAsync<JsonRpcException>(() => ChangeSetting(recipient, sample.Second, "mode", "refused", ct));
-        await tools.CallAsync(false, sample.Second, "requires approval", false, ct);
+        await tools.CallAsync(false, sample.Second, "requires approval", steer, ct);
         await PeerStatus(sender, 2, ct, rejected: 1);
-        Assert.IsEmpty(lab.Calls("session/prompt"));
+        Assert.HasCount(steer ? 1 : 0, lab.Calls("session/prompt"));
+        Assert.IsEmpty(lab.Calls("_session/steering"));
         await ChangeSetting(recipient, sample.Second, "mode", "normal", ct);
-        await tools.CallAsync(false, sample.Second, "ordinary input", false, ct);
-        await PilotWait(recipient, sample.Second, "Blue reply 2", ct);
+        if (steer) Assert.IsFalse(recipient.Rows.Any(TurnEnd));
+        await tools.CallAsync(false, sample.Second, "ordinary input", steer, ct);
+        await PeerStatus(sender, 2, ct, rejected: 1);
+        if (steer)
+        {
+            Assert.HasCount(1, lab.Calls("_session/steering"));
+            await recipient.WaitForTurn(ct);
+            Assert.AreEqual("end_turn", (string?)recipient.Rows.Single(TurnEnd)["stopReason"]);
+            Assert.IsEmpty(lab.Calls("session/cancel"));
+        }
+        else await PilotWait(recipient, sample.Second, "Blue reply 2", ct);
         Assert.AreEqual(1, permissions);
         Assert.HasCount(1, lab.Calls("session/prompt"));
     }
