@@ -128,21 +128,24 @@ Keep the previous installation and its data available for rollback.
   from a peer's for Steer, stopping a session, delegation and access to
   reports. Test revocation and missing parents. Keep the two pilot peers
   usable without granting parent rights based on a UI relationship.
-- [ ] **Hierarchy in Zed.** Restore verified historical links between
-  independent roots using the existing
-  [`_meta["gorynych/parentSessionId"]`](service-protocol.md) on
-  `session/list` and `session_info_update`. Apply this
+- [ ] **One origin for interactive child sessions.** Follow the
+  [AHP tool origin](https://microsoft.github.io/agent-host-protocol/reference/chat.html).
+  Bind a new child to the immediate parent chat and the exact native
+  `toolCallId` that created it. The parent's tool result must point back
+  to that same child. Keep the original creation identity across restarts
+  and later assignments. Reuse the [spawn evidence](session-runtime.md)
+  when available. Preserve only the relationship if the harness cannot
+  supply it on reopen. Do not retain a transcript to rebuild the tree.
+- [ ] Project that same relationship into AHP and Zed. Derive
   [ACP v2 metadata](https://agentclientprotocol.com/protocol/v2/extensibility)
-  after root selection, only in the client projection. Keep the routing
-  record independent. Check cold replay, live updates and a hidden or archived
-  parent. Each visible root must still open and accept its own input
-  according to its existing permissions.
+  for `session/list` and `session_info_update` after selecting the root.
+  A legacy parent ID alone cannot identify a tool call. Leave old sessions
+  independently usable without inventing calls or inferring new permissions.
+  Test a hidden or archived parent, reused tool IDs in different parents,
+  cold replay, live creation and independent input in both chats.
 - [ ] Keep [ACP v2 subagents](https://agentclientprotocol.com/protocol/v2/subagents)
   exclusive to real harness subagents. Test a native subagent alongside
   two related interactive roots. Only the subagent uses `subagent_update`.
-  Preserve the [AHP projection](ahp-face.md) where a worker chat's
-  [tool origin](https://microsoft.github.io/agent-host-protocol/reference/chat.html)
-  names its parent chat and tool call, and the tool result links back.
 - [ ] **Assignment migration.** Reconcile both spawned and delegated tasks
   with their generations, outcomes, receipts and retained reports. Keep
   status separate from delivery. An `open` card can outlive an archived
