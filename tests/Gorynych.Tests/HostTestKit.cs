@@ -99,7 +99,7 @@ sealed class InProcessHosts(Func<string, IAgentAdapter> adapters) : IHostLaunche
     /// <summary>While set, a launch of a slot it picks starts nothing, as a host that exits before it connects.</summary>
     public Func<string, bool>? FailLaunch { get; set; }
     internal NativeHostShadow? Shadow { get; init; }
-    internal NativeIngress? Ingress { get; init; }
+    internal NativeIngress? Ingress { get; set; }
 
     public void Launch(string adapter, string slot)
     {

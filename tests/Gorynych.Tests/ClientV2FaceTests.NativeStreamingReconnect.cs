@@ -91,10 +91,15 @@ public sealed partial class ClientV2FaceTests
     // One rejected internal resume does not end the editor connection.
     // The error for an explicit open has its own caller.
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task NativeStreamingResumeLossTargetsOnlyTheMissingPilotTab(bool pilot)
+    [DataRow(false, "generic")]
+    [DataRow(true, "generic")]
+    [DataRow(true, "transient")]
+    [DataRow(true, "incomplete")]
+    [DataRow(true, "partial")]
+    [DataRow(true, "persistent")]
+    public async Task NativeStreamingResumeLossTargetsOnlyTheMissingPilotTab(bool pilot, string failure)
     {
+        int attempts = 0;
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = limit.Token;
         var editor = new DuplexLink();
@@ -110,7 +115,20 @@ public sealed partial class ClientV2FaceTests
                     """{"protocolVersion":2,"capabilities":{"session":{}}}""");
                 if (request.Method != "session/resume") throw new InvalidOperationException();
                 var root = (string)request.Params!["sessionId"]!;
-                if (wire == returning && root != "kept")
+                if (wire == returning && root == "lost" && failure != "generic")
+                {
+                    if (Interlocked.Increment(ref attempts) == 1 || failure is not ("transient" or "incomplete"))
+                    {
+                        if (failure == "partial")
+                            await service.SendNotificationAsync("session/update", new JsonObject
+                            {
+                                ["sessionId"] = root, ["update"] = new JsonObject { ["sessionUpdate"] = "replay_complete" },
+                            });
+                        if (failure == "incomplete") throw Gorynych.Service.Hosts.NativeHostRead.Unavailable();
+                        throw Conductor.NativeHistoryUnavailable();
+                    }
+                }
+                else if (wire == returning && root != "kept")
                     throw new JsonRpcException(JsonRpcException.InternalError, "private failure detail");
                 await service.SendNotificationAsync("session/update", new JsonObject
                 {
@@ -164,6 +182,15 @@ public sealed partial class ClientV2FaceTests
             Assert.HasCount(3, kept);
             Assert.AreEqual("idle", (string?)kept[^1]["state"]);
             var lost = Rows("lost");
+            if (failure is "transient" or "incomplete")
+            {
+                Assert.AreEqual(2, attempts);
+                Assert.HasCount(3, lost);
+                Assert.AreEqual("running", (string?)lost[^1]["state"]);
+                return;
+            }
+            if (failure == "partial") Assert.AreEqual(1, attempts);
+            if (failure == "persistent") Assert.AreEqual(4, attempts);
             Assert.HasCount(pilot ? 4 : 2, lost);
             Assert.AreEqual("running", (string?)lost[1]["state"]);
             if (pilot)

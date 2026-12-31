@@ -35,6 +35,9 @@ public sealed class ResumableLinkOptions
     /// to the v2 client if its internal resume is refused.</summary>
     public string? V2ResumeLossReason { get; init; }
 
+    /// <summary>Classify pre-replay refusals on internal reconnect only.</summary>
+    public Func<JsonRpcException, bool>? RetryV2Resume { get; init; }
+
     public TimeProvider Time { get; init; } = TimeProvider.System;
 }
 
@@ -615,6 +618,7 @@ public sealed class ResumableLink
                 internalReplay = v2 && replayRoot is not null;
                 if (internalReplay && connection.Replay is { } read && !read.Completed.Contains(sessionId))
                 {
+                    read.Started.Add(replayRoot!);
                     read.Last = options.Time.GetTimestamp();
                     if (kind == "replay_complete") read.Completed.Add(sessionId);
                 }
@@ -689,6 +693,9 @@ public sealed class ResumableLink
         long clientFacing = 0;
         lock (state)
         {
+            if (connection.Replay is { } replay && Text(@params?["sessionId"]) is { } target &&
+                (resuming.Contains(target) ? target : v2ReplayChildren.GetValueOrDefault(target)) is { } root)
+                replay.Started.Add(root);
             if (key is not null)
                 asked = downstream.Values.FirstOrDefault(q => q.Key == key && q.Connection.IsLost &&
                     (!acceptedV2 || JsonNode.DeepEquals(q.Parameters, @params)));
@@ -1036,7 +1043,25 @@ public sealed class ResumableLink
             if (options.CountV2ReplayProgress)
                 read = connection.Replay ??= new(options.Time.GetTimestamp());
         }
-        try { await RequestAsync(connection, AcpMethods.Agent.SessionResume, open, read); }
+        try
+        {
+            // Host inventory can lag behind the new service pipe. Bound the
+            // delay for sibling tabs and never replay an already emitted prefix.
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    await RequestAsync(connection, AcpMethods.Agent.SessionResume, open.DeepClone().AsObject(), read);
+                    break;
+                }
+                catch (JsonRpcException e) when (attempt < 3 && read is not null && options.RetryV2Resume?.Invoke(e) == true)
+                {
+                    lock (state)
+                        if (read.Started.Contains(sessionId)) throw;
+                    await Task.Delay(TimeSpan.FromMilliseconds(250 << attempt), options.Time, stopping.Token);
+                }
+            }
+        }
         catch (JsonRpcException e)
         {
             Log($"session {sessionId} could not be resumed: {e.Message}");
@@ -1573,6 +1598,7 @@ public sealed class ResumableLink
     sealed class ReplayProgress(long start)
     {
         public long Last = start;
+        public readonly HashSet<string> Started = new(StringComparer.Ordinal);
         public readonly HashSet<string> Completed = new(StringComparer.Ordinal);
     }
 

@@ -40,7 +40,7 @@ internal static partial class NativeHostRead
 
     internal static JsonObject Change(string root) => Envelope(new() { ["changed"] = root });
 
-    static JsonRpcException Unavailable() => new(JsonRpcException.InternalError,
+    internal static JsonRpcException Unavailable() => new(JsonRpcException.InternalError,
         "The native session stream is incomplete. Reopen from the start.");
 
     // Only after a failed open, with no route, turn or feed lock held.

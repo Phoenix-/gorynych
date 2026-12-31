@@ -19,6 +19,34 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task NativeIdleUnloadReopensPersistedCatalogRootBeforeSweep(bool persisted)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = limit.Token;
+        var clock = new ManualTime();
+        await using var lab = new NativeSessionLab(existing: "codex-acp", process: true,
+            catalog: true, idleClock: clock);
+        if (persisted) lab.History = () => lab.Message("user_message", "first", "persisted");
+        var first = await lab.Connect(ct);
+        await FollowLab.Open(first, ct);
+        await lab.Active(1, ct);
+        var original = lab.Route;
+        lab.Hosts.Build = "build-2";
+        Assert.IsFalse(original.Current);
+        await first.DisposeAsync();
+        await LinkHarness.Until(() => clock.WaitingFor(TimeSpan.FromSeconds(2)) != 0, "last reader idle timer").WaitAsync(ct);
+        lab.Hosts.Ingress = new NativeIngress(128, 128 * 1024, fullCatalog: true);
+        await using var next = await lab.Connect(ct);
+        await FollowLab.Open(next, ct);
+        await lab.Active(1, ct);
+        Assert.AreEqual(persisted, lab.Route.Current);
+        Assert.IsEmpty(lab.Calls);
+        lab.NoJournal();
+    }
+
+    [TestMethod]
     [DataRow("codex-acp", true, false)]
     [DataRow("claude-acp", false, false)]
     [DataRow("codex-acp", false, true)]

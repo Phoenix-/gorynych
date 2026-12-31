@@ -108,6 +108,21 @@ public sealed partial class ClientV2FaceTests
             Assert.HasCount(1, lab.Calls("session/prompt"));
             Assert.IsEmpty(lab.Calls("session/cancel"));
         }
+        if (lab.CatalogServiceCopy is not null)
+        {
+            // The first complete replay after service replacement established
+            // an idle position. Reopen before the periodic sweep can run.
+            await using var reloaded = await lab.ClientAsync(CatalogMode, true, ct);
+            foreach (var id in order) await reloaded.Resume(id, ct);
+            await PeerStatus(reloaded, 2, ct);
+            var report = await reloaded.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+            var current = report!["agents"]!.AsArray().SelectMany(agent => agent!["hosts"]!.AsArray())
+                .Where(h => (bool)h!["current"]!).SelectMany(h => h!["sessions"]!.AsArray())
+                .Select(s => (string)s!).ToArray();
+            CollectionAssert.IsSubsetOf(order, current);
+            Assert.HasCount(1, lab.Calls("session/prompt"));
+            Assert.IsEmpty(lab.Calls("session/cancel"));
+        }
         await lab.StopAsync(restart: false);
     }
 

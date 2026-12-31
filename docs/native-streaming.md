@@ -304,13 +304,30 @@ both builds with exactly two resumes, two inputs and no cancellations.
 ### Losing a long busy tab in Zed
 
 A service restart can leave the editor's stdio connection alive while
-a single `session/resume` inside the bridge fails. The pilot bridge
-marks that tab read-only using the existing
+a single `session/resume` inside the bridge fails. The native bridge
+retries an internal resume after 250, 500 and 1,000 ms when the service
+reports unavailable replay or an incomplete stream before sending any
+session updates or questions for that root. This covers a short gap
+between pipe availability and host inventory. An explicit editor request,
+other errors and partial replays never enter this retry loop. The other
+tabs resume concurrently, but queued editor commands wait for the handshake.
+
+If the refusal persists, the bridge marks that tab read-only using the existing
 [`session_info_update` metadata](https://agentclientprotocol.com/protocol/v2/extensibility).
 It reports [unknown activity](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle)
 without a stop reason or a background list. Other tabs can finish
 reattaching. A refusal of an explicit open goes to its caller as usual.
-These notifications are enabled only by the isolated pilot bridge.
+Both the isolated pilot and the native catalog enable these notifications.
+
+In the native catalog, a fresh full opening can move an idle session off
+a stale host before the periodic sweep. The previous reader must have
+detached after a successful opening with a complete root user message
+from adapter history. Only one bit of evidence is kept alongside the
+unattended cursor. The old host still checks the cursor at close. An
+attached reader, pending question, busy root or missing proof prevents
+this early move. After a service restart the first opening may therefore
+still use the previous host. A later reload can move it once the last
+reader disconnects. No reader is forcibly detached.
 
 The host can still be finishing the accepted turn. Wait for it to finish,
 then choose **… → Reload Agent** in the affected Zed thread. If the

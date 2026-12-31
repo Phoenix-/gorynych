@@ -72,6 +72,9 @@ public static class AcpBridge
     internal static ResumableLinkOptions LinkOptions(string agent, bool nativePilot = false) => new()
     {
         CountV2ReplayProgress = nativePilot,
+        RetryV2Resume = nativePilot ? static error => error.Code == JsonRpcException.InternalError &&
+            (error.Message == Conductor.NativeHistoryUnavailable().Message ||
+             error.Message == Hosts.NativeHostRead.Unavailable().Message) : null,
         V2ResumeLossReason = nativePilot
             ? "Updates stopped. The agent may still be working. In Zed, choose … → Reload Agent to reopen this thread."
             : null,

@@ -27,6 +27,7 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
     bool hasState, opened, requiresRootBackground;
     internal bool AwaitingQuiet { get; private set; }
     internal bool ExplicitIdle { get; private set; }
+    internal bool ReplayedRootInput { get; private set; }
     long bytes;
     int count;
 
@@ -69,6 +70,8 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
             // describe history. This reader also offers no fork operations.
             if (kind is "usage_update" or "cursor_update") return null;
             ValidatePatch(session, kind, row, history: true);
+            if (session == root && kind == "user_message" && UpdateMetadata.Text(row["messageId"]) is { Length: > 0 })
+                ReplayedRootInput = true;
         }
         else if (!complete)
         {

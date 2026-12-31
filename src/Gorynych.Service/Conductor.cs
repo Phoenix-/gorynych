@@ -702,7 +702,7 @@ public sealed partial class Conductor : IAsyncDisposable
     /// close that fails leaves it to its old host (<see cref="AgentHost.Pin"/>). An agent that cannot
     /// close one session has its stale host stopped as a whole instead (<see cref="TryStopWholeAsync"/>).
     /// </summary>
-    internal async Task<Move> TryMoveAsync(string sessionId, bool holdingTurn, CancellationToken ct)
+    internal async Task<Move> TryMoveAsync(string sessionId, bool holdingTurn, CancellationToken ct, bool reopening = false)
     {
         if (removed.ContainsKey(sessionId) || store.Get(sessionId) is not { Deleted: false } record
             || !agents.TryGetValue(record.Agent, out var host)) return Move.Stay;
@@ -734,7 +734,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 }
                 return holdingTurn && !feed.AgentTurnRunning ? Move.Stay : Move.Wait;
             }
-            if (options.Time.GetUtcNow() - feed.LastCleanupActivity < options.CleanupQuietPeriod) return Move.Stay;
+            if (!reopening && options.Time.GetUtcNow() - feed.LastCleanupActivity < options.CleanupQuietPeriod) return Move.Stay;
             // Background work may outlive its foreground turn and an unavailable snapshot.
             // Keep using its old host until the work ends rather than blocking new prompts.
             if (feed.HasBackgroundWork) return Move.Stay;
@@ -744,11 +744,11 @@ public sealed partial class Conductor : IAsyncDisposable
                 if (host.RouteOf(sessionId) is not { Current: false } on) return Move.Done;
                 if (!OpensElsewhere(on, feed)) return Move.Stay;
                 if (feed.HasBackgroundWork) return Move.Stay;
-                if (options.Time.GetUtcNow() - feed.LastCleanupActivity < options.CleanupQuietPeriod) return Move.Stay;
+                if (!reopening && options.Time.GetUtcNow() - feed.LastCleanupActivity < options.CleanupQuietPeriod) return Move.Stay;
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(MoveCloseTimeout);
                 NativeIngress.Cursor? position = null;
-                if (NativeRuntime && (position = feed.TakeIdleNativePosition(on)) is null) return Move.Stay;
+                if (NativeRuntime && (position = feed.TakeIdleNativePosition(on, requireReplay: reopening)) is null) return Move.Stay;
                 if (await CloseInAgentAsync(host, on.Rpc, sessionId, ct, timeout.Token, guardedAt: position))
                 {
                     if (host.Name == "claude-acp") feed.ClaudeMoveClosedAt = options.Time.GetTimestamp();
@@ -5485,6 +5485,11 @@ public sealed partial class Conductor : IAsyncDisposable
         var found = await FindAsync(sessionId, ct, NativeCatalog ? requestedAgent : null); // an unknown ID fails here, before a feed exists for it
         var feed = Feed(sessionId);
         timing?.Identify(feed, found.Agent);
+        // A fast reload can beat the stale-host sweep. Before registering
+        // this reader, allow a guarded handoff of a previously replayed root.
+        // Drafts, active readers and unverified post-restart routes stay put.
+        if (nativeStart && NativeCatalog && requestedAgent == found.Agent && HostOf(found).IsStale(sessionId))
+            await TryMoveAsync(sessionId, holdingTurn: false, ct, reopening: true);
         using (timing?.Measure(OpenPhase.Queue)) await feed.LifeGate.WaitAsync(ct);
         try
         {

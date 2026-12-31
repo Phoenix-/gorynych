@@ -14,14 +14,15 @@ internal sealed partial class SessionFeed
     NativeStream? native; // membership, frames and offsets under clientsGate
     // Keep only the last proven idle position while the idle timer runs.
     // The host will check for intervening work under its upstream writer.
-    sealed record Unattended(HostLink Link, long Epoch, NativeIngress.Cursor Position);
+    sealed record Unattended(HostLink Link, long Epoch, NativeIngress.Cursor Position, bool ReplayedRootInput);
     Unattended? unattended; // clientsGate
 
-    internal NativeIngress.Cursor? TakeIdleNativePosition(HostLink link)
+    internal NativeIngress.Cursor? TakeIdleNativePosition(HostLink link, bool requireReplay = false)
     {
         lock (clientsGate)
         {
             if (unattended is not { } last || last.Link != link || link.Rpc.IsClosed ||
+                requireReplay && !last.ReplayedRootInput ||
                 Volatile.Read(ref routeEvidenceEpoch) != last.Epoch || native is not null ||
                 retired || clients.Count != 0 || Users != 0 || PendingRequests != 0 || Asking != 0)
                 return null;
@@ -394,6 +395,7 @@ internal sealed partial class SessionFeed
         internal Guid? SteerInterval;
         internal readonly HashSet<NativeSteer> SteeringInputs = [];
         internal bool Idle, ExplicitIdle;
+        bool replayedRootInput;
         internal string ActivityName = "unknown";
         internal Task? PublishedTerminal; // clientsGate, set only by a root terminal
         internal bool CanSnapshot;
@@ -435,7 +437,7 @@ internal sealed partial class SessionFeed
                 CurrentUnderGate && UnusedUnderGate && ForegroundActive == false &&
                 (feed.NativeSelection?.FullCatalog != true || Idle) &&
                 (KeyWrites is null || KeyWrites.CanClose(feed.SessionId, Frames)))
-                feed.unattended = new(Link, epoch, LastReadUnderGate);
+                feed.unattended = new(Link, epoch, LastReadUnderGate, replayedRootInput);
             _ = RevokeKeysUnderGate();
             if (PeerOwner is not null) DropPeerUnderGate(disconnect: true);
             feed.native = null;
@@ -550,6 +552,7 @@ internal sealed partial class SessionFeed
                         // Publish alongside the cursor. A concurrent pull can
                         // already be decoding a newer state outside this gate.
                         ExplicitIdle = transcript.ExplicitIdle;
+                        replayedRootInput = transcript.ReplayedRootInput;
                         GuardsInput = tail && guarded && !transcript.AwaitingQuiet;
                         GuardsClose = tail && guardedClose && !transcript.AwaitingQuiet;
                         Restriction = restriction;

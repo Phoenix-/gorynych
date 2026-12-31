@@ -79,7 +79,10 @@ public sealed partial class ClientV2FaceTests
             });
             adapter = new V2Upstream(source, observe: item => Raw.Enqueue(item.Update.DeepClone().AsObject()),
                 ingress: Ingress, nativePermissions: process);
-            Hosts = new InProcessHosts(_ => adapter) { Ingress = keySource ?? Ingress, CaptureReports = !process };
+            Hosts = new InProcessHosts(_ => catalog && Hosts!.Ingress != Ingress
+                ? new V2Upstream(source, observe: item => Raw.Enqueue(item.Update.DeepClone().AsObject()),
+                    ingress: Hosts.Ingress, nativePermissions: process)
+                : adapter) { Ingress = keySource ?? Ingress, CaptureReports = !process };
             Journal = Path.Combine(Dir, "journal", SessionJournal.FileNameFor(Session));
             Service = new Conductor(new ConductorOptions
             {
