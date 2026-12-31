@@ -144,6 +144,8 @@ AUTOMATIC = {
     "NativeProcessCatalogKeepsMailOnHoldAcrossUserCancellation": 2,
     "NativeProcessCatalogKeepsReaderAcrossPerCallTokenUsage": 1,
     "NativeProcessCatalogKeepsPlansAcrossLiveAndReplay": 1,
+    "NativeProcessCatalogRecoversWithPendingForm": 6,
+    "NativeProcessCatalogRejoinDeliversWhileAsyncFormRemainsOpen": 1,
     "NativeProcessCatalogKeepsUserStopAfterBusyRetake": 4,
     "NativeProcessCatalogLateReceiptCannotReleaseANewerUserStop": 2,
     "NativeProcessCatalogRetakenStopNeedsAnAcceptedSteer": 4,

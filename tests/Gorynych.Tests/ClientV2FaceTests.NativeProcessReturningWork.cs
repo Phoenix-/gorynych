@@ -134,6 +134,7 @@ public sealed partial class ClientV2FaceTests
         await PeerStatus(control, 1, ct);
         Signal("break-now");
         await PeerStatus(control, 0, ct);
+        await user.DisposeAsync();
         await using var fresh = await lab.ClientAsync(CatalogMode, true, ct);
         try
         {
@@ -143,6 +144,19 @@ public sealed partial class ClientV2FaceTests
             Assert.HasCount(1, lab.Calls("session/resume"));
         }
         finally { Signal("finish-now"); }
+        await WaitForHostTurnsAsync(control, ct);
+        await fresh.Resume(root, ct);
+        await PilotWait(fresh, root, "Amber reply 2", ct);
+        await PeerStatus(fresh, 1, ct);
+        Assert.HasCount(2, lab.Calls("session/resume"));
+        Assert.HasCount(1, lab.Calls("session/prompt"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+        var result = await CatalogManagement(control, GorynychProtocol.MethodStop, name, ct);
+        Assert.IsTrue((bool)result!["stopped"]!, result.ToJsonString());
+    }
+
+    static async Task WaitForHostTurnsAsync(ProcessReader control, CancellationToken ct)
+    {
         while (true)
         {
             var status = await control.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
@@ -150,14 +164,87 @@ public sealed partial class ClientV2FaceTests
             if (hosts.Length > 0 && hosts.All(h => (int)h!["turns"]! == 0)) break;
             await Task.Delay(50, ct);
         }
+    }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow(false, "async")]
+    [DataRow(true, "async")]
+    [DataRow(false, "blocking")]
+    [DataRow(false, "tool")]
+    [DataRow(false, "request")]
+    [DataRow(false, "mixed")]
+    public async Task NativeProcessCatalogRecoversWithPendingForm(bool sameRoot, string style)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare("codex-acp");
+        SetupPair(sample, lab, large: true);
+        lab.ConfigureCatalog(peers: true);
+        var root = sample.First;
+        var asking = sameRoot ? root : sample.Second;
+        var form = Path.Combine(sample.Home, "form-on-prompt");
+        var receipts = Path.Combine(sample.Home, "form-replies.jsonl");
+        var answer = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var seen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Listen(ProcessReader client) => client.Rpc.RequestHandler = (req, token) =>
+        {
+            Assert.AreEqual("elicitation/create", req.Method);
+            Assert.AreEqual(asking, (string?)req.Params!["sessionId"]);
+            seen.TrySetResult();
+            return answer.Task.WaitAsync(token);
+        };
+        void Signal(string path) => File.WriteAllText(Path.Combine(sample.Home, path), "");
+        await lab.StartAsync(CatalogMode, ct);
+        await using var control = await lab.ClientAsync(CatalogMode, false, ct);
+        await using var owner = await lab.ClientAsync(CatalogMode, true, ct, forms: true);
+        await using var first = await lab.ClientAsync(CatalogMode, true, ct, forms: true);
+        var reader = sameRoot ? owner : first;
+        Listen(owner);
+        await reader.Resume(root, ct);
+        if (!sameRoot) await owner.Resume(asking, ct);
+        File.WriteAllText(form, style);
+        await PilotSend(owner, asking, ct);
+        await seen.Task.WaitAsync(ct);
+        await owner.WaitForTurn(ct);
+        File.Delete(form);
+        Signal("break-reader");
+        await PilotSend(reader, root, ct);
+        await LinkHarness.Until(() => PilotRunning(reader, root), "running").WaitAsync(ct);
+        await using var fresh = await lab.ClientAsync(CatalogMode, true, ct, forms: true);
+        if (sameRoot) seen = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Listen(fresh);
+        try
+        {
+            Signal("break-now");
+            await PeerStatus(control, sameRoot ? 0 : 1, ct);
+            // Retire the broken bridge before idle. Otherwise its automatic
+            // reconnect races the one explicit replacement reader below.
+            await reader.DisposeAsync();
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => fresh.Resume(root, ct));
+        }
+        finally { Signal("finish-now"); }
+        await WaitForHostTurnsAsync(control, ct);
+        Assert.IsFalse(File.Exists(receipts));
+        if (style != "async")
+        {
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => fresh.Resume(root, ct));
+            Assert.HasCount(2, lab.Calls("session/resume"));
+            return;
+        }
         await fresh.Resume(root, ct);
-        await PilotWait(fresh, root, "Amber reply 1", ct);
-        await PeerStatus(fresh, 1, ct);
-        Assert.HasCount(2, lab.Calls("session/resume"));
-        Assert.HasCount(1, lab.Calls("session/prompt"));
+        await PilotWait(fresh, root, sameRoot ? "Amber reply 3" : "Amber reply 2", ct);
+        await PeerStatus(control, sameRoot ? 1 : 2, ct);
+        await seen.Task.WaitAsync(ct);
+        Assert.IsFalse(File.Exists(receipts));
+        var stop = await CatalogManagement(control, GorynychProtocol.MethodStop, "codex-acp", ct);
+        Assert.IsFalse((bool)stop!["stopped"]!);
+        answer.SetResult(new JsonObject { ["action"] = "decline" });
+        await LinkHarness.Until(() => File.Exists(receipts), "form answered").WaitAsync(ct);
+        Assert.HasCount(1, File.ReadAllLines(receipts));
+        Assert.HasCount(sameRoot ? 2 : 3, lab.Calls("session/resume"));
+        Assert.HasCount(2, lab.Calls("session/prompt"));
         Assert.IsEmpty(lab.Calls("session/cancel"));
-        var result = await CatalogManagement(control, GorynychProtocol.MethodStop, name, ct);
-        Assert.IsTrue((bool)result!["stopped"]!, result.ToJsonString());
     }
 
     [TestMethod, DoNotParallelize]
@@ -175,11 +262,11 @@ public sealed partial class ClientV2FaceTests
         await using var user = await lab.ClientAsync(CatalogMode, true, ct);
         await user.Resume(root, ct);
         await PilotSend(user, root, ct);
-        await PilotWait(user, root, "Amber reply 1", ct);
+        await PilotWait(user, root, "Amber reply 2", ct);
         await PeerStatus(user, 1, ct);
         await using var other = await lab.ClientAsync(CatalogMode, true, ct);
         await other.Resume(root, ct);
-        await PilotWait(other, root, "Amber reply 1", ct);
+        await PilotWait(other, root, "Amber reply 2", ct);
         foreach (var reader in new[] { user, other })
         {
             var plans = reader.Routed.Where(r => r.Address == root &&
@@ -211,7 +298,7 @@ public sealed partial class ClientV2FaceTests
         for (var i = 1; i <= 2; i++)
         {
             await PilotSend(user, root, ct);
-            await PilotWait(user, root, $"Amber reply {i}", ct);
+            await PilotWait(user, root, $"Amber reply {i + 1}", ct);
             await PeerStatus(user, 1, ct);
         }
         Assert.AreEqual(2, user.Routed.Count(r => r.Address == root &&

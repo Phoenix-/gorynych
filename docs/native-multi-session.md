@@ -78,6 +78,15 @@ creates no synthetic list addition.
 * The same idle check applies after losing a live reader mid-turn.
   The original work stays protected until a new full replay can start.
   A stop still requires an observed idle position and a guarded close.
+* When requests remain on the host, a lost reader may reopen after
+  verified idle only if the host confirms every outstanding request is
+  a Codex async form. The private host report includes
+  `_meta["gorynych/host"].onlyAsyncForms` alongside the unchanged
+  request count. A host without this evidence still requires zero
+  requests. The affected session also checks its local forms against
+  the same live connection. Blocking questions, tool-bound requests
+  and mixed sets keep the hold. Replay never answers a form or
+  authorizes shutdown with pending requests.
 * Codex ACP per-call `token_usage` samples do not enter the transcript.
   The separate `usage_update` continues to supply context use to the editor.
   The reader also ignores ephemeral `prompt_suggestions_update` events.

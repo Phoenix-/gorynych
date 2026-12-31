@@ -1913,6 +1913,12 @@ public sealed partial class AdapterHost
                     checks[id] = new JsonObject { ["through"] = saved.Through, ["sha256"] = saved.Digest };
             var host = new JsonObject { ["unloaded"] = checks };
             ReportPilot(host);
+            // Classify the exact set counted in this report under the same lock.
+            // Keep the full request count for shutdown and unload guards.
+            if (options.Ingress is not null && asked.Count > 0 && asked.Values.All(q =>
+                    q.Message["params"] is JsonObject p &&
+                    NativeHostRead.IsAsyncForm(options.Adapter, UpdateMetadata.Text(q.Message["method"]), p)))
+                host["onlyAsyncForms"] = true;
             if (nativeWorkspaces.Count != 0)
             {
                 var folders = new JsonObject();
