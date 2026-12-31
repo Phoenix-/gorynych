@@ -28,13 +28,21 @@ internal sealed partial class SessionFeed
     bool PublishedReader(NativeReader reader) => reader.Active && !reader.Paused &&
         reader.CurrentUnderGate && !reader.Client.IsClosingV2(SessionId);
 
-    bool MayChangePeersUnderGate(NativeStream stream, bool clearing = false) =>
+    // The last editor can leave a published automatic declaration alive
+    // while a form waits. Reuse that same declaration on this exact stream.
+    // Never enroll another owner or change the server set on that evidence.
+    bool ReusingForFormsUnderGate(NativeStream stream) =>
+        stream.Automatic is { Published: true } && stream.PeerOwner is null && !stream.ClearPeers &&
+        stream.HadActiveReader && OnlyAsyncFormsUnderGate(stream.Link.Rpc);
+
+    bool MayChangePeersUnderGate(NativeStream stream, bool clearing = false, bool reuse = false) =>
         stream.CurrentUnderGate && stream.ExplicitIdle && stream.ForegroundActive == false && !stream.UncertainInput &&
         (clearing ? stream.GuardsClose :
             stream.GuardsInput && !stream.InputRetired && stream.Restriction is null && !NativeViewerUnderGate) &&
         !stream.AwaitingCreator && stream.KeyOpening is null && !HasNativeWork && !HasBackgroundWork &&
-        !AgentTurnRunning && PendingAdapterPrompt is null && Asking == 0 && PendingRequests == 0 &&
-        stream.Readers.Values.Any(PublishedReader);
+        !AgentTurnRunning && PendingAdapterPrompt is null &&
+        (Asking == 0 && PendingRequests == 0 || reuse) &&
+        (stream.Readers.Values.Any(PublishedReader) || reuse && stream.Readers.Count == 0);
 
     internal sealed record PeerRefresh(NativeIngress.Cursor After, McpServerStdio? Server, NativeReader? Owner,
         NativeSessionPeers? Automatic = null);
@@ -48,7 +56,8 @@ internal sealed partial class SessionFeed
         lock (clientsGate)
         {
             if (offer is null && stream.PeerOwner is null && stream.Automatic is null && !stream.ClearPeers) return null;
-            if ((offer is not null || stream.Automatic is not null) && !stream.Readers.Values.Any(PublishedReader))
+            if ((offer is not null || stream.Automatic is not null && !ReusingForFormsUnderGate(stream)) &&
+                !stream.Readers.Values.Any(PublishedReader))
                 publishing = stream.Readers.Values.FirstOrDefault(r => !r.Active && r.CurrentUnderGate)
                     ?? throw Conductor.NativeHistoryUnavailable();
         }
@@ -57,7 +66,8 @@ internal sealed partial class SessionFeed
         lock (clientsGate)
         {
             if (publishing is not null && !PublishedReader(publishing) ||
-                !MayChangePeersUnderGate(stream, clearing: offer is null && stream.PeerOwner is null && stream.Automatic is null))
+                !MayChangePeersUnderGate(stream, clearing: offer is null && stream.PeerOwner is null && stream.Automatic is null,
+                    reuse: offer is null && ReusingForFormsUnderGate(stream)))
                 throw Conductor.NativeHistoryUnavailable();
             if (stream.Automatic is { } automatic)
             {

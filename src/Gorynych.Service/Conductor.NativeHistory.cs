@@ -34,8 +34,11 @@ public sealed partial class Conductor
     // separate retake still has to prove the exact opening and its coverage.
     bool TryRestoreNativeWorkspace(AgentHost host, JsonRpcConnection rpc, string root)
     {
-        if (!NativeRuntime || !SelectedNativeRoot(root) || !feeds.TryGetValue(root, out var feed) ||
-            feed.Adopted is null && !feed.HasNativeWork && feed.Asking == 0 && feed.PendingRequests == 0) return false;
+        if (!NativeRuntime || !SelectedNativeRoot(root) || !feeds.TryGetValue(root, out var feed)) return false;
+        // A newer build can list through a different host. Only the RPC
+        // still owning this root may vouch for a non-blocking question.
+        if (feed.Adopted is null && !feed.HasNativeWork &&
+            feed.QuestionsAllowReplay(host.RouteOf(root)?.Rpc)) return false;
         if (store.Get(root) is { Listed: true } known && known.Agent == host.Name &&
             host.OnCurrentRoute(root, rpc, link => link.NativeRead, false)) return true;
 
@@ -89,7 +92,7 @@ public sealed partial class Conductor
         if (root == nativeNewRoot && !openingNative.IsEmpty) throw NativeHistoryUnavailable();
         var host = HostOf(record);
         bool Ready() => !feed.AgentTurnRunning && !feed.HasBackgroundWork && !feed.HasNativeWork &&
-            feed.Asking == 0 && feed.PendingRequests == 0 && CanStart();
+            feed.QuestionsAllowReplay(host.RouteOf(root)?.Rpc) && CanStart();
         bool CanStart() => !feed.Retired && feed.Clients().Length == 0 &&
             store.Get(root) is { Listed: true, ParentSessionId: null, SwitchedOpenPending: false,
                 HostPrompts: null or { Count: 0 } } current && current.Agent == record.Agent;
@@ -110,7 +113,7 @@ public sealed partial class Conductor
             if (previous is not null)
             {
                 if (neighbor is not null || !previous.OnRoute() || feed.HasNativeWork || feed.AgentTurnRunning ||
-                    feed.Adopted is not null || feed.Asking != 0 || feed.PendingRequests != 0 ||
+                    feed.Adopted is not null || !feed.QuestionsAllowReplay(previous.Link.Rpc, previous) ||
                     previous.ForegroundActive != false || !feed.TurnGate.Wait(0)) throw NativeHistoryUnavailable();
                 try { feed.Relaying = true; }
                 finally { feed.TurnGate.Release(); }

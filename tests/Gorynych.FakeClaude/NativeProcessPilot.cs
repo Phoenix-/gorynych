@@ -235,6 +235,29 @@ internal static partial class NativeProcessAgent
                         }, pause);
                         return;
                     }
+                    var form = Path.Combine(home, "form-on-prompt");
+                    if (File.Exists(form))
+                    {
+                        var style = File.ReadAllText(form);
+                        if (style != "blocking") Ask("async");
+                        if (style is "blocking" or "mixed") Ask("blocking");
+                        void Ask(string kind)
+                        {
+                            var args = new JsonObject
+                            {
+                                ["sessionId"] = root, ["mode"] = "form", ["message"] = kind,
+                                ["requestedSchema"] = JsonNode.Parse("""{"type":"object","properties":{"answer":{"type":"string"}}}"""),
+                            };
+                            if (style == "tool") args["toolCallId"] = "active-tool";
+                            if (style == "request") args["requestId"] = frame["id"]!.DeepClone();
+                            if (kind == "async")
+                                args["_meta"] = JsonNode.Parse("""{"codex":{"delivery":"async"}}""");
+                            Console.WriteLine(new JsonObject
+                            {
+                                ["jsonrpc"] = "2.0", ["id"] = "form-" + kind, ["method"] = "elicitation/create", ["params"] = args,
+                            }.ToJsonString());
+                        }
+                    }
                     void Finish()
                     {
                         reply(new JsonObject { ["messageId"] = id });

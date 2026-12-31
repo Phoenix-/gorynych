@@ -1212,8 +1212,26 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal? jour
         signal.TrySetResult(); // continuations run outside clientsGate
     }
 
+    // One entry per outstanding async Codex form, under clientsGate. Do
+    // not subtract these from Asking, PendingRequests or the session's uses.
+    // They still pin their host and must reach a real form-capable client.
+    List<JsonRpcConnection>? asyncForms;
+
+    bool OnlyAsyncFormsUnderGate(JsonRpcConnection? source) =>
+        source is { IsClosed: false } && asyncForms is { Count: > 0 } forms &&
+        forms.Count == Asking && forms.Count == PendingRequests && forms.TrueForAll(rpc => rpc == source);
+
+    internal bool QuestionsAllowReplay(JsonRpcConnection? source, NativeStream? previous = null)
+    {
+        lock (clientsGate)
+            return Asking == 0 && PendingRequests == 0 || OnlyAsyncFormsUnderGate(source) &&
+                !HasBackgroundWork && PendingAdapterPrompt is null &&
+                (previous is null || previous is { CurrentUnderGate: true, ExplicitIdle: true, UncertainInput: false, HadActiveReader: true });
+    }
+
     /// <summary>One logical question, with an independent cancellable RPC per recipient.</summary>
-    internal async Task<T> AskClientsAsync<T>(string method, Func<ClientConnection, CancellationToken, Task<T>> ask, CancellationToken ct, string? childId = null)
+    internal async Task<T> AskClientsAsync<T>(string method, Func<ClientConnection, CancellationToken, Task<T>> ask,
+        CancellationToken ct, string? childId = null, JsonRpcConnection? asyncForm = null)
     {
         var active = new Dictionary<ClientConnection, (object Generation, CancellationTokenSource Stop, Task<T> Answer)>();
         var failed = new Dictionary<ClientConnection, (object Generation, Exception Error)>();
@@ -1228,7 +1246,11 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal? jour
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
 
-        Interlocked.Increment(ref pendingRequests);
+        lock (clientsGate)
+        {
+            Interlocked.Increment(ref pendingRequests);
+            if (asyncForm is not null) (asyncForms ??= []).Add(asyncForm);
+        }
         try
         {
             while (true)
@@ -1243,7 +1265,9 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal? jour
                     // A plain client's synthetic decline for a free-text form must
                     // never beat a real form. Use the compatibility path only as a last resort.
                     var native = open.Where(c => c.Accepts(method)).ToArray();
-                    var eligible = native.Length > 0 ? native : open;
+                    // Reopening without form support must not answer an async
+                    // question through the free-text fallback on the user's behalf.
+                    var eligible = native.Length > 0 || asyncForm is not null ? native : open;
                     // Prefer clients that can show the actual child over root-only fallbacks.
                     if (childId is not null)
                     {
@@ -1298,7 +1322,11 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal? jour
         finally
         {
             foreach (var client in active.Keys.ToArray()) Withdraw(client);
-            Interlocked.Decrement(ref pendingRequests);
+            lock (clientsGate)
+            {
+                if (asyncForm is not null) asyncForms!.Remove(asyncForm);
+                Interlocked.Decrement(ref pendingRequests);
+            }
         }
 
         async Task<T> InvokeAsync(ClientConnection client, CancellationToken token) => await ask(client, token);

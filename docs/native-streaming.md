@@ -71,6 +71,18 @@ Opens of the same root serialize. Different roots can replay concurrently.
 A slow reader can apply backpressure to other traffic sharing the same
 ordered adapter connection.
 
+A Codex session can have pending questions after its turn has finished.
+In the full catalog, a fresh replay can coexist with session-scoped
+`elicitation/create` forms marked `_meta.codex.delivery = "async"` on
+the exact RPC that owns that root. Every outstanding request must qualify.
+A permission, an unmarked form, a tool or request scope, an active turn
+or unconfirmed background work still blocks this path. The original form
+pins the host across editor disconnects and service updates. Only attached
+clients supporting forms receive it. A reader without form support cannot
+decline it on the user's behalf. An idle stream with a previously published
+automatic peer server can reuse that same declaration after its last
+editor leaves. This does not authorize a new peer owner.
+
 If a second client cancels partway through a new replay, the host keeps
 that replay out of the first client's live stream through the adapter's
 reply. The same opening rejects new input and idle close at the adapter

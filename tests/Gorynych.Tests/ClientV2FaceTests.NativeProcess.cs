@@ -28,6 +28,7 @@ public sealed partial class ClientV2FaceTests
         internal string[] PilotViewers { get; set; } = [];
         internal string[] PeerPins { get; set; } = [];
         readonly string exe = Environment.GetEnvironmentVariable("GORYNYCH_TEST_NATIVE_EXE") ?? BridgeTests.ServiceExe();
+        internal string? CatalogServiceCopy { get; set; }
         Process? service;
         Task<string>? stderr;
         string? slot;
@@ -78,6 +79,11 @@ public sealed partial class ClientV2FaceTests
             }
             else args = [.. args, "--native-test-mode", mode];
             var binary = mode == OrdinaryFixture ? Environment.GetEnvironmentVariable("GORYNYCH_TEST_ORDINARY_EXE") ?? exe : exe;
+            if (mode == CatalogMode && CatalogServiceCopy is { } copy)
+            {
+                Assert.IsNull(entry, "The in-place upgrade test can only open the synthetic adapter.");
+                binary = copy;
+            }
             var info = new ProcessStartInfo(binary, args)
             {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
@@ -206,7 +212,7 @@ public sealed partial class ClientV2FaceTests
         }
 
         internal async Task<ProcessReader> ClientAsync(string mode, bool bridge, CancellationToken ct, bool requests = true,
-            bool steeringIds = false, string? scope = null, bool expectCatalogArchive = true)
+            bool steeringIds = false, string? scope = null, bool expectCatalogArchive = true, bool forms = false)
         {
             var process = bridge ? Process.Start(Command("acp", mode, scope))! : null;
             var pipe = bridge ? null : await ServicePipe.ConnectAsync(Pipe, TimeSpan.FromSeconds(15), ct)
@@ -215,12 +221,14 @@ public sealed partial class ClientV2FaceTests
                 pipe ?? process!.StandardOutput.BaseStream, pipe ?? process!.StandardInput.BaseStream, "process client"));
             try
             {
+                var capabilities = new JsonObject();
+                if (steeringIds) capabilities["_meta"] = new JsonObject { [SteeringId] = true };
+                if (forms) capabilities["elicitation"] = new JsonObject { ["form"] = new JsonObject() };
                 var response = await reader.Rpc.SendRequestAsync("initialize", new JsonObject
                 {
                     ["protocolVersion"] = 2,
                     ["info"] = new JsonObject { ["name"] = "plain-client", ["version"] = "1" },
-                    ["capabilities"] = steeringIds
-                        ? new JsonObject { ["_meta"] = new JsonObject { [SteeringId] = true } } : new JsonObject(),
+                    ["capabilities"] = capabilities,
                     ["_meta"] = requests ? null : new JsonObject { [GorynychProtocol.MetaRequests] = false },
                 }, ct);
                 Assert.AreEqual(2, (int?)response?["protocolVersion"]);

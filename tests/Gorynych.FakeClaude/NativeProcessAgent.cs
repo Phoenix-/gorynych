@@ -34,7 +34,12 @@ internal static partial class NativeProcessAgent
         while (await Console.In.ReadLineAsync() is { } line)
         {
             var frame = JsonNode.Parse(line)!.AsObject();
-            if ((string?)frame["method"] is not { } method) continue;
+            if ((string?)frame["method"] is not { } method)
+            {
+                if (frame["id"]?.ToString() is "form-async" or "form-blocking")
+                    File.AppendAllText(Path.Combine(directory, "form-replies.jsonl"), line + "\n");
+                continue;
+            }
             var parameters = frame["params"];
             var target = root;
             if (method == "session/prompt" && discovery is not null &&

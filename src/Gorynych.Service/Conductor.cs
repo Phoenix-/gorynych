@@ -2623,6 +2623,14 @@ public sealed partial class Conductor : IAsyncDisposable
         finally { feed.LifeGate.Release(); }
         try
         {
+            // Codex can leave these questions open across many completed turns.
+            // Only a form from this exact native RPC may accompany a fresh replay.
+            var asyncForm = NativeCatalog && host.Name == "codex-acp" &&
+                request.Method == AcpMethods.Client.ElicitationCreate && request.Params is JsonObject form &&
+                UpdateMetadata.Text(form["mode"]) == "form" && form["requestedSchema"] is JsonObject &&
+                form["toolCallId"] is null && form["requestId"] is null && form["_meta"] is JsonObject meta &&
+                meta["codex"] is JsonObject codex && UpdateMetadata.Text(codex["delivery"]) == "async" &&
+                askedIn.TryGetValue(request, out var ownerFeed) && ownerFeed == feed ? source : null;
             var fallbackFormId = SessionFeed.NewMessageId();
             return await feed.AskClientsAsync(request.Method, async (client, token) =>
             {
@@ -2663,7 +2671,7 @@ public sealed partial class Conductor : IAsyncDisposable
                 if (filteredPermission is not null && (!UpstreamPermissionPolicy.Offered(filteredPermission, answer) || !CanAnswer()))
                     return AcpJson.ToNode(new RequestPermissionResponse { Outcome = new RequestPermissionOutcomeCancelled() });
                 return answer;
-            }, ct, root is null ? null : sessionId);
+            }, ct, root is null ? null : sessionId, asyncForm);
         }
         finally
         {
