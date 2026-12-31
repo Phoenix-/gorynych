@@ -69,6 +69,12 @@ creates no synthetic list addition.
   returning background task can use its own workspace from the same
   surviving host if that host still owns both routes. It still needs
   a fresh successful native resume. Missing proof fails the open.
+* In the full catalog, a returning background task can finish after the
+  service reconnects and before any reader can follow a long history.
+  Before retrying, the service checks the surviving host for explicit idle,
+  an empty background list, no outstanding requests and no turn on that
+  route. This releases only the initial background hold. The reader still
+  needs a complete replay. Unknown background state keeps the hold.
 * An automatic reconnect restores the client view by ID. The bridge keeps
   the second replay marker internal. The original viewer can receive the
   same headers again. Each new reader sees one complete replay per address.

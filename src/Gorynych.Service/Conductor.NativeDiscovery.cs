@@ -274,11 +274,16 @@ public sealed partial class Conductor
             if (!Owns(known) || RootOfSubagent(root) is not null) throw NativeHistoryUnavailable();
             return Path.IsPathFullyQualified(known.Cwd) ? known : null;
         }
-        if (Existing() is { } current) return current;
+        if (Existing() is { } current)
+        {
+            await RefreshReturningWorkAsync(host, root, ct);
+            return current;
+        }
 
         using var operation = RegisterAgentOperation(host.Name);
         var rpc = await host.GetAsync(ct);
         selection.ApplyBackgrounds(rpc, Feed);
+        await RefreshReturningWorkAsync(host, root, ct);
         if (TryRestoreNativeWorkspace(host, rpc, root))
             return Existing() ?? throw NativeHistoryUnavailable();
 

@@ -48,6 +48,19 @@ internal static partial class NativeProcessAgent
             void State(string state, string? stop = null)
             {
                 var update = new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = state, ["background"] = new JsonArray() };
+                if (state == "running" && File.Exists(Path.Combine(home, "work-during-upgrade")))
+                {
+                    emit(JsonNode.Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"build","title":"Build","kind":"execute","status":"in_progress"}""")!.AsObject(), root);
+                    update["background"] = new JsonArray(new JsonObject { ["type"] = "tool_call", ["toolCallId"] = "build" });
+                }
+                if (stop == "end_turn" && File.Exists(Path.Combine(home, "work-during-upgrade")))
+                {
+                    var after = File.ReadAllText(Path.Combine(home, "work-during-upgrade"));
+                    if (after == "active")
+                        update["background"] = new JsonArray(new JsonObject { ["type"] = "tool_call", ["toolCallId"] = "build" });
+                    else if (after == "unknown") update["background"] = null;
+                    else emit(JsonNode.Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"build","status":"completed"}""")!.AsObject(), root);
+                }
                 if (stop is not null) update["stopReason"] = stop;
                 emit(update, root);
             }

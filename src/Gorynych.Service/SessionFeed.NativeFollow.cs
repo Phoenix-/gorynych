@@ -81,6 +81,17 @@ internal sealed partial class SessionFeed
                 nativeUse = new(source, Foreground: false, Background: true, Returning: true);
     }
 
+    internal bool ConfirmReturningIdle(JsonRpcConnection source)
+    {
+        lock (clientsGate)
+        {
+            if (retired || native is not null || adopted is not null || ReturningNativeBackground != source ||
+                PendingRequests != 0 || Asking != 0) return false;
+            nativeUse = null;
+            return true;
+        }
+    }
+
     internal JsonRpcConnection? ReturningNativeBackground =>
         nativeUse is { Returning: true } held ? held.Source : null;
 
