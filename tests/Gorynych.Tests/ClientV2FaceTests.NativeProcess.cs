@@ -293,15 +293,17 @@ public sealed partial class ClientV2FaceTests
             Assert.IsFalse(remembered.Any(a => a.StartsWith("--native-test-", StringComparison.Ordinal) || a == Root));
             var patterns = sentinels.SelectMany(text =>
                 new[] { Encoding.UTF8.GetBytes(text), Encoding.Unicode.GetBytes(text) }).ToArray();
+            // After a restart a host keeps its exclusive Unix lock. Even on
+            // shutdown a host can still be exiting when no client queried
+            // its slot. Only recognize this adapter's exact native lock paths.
+            var lockPaths = OperatingSystem.IsWindows() ? null : HostNames.NativeSlots(Data, name)
+                .Select(s => UnixFileLock.LockPath(Data, UnixFileLock.HostKey(name, s)))
+                .ToHashSet(StringComparer.Ordinal);
             foreach (var file in Directory.EnumerateFiles(Data, "*", SearchOption.AllDirectories))
             {
                 // Check journals and their sidecars even for child sessions.
                 Assert.IsFalse(Path.GetFileName(file).Contains(".jsonl", StringComparison.OrdinalIgnoreCase), file);
-                // A restart deliberately leaves the Unix host holding this
-                // exact file with FileShare.None. Stat it without acquiring
-                // the lock. A non-empty file cannot pass the content check.
-                if (!OperatingSystem.IsWindows() && detached && slot is not null &&
-                    file == UnixFileLock.LockPath(Data, UnixFileLock.HostKey(name, slot)))
+                if (lockPaths?.Contains(file) == true)
                 {
                     Assert.AreEqual(0L, new FileInfo(file).Length, file);
                     continue;

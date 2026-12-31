@@ -1,9 +1,24 @@
 using System.Text;
+using Gorynych.Service;
 
 namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
+    [TestMethod]
+    public async Task NativeProcessDiskAuditRequiresEmptyUnixHostLock()
+    {
+        if (OperatingSystem.IsWindows()) Assert.Inconclusive("Unix exclusive file lock.");
+        const string agent = "claude-acp";
+        await using var lab = new ProcessLab(agent, TestDirs.New(), "root");
+        using var held = UnixFileLock.Acquire(lab.Data, UnixFileLock.HostKey(agent, "0123456789ab"), TimeSpan.Zero);
+        Assert.IsNotNull(held);
+        lab.CheckDisk("sentinel");
+        held.Write("unexpected"u8);
+        held.Flush();
+        Assert.ThrowsExactly<AssertFailedException>(() => lab.CheckDisk("sentinel"));
+    }
+
     [TestMethod]
     public async Task NativeProcessDiskAuditIncludesTheClosingHostLog()
     {
