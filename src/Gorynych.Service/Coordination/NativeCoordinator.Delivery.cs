@@ -160,6 +160,7 @@ internal sealed partial class NativeCoordinator
         var ct = limit.Token;
         var evidence = new Attempt(letter);
         Opening? sender = null;
+        long targetReader = 0, senderReader = 0;
         bool invoked = false, ended = false, claiming = false, inserted = false;
         TaskCompletionSource<bool>? denial = null;
         bool Current() => !ct.IsCancellationRequested && letter.Active && Head(target.Key) == letter &&
@@ -222,6 +223,8 @@ internal sealed partial class NativeCoordinator
             {
                 if (!Current()) return;
                 sender = SenderOf(letter);
+                targetReader = target.ReaderVersion;
+                senderReader = sender?.ReaderVersion ?? 0;
             }
             var input = new NativePeerInput(letter.Body, letter.Steer, TryCommit)
             {
@@ -260,11 +263,12 @@ internal sealed partial class NativeCoordinator
                 lock (gate)
                 {
                     letter.Active = false;
-                    // SenderPublished may have run while this attempt still
-                    // held the head. Only a new matching grant can wake it.
+                    // A reader may have returned while the head was busy.
+                    // Only reconsider an unclaimed queue entry, never a Steer.
                     if (published.TryGetValue(target.Key, out var live) &&
-                        (live != target || live.Revision != revision ||
-                         SenderOf(letter) is { } currentSender && currentSender != sender)) Wake(live);
+                        (live != target || live.Revision != revision || live.ReaderVersion != targetReader ||
+                         SenderOf(letter) is { } currentSender &&
+                         (currentSender != sender || currentSender.ReaderVersion != senderReader))) Wake(live);
                 }
             }
         }

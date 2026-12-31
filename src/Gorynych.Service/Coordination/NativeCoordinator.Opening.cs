@@ -25,6 +25,7 @@ internal sealed partial class NativeCoordinator
         internal readonly string Token = Guid.NewGuid().ToString("N");
         internal readonly long Generation;
         internal long Revision { get; private set; }
+        internal long ReaderVersion { get; private set; }
         internal string? Title { get; private set; }
         internal DateTimeOffset Updated { get; private set; }
         internal NativePeerAddress Key { get; private set; }
@@ -141,7 +142,9 @@ internal sealed partial class NativeCoordinator
                         var count = (update["background"] as JsonArray)?.Count;
                         if (next != state || count != background || next == "idle") Revision++;
                         if (next == "idle" && Text(update["stopReason"]) == "cancelled") Hold();
-                        if (next is "unknown" or "idle" or "requires_action") input = false;
+                        // A permission pause invalidates pending Steers via Revision,
+                        // but the same foreground input can resume afterwards.
+                        if (next is "unknown" or "idle") input = false;
                         state = next;
                         background = count;
                     }
@@ -159,6 +162,17 @@ internal sealed partial class NativeCoordinator
                     if (Current) owner.Wake(this);
                 }
                 catch { Revoke(); }
+            }
+        }
+
+        public void ReaderAvailable()
+        {
+            lock (owner.gate)
+            {
+                if (!Current) return;
+                ReaderVersion++;
+                owner.Wake(this);
+                owner.SenderPublished(this);
             }
         }
 

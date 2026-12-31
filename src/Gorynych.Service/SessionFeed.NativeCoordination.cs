@@ -39,6 +39,7 @@ internal sealed class NativeSessionPeers(INativePeerOpening opening, string agen
     }
 
     internal void Cancel() => opening.Cancel();
+    internal void ReaderAvailable() => opening.ReaderAvailable();
 
     internal bool Publish(SessionRecord record, NativePeerSubmit submit) =>
         Published = Volatile.Read(ref disposed) == 0 && record.Agent == agent &&
@@ -90,9 +91,14 @@ internal sealed partial class SessionFeed
     {
         lock (clientsGate)
         {
-            if (native is not { Automatic: { Published: false } opening } stream ||
+            if (native is not { Automatic: { } opening } stream ||
                 stream.Readers.GetValueOrDefault(client) is not { } reader || !PublishedReader(reader))
                 return;
+            if (opening.Published)
+            {
+                if (BorrowNativeReader(opening) is not null) opening.ReaderAvailable();
+                return;
+            }
             if (stream.AwaitingCreator || stream.InputRetired || !stream.GuardsInput || stream.Restriction is not null ||
                 NativeViewerUnderGate || NativeSelection?.CanWrite(SessionId) != true ||
                 !opening.Publish(record, bind(opening)))
