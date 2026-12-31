@@ -836,10 +836,23 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal? jour
     /// </summary>
     public int Asking => Volatile.Read(ref asking);
 
-    public void BeginAsking() { lock (nativeActivityGate) { strictLoadedIdleRoute = null; strictIdleEligible = false; assignmentActivityFence++; Interlocked.Increment(ref asking); } }
-
-    public void EndAsking()
+    public void BeginAsking(JsonRpcConnection? asyncForm = null)
     {
+        lock (nativeActivityGate)
+        {
+            strictLoadedIdleRoute = null;
+            strictIdleEligible = false;
+            assignmentActivityFence++;
+            Interlocked.Increment(ref asking);
+        }
+        if (asyncForm is not null)
+            lock (clientsGate) (asyncForms ??= []).Add(asyncForm);
+    }
+
+    public void EndAsking(JsonRpcConnection? asyncForm = null)
+    {
+        if (asyncForm is not null)
+            lock (clientsGate) asyncForms!.Remove(asyncForm);
         Interlocked.Decrement(ref asking);
         Quieted();
     }
@@ -1216,10 +1229,11 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal? jour
     // not subtract these from Asking, PendingRequests or the session's uses.
     // They still pin their host and must reach a real form-capable client.
     List<JsonRpcConnection>? asyncForms;
+    int pendingAsyncForms; // handlers actually waiting in AskClientsAsync
 
     bool OnlyAsyncFormsUnderGate(JsonRpcConnection? source) =>
         source is { IsClosed: false } && asyncForms is { Count: > 0 } forms &&
-        forms.Count == Asking && forms.Count == PendingRequests && forms.TrueForAll(rpc => rpc == source);
+        forms.Count == Asking && pendingAsyncForms == PendingRequests && forms.TrueForAll(rpc => rpc == source);
 
     internal bool QuestionsAllowReplay(JsonRpcConnection? source, NativeStream? previous = null)
     {
@@ -1231,7 +1245,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal? jour
 
     /// <summary>One logical question, with an independent cancellable RPC per recipient.</summary>
     internal async Task<T> AskClientsAsync<T>(string method, Func<ClientConnection, CancellationToken, Task<T>> ask,
-        CancellationToken ct, string? childId = null, JsonRpcConnection? asyncForm = null)
+        CancellationToken ct, string? childId = null, bool asyncForm = false)
     {
         var active = new Dictionary<ClientConnection, (object Generation, CancellationTokenSource Stop, Task<T> Answer)>();
         var failed = new Dictionary<ClientConnection, (object Generation, Exception Error)>();
@@ -1249,7 +1263,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal? jour
         lock (clientsGate)
         {
             Interlocked.Increment(ref pendingRequests);
-            if (asyncForm is not null) (asyncForms ??= []).Add(asyncForm);
+            if (asyncForm) pendingAsyncForms++;
         }
         try
         {
@@ -1267,7 +1281,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal? jour
                     var native = open.Where(c => c.Accepts(method)).ToArray();
                     // Reopening without form support must not answer an async
                     // question through the free-text fallback on the user's behalf.
-                    var eligible = native.Length > 0 || asyncForm is not null ? native : open;
+                    var eligible = native.Length > 0 || asyncForm ? native : open;
                     // Prefer clients that can show the actual child over root-only fallbacks.
                     if (childId is not null)
                     {
@@ -1324,7 +1338,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal? jour
             foreach (var client in active.Keys.ToArray()) Withdraw(client);
             lock (clientsGate)
             {
-                if (asyncForm is not null) asyncForms!.Remove(asyncForm);
+                if (asyncForm) pendingAsyncForms--;
                 Interlocked.Decrement(ref pendingRequests);
             }
         }

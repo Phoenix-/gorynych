@@ -7,6 +7,47 @@ namespace Gorynych.Tests;
 
 public sealed partial class ClientV2FaceTests
 {
+    [TestMethod]
+    public async Task NativeCatalogKnowsReturningAsyncFormsBeforeTheirHandlersRun()
+    {
+        await using var lab = new NativeSessionLab(process: true, catalog: true);
+        await using var owner = new JsonRpcConnection(Stream.Null, Stream.Null, "owner");
+        await using var other = new JsonRpcConnection(Stream.Null, Stream.Null, "other");
+        var feed = lab.Feed;
+        JsonRpcRequest Arrive(int id, string method = "elicitation/create")
+        {
+            var request = new JsonRpcRequest(id, method, new JsonObject
+            {
+                ["sessionId"] = Session, ["mode"] = "form", ["requestedSchema"] = new JsonObject(),
+                ["_meta"] = JsonNode.Parse("""{"codex":{"delivery":"async"}}"""),
+            });
+            lab.Service.OnAgentRequestArrived(lab.Host, request, owner);
+            return request;
+        }
+
+        var first = Arrive(1);
+        var next = Arrive(2);
+        Assert.AreEqual(2, feed.Asking);
+        Assert.AreEqual(0, feed.PendingRequests);
+        Assert.IsTrue(feed.QuestionsAllowReplay(owner));
+        Assert.IsFalse(feed.QuestionsAllowReplay(other));
+        Assert.IsFalse(feed.QuestionsAllowReplay(null));
+        var approval = Arrive(3, "session/request_permission");
+        Assert.IsFalse(feed.QuestionsAllowReplay(owner));
+        lab.Service.OnAgentRequestDone(approval);
+        lab.Service.OnAgentRequestDone(first);
+        Assert.IsTrue(feed.QuestionsAllowReplay(owner));
+        using var stop = new CancellationTokenSource();
+        var local = feed.AskClientsAsync("session/request_permission", (_, _) => Task.FromResult(true), stop.Token);
+        Assert.IsFalse(feed.QuestionsAllowReplay(owner), "A local permission still blocks replay.");
+        stop.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => local);
+        Assert.IsTrue(feed.QuestionsAllowReplay(owner));
+        lab.Service.OnAgentRequestDone(next);
+        Assert.AreEqual(0, feed.Asking);
+        Assert.IsTrue(feed.QuestionsAllowReplay(other));
+    }
+
     [TestMethod, DoNotParallelize]
     [DataRow("codex-acp", true, false, "async")]
     [DataRow("codex-acp", true, true, "async")]

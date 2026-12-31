@@ -2538,7 +2538,8 @@ public sealed partial class Conductor : IAsyncDisposable
         if (store.Get(sessionId) is { TitleSource: SpawnTitle, Title: { } name }) update["title"] = name;
     }
 
-    readonly ConditionalWeakTable<JsonRpcRequest, SessionFeed> askedIn = new(); // the questions counted as they arrived, until they are over
+    sealed record AgentQuestion(SessionFeed Feed, JsonRpcConnection? AsyncForm);
+    readonly ConditionalWeakTable<JsonRpcRequest, AgentQuestion> askedIn = new();
 
     /// <summary>
     /// An agent's request was read off its connection (<see cref="JsonRpcConnection.RequestArrived"/>),
@@ -2547,13 +2548,21 @@ public sealed partial class Conductor : IAsyncDisposable
     /// back asks its questions again before it answers its replay, so they count before its sessions
     /// can move at all; one that goes before it asked them counts none.
     /// </summary>
-    internal void OnAgentRequestArrived(AgentHost host, JsonRpcRequest request)
+    internal void OnAgentRequestArrived(AgentHost host, JsonRpcRequest request, JsonRpcConnection source)
     {
         if (request.Params is not JsonObject p || p["sessionId"] is not JsonValue v || !v.TryGetValue<string>(out var sessionId)
             || removed.ContainsKey(sessionId)) return;
         var feed = Feed(host.Name is "codex" or "claude" ? RootOfSubagent(sessionId) ?? sessionId : sessionId);
-        feed.BeginAsking();
-        askedIn.AddOrUpdate(request, feed);
+        // A returning host resends questions before its report completes.
+        // Classify them on the RPC reader. An opening may reach the new
+        // service before a single question handler gets a worker thread.
+        var asyncForm = NativeCatalog && host.Name == "codex-acp" &&
+            request.Method == AcpMethods.Client.ElicitationCreate && UpdateMetadata.Text(p["mode"]) == "form" &&
+            p["requestedSchema"] is JsonObject && p["toolCallId"] is null && p["requestId"] is null &&
+            p["_meta"] is JsonObject meta && meta["codex"] is JsonObject codex &&
+            UpdateMetadata.Text(codex["delivery"]) == "async" ? source : null;
+        feed.BeginAsking(asyncForm);
+        askedIn.AddOrUpdate(request, new(feed, asyncForm));
     }
 
     /// <summary>
@@ -2563,8 +2572,9 @@ public sealed partial class Conductor : IAsyncDisposable
     /// </summary>
     internal void OnAgentRequestDone(JsonRpcRequest request)
     {
-        if (!askedIn.TryGetValue(request, out var feed) || !askedIn.Remove(request)) return;
-        feed.EndAsking();
+        if (!askedIn.TryGetValue(request, out var question) || !askedIn.Remove(request)) return;
+        var feed = question.Feed;
+        feed.EndAsking(question.AsyncForm);
         if (feed.NativeHistoryOnly) feed.NativeRequestDone();
         IdleFromNow(feed.SessionId);
     }
@@ -2623,14 +2633,8 @@ public sealed partial class Conductor : IAsyncDisposable
         finally { feed.LifeGate.Release(); }
         try
         {
-            // Codex can leave these questions open across many completed turns.
-            // Only a form from this exact native RPC may accompany a fresh replay.
-            var asyncForm = NativeCatalog && host.Name == "codex-acp" &&
-                request.Method == AcpMethods.Client.ElicitationCreate && request.Params is JsonObject form &&
-                UpdateMetadata.Text(form["mode"]) == "form" && form["requestedSchema"] is JsonObject &&
-                form["toolCallId"] is null && form["requestId"] is null && form["_meta"] is JsonObject meta &&
-                meta["codex"] is JsonObject codex && UpdateMetadata.Text(codex["delivery"]) == "async" &&
-                askedIn.TryGetValue(request, out var ownerFeed) && ownerFeed == feed ? source : null;
+            var asyncForm = source is not null && askedIn.TryGetValue(request, out var question) &&
+                question.Feed == feed && question.AsyncForm == source;
             var fallbackFormId = SessionFeed.NewMessageId();
             return await feed.AskClientsAsync(request.Method, async (client, token) =>
             {

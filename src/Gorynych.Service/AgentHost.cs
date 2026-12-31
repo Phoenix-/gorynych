@@ -205,10 +205,10 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         var rpc = new JsonRpcConnection(started.Input, started.Output, Name)
         {
             LocalErrorDataKeys = RestartErrorKeys,
-            RequestArrived = request => conductor.OnAgentRequestArrived(this, request),
             RequestDone = conductor.OnAgentRequestDone,
             Log = m => ServiceLog.Warn(m),
         };
+        rpc.RequestArrived = request => conductor.OnAgentRequestArrived(this, request, rpc);
         rpc.RequestHandler = (req, token) => conductor.OnAgentRequestAsync(this, req, token, rpc);
         var airTasks = UpstreamAirTasks.Supports(Name) ? new UpstreamAirTasks(Name) : null;
         rpc.NotificationHandler = (method, p) =>
@@ -548,7 +548,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         // A question counts from the moment it is read: the ones a host that comes back asks again come
         // before the answer to its replay, so before its sessions can move (Conductor.OnAgentRequestArrived).
         rpc.LocalErrorDataKeys = RestartErrorKeys;
-        rpc.RequestArrived = request => conductor.OnAgentRequestArrived(this, request);
+        rpc.RequestArrived = request => conductor.OnAgentRequestArrived(this, request, rpc);
         rpc.RequestDone = conductor.OnAgentRequestDone;
         rpc.RequestHandler = (req, token) => conductor.OnAgentRequestAsync(this, req, token, rpc);
         var shadow = hello.NativeShadow && conductor.WantsNativeShadow && Name is "claude-acp" or "codex-acp";
