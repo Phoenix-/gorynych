@@ -42,7 +42,10 @@ public sealed partial class Conductor
         var report = await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostState, new JsonObject(), ct);
         if (report is not JsonObject || report["sessionActivities"] is not JsonObject activities ||
             report["sessions"] is not JsonArray sessions || report["turns"] is not JsonArray turns ||
-            report["requests"] is not JsonValue requests || !requests.TryGetValue<int>(out var count) || count != 0)
+            report["requests"] is not JsonValue requests || !requests.TryGetValue<int>(out var count) || count < 0 ||
+            count > 0 && !(host.Name == "codex-acp" && report["_meta"] is JsonObject meta &&
+                meta[GorynychProtocol.MetaHost] is JsonObject details && details["onlyAsyncForms"] is JsonValue flag &&
+                flag.TryGetValue<bool>(out var onlyForms) && onlyForms))
             return;
         foreach (var (feed, hold) in pending)
         {

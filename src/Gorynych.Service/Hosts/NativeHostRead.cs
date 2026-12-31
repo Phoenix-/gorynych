@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Gorynych.Acp;
 using Gorynych.Acp.Hosting;
 
 namespace Gorynych.Service.Hosts;
@@ -8,6 +9,14 @@ namespace Gorynych.Service.Hosts;
 internal static partial class NativeHostRead
 {
     internal const string Key = "gorynych/nativeRead";
+
+    // The host and conductor must classify outstanding questions identically.
+    internal static bool IsAsyncForm(string agent, string? method, JsonObject p) =>
+        agent == "codex-acp" && UpdateMetadata.Text(p["sessionId"]) is { Length: > 0 } &&
+            method == AcpMethods.Client.ElicitationCreate && UpdateMetadata.Text(p["mode"]) == "form" &&
+            p["requestedSchema"] is JsonObject && p["toolCallId"] is null && p["requestId"] is null &&
+            p["_meta"] is JsonObject meta && meta["codex"] is JsonObject codex &&
+            UpdateMetadata.Text(codex["delivery"]) == "async";
 
     // One attempt. A retry after conflict, cancellation or uncertain I/O starts
     // here again and reads a new batch from the durable checkpoint.

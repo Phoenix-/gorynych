@@ -2567,11 +2567,7 @@ public sealed partial class Conductor : IAsyncDisposable
         // A returning host resends questions before its report completes.
         // Classify them on the RPC reader. An opening may reach the new
         // service before a single question handler gets a worker thread.
-        var asyncForm = NativeCatalog && host.Name == "codex-acp" &&
-            request.Method == AcpMethods.Client.ElicitationCreate && UpdateMetadata.Text(p["mode"]) == "form" &&
-            p["requestedSchema"] is JsonObject && p["toolCallId"] is null && p["requestId"] is null &&
-            p["_meta"] is JsonObject meta && meta["codex"] is JsonObject codex &&
-            UpdateMetadata.Text(codex["delivery"]) == "async" ? source : null;
+        var asyncForm = NativeCatalog && NativeHostRead.IsAsyncForm(host.Name, request.Method, p) ? source : null;
         feed.BeginAsking(asyncForm);
         askedIn.AddOrUpdate(request, new(feed, asyncForm));
     }

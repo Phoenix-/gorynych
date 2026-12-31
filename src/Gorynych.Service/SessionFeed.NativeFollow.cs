@@ -90,7 +90,7 @@ internal sealed partial class SessionFeed
             if (nativeUse is null) return null;
             lock (clientsGate)
                 return !retired && native is null && adopted is null && PendingAdapterPrompt is null &&
-                    PendingRequests == 0 && Asking == 0 ? nativeUse : null;
+                    (PendingRequests == 0 && Asking == 0 || OnlyAsyncFormsUnderGate(nativeUse?.Source)) ? nativeUse : null;
         }
     }
 

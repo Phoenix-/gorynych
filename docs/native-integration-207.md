@@ -35,10 +35,15 @@ merge. Recheck ancestry and the bundle pins when the base moves.
    See the [handoff](native-daily-handoff.md). A push to main can publish
    a nightly. Keep publication separate from local verification.
 
-## Scenarios from static review to reproduce before promotion
+## Regression scenarios for promotion
 
-* **Recovery with a pending form.** Extend
-  `NativeProcessCatalogReloadsAfterFailedLiveReader` with an async form
+Exercise `NativeProcessCatalogRecoversWithPendingForm`,
+`NativeProcessCatalogRejoinDeliversWhileAsyncFormRemainsOpen`,
+`ReaderReturnWakesUnclaimedHeadWithoutAnotherState` and
+`SteerAfterPermissionRequiresTheSameLiveTurn` alongside the ordinary
+idle and authorization checks.
+
+* **Recovery with a pending form.** Run the failed-reader case with an async form
   on a second root sharing the host. Lose the first reader while running,
   wait for confirmed idle and empty background on its root, then reopen.
   Also try a form on the affected root. Inspect the host-wide request
