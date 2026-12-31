@@ -85,6 +85,21 @@ internal sealed partial class NativeCoordinator : INativeCoordinator
         }
     }
 
+    public void UserCancelled(NativePeerAddress key) => SetUnpublishedUserHold(key, held: true);
+    public void UserInputAccepted(NativePeerAddress key) => SetUnpublishedUserHold(key, held: false);
+
+    void SetUnpublishedUserHold(NativePeerAddress key, bool held)
+    {
+        lock (gate)
+        {
+            // A published opening owns its ordered observation of user input.
+            if (!Available || !Selected(key) || published.ContainsKey(key)) return;
+            if (!held && Head(key) is { Active: true } or { Uncertain: true }) return;
+            try { holds.Set(key, held); }
+            catch { Fail(); }
+        }
+    }
+
     public NativeCoordinatorStatus Status()
     {
         lock (gate)

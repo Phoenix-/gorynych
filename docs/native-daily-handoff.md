@@ -114,6 +114,37 @@ Use the command files from the same private handoff directory.
    and a later normal logon. These desktop and live-model checks require
    the new installation to be active.
 
+## Editor memory during daily use
+
+Run the following command from a Windows checkout with the installed service already running.
+It queries status twice around one process sample. It cannot start a service, open a conversation
+or send a prompt. Replace the pipe name if the installed endpoint differs.
+
+```powershell
+python -I -B research/probes/windows/native_daily_memory.py --pipe "gorynych-acp-$env:USERNAME"
+```
+
+Record a sample after opening both long topics, after closing one, and after reopening it.
+Check process IDs and start times so that a process restart is visible. `editorVersionOnDisk`
+identifies the installed file. After an update confirm the new process before attributing
+any change to that build. Compare the editor's
+`privateBytes` with `commitHeadroomBytes` for the whole machine. The working set reflects
+resident pages and can shrink while commit stays high. Shared pages can be resident in
+several processes. The utility reports individual working sets without adding them.
+It groups installed service helpers, current hosts, direct Node adapters and their immediate
+harness children. It ignores tools started by a harness and exports no command lines or chat text.
+A changing service or host set calls for a new sample.
+
+On the first Windows desktop with both existing Codex topics, Zed 1.33.0-gorynych.2
+held over 62 GiB of private memory. A local comparison fed 27,548 recorded command
+outputs to the editor's ANSI processor. The original processor requested a 2 MiB
+synchronized update buffer for each output, even though no output entered that mode.
+The [fork fix](https://github.com/Phoenix-/zed/commit/f16664ae5ff2a41f2e2c89f68ff976b7d30ae968)
+shipped in [1.33.0-gorynych.3](https://github.com/Phoenix-/zed/actions/runs/52849141853)
+and removed all 27,548 of these allocations. The recorded event digests matched in 431 batches.
+Retaining just the updated processors in the test took about 13 MiB. The terminal grids,
+other views and editor caches require a separate measurement in the running editor.
+
 ## Recovery
 
 If a check fails, keep every directory and the diagnostic. Do not retry

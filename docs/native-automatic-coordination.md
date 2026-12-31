@@ -20,7 +20,10 @@ coordinator's private pipe and storage.
   A second reader of the same upstream can share its existing authority.
   A replacement opening needs its own authority. Dispose an offer on
   failed publication, lost route, withdrawal of input rights or unload.
-  A service restart invalidates old server descriptors.
+  A service restart invalidates old server descriptors. An editor can
+  recover a running turn from the same host before a new MCP grant is
+  possible. A stop from that active editor still pauses mail for the
+  exact adapter and root. Recording the stop gives no peer access.
 * The restricted server offers `list_agents`, `send_message` and
   `reply_message`. Only other published local roots appear. Use native
   IDs for addressing, and the original **mailbox** message ID to reply.
@@ -58,6 +61,15 @@ head. An explicit new request is distinct even when the text matches.
 | Explicit permission refusal before dispatch | Runtime calls `Reject` once. Persist a terminal failure and advance the queue. This applies to queue and Steer. |
 | Opening lost before dispatch | Unstarted queue input can wait for a new eligible opening at the same address. An expired Steer cannot become a prompt. |
 | Loss after claiming a write | Retain uncertainty and block later input to that address. A late refusal cannot turn the first attempt into a retry. |
+
+On a recovered stream without a peer grant, the coordinator receives
+only two user events. Explicit cancellation records the hold immediately.
+A later manual prompt needs a confirmed insertion on the same opening.
+A manual Steer also needs its matching live echo. A late receipt from
+before another stop, a refusal, a replay or a sibling's input cannot
+release the hold. A delivery still in flight or of uncertain outcome
+also blocks release. Published openings keep their ordered observation
+of root updates.
 
 `TryCommit` and `Reject` are mutually exclusive single-use decisions for
 one callback. Runtime must check the actual sender, recipient and permission
@@ -130,6 +142,13 @@ required.
    in-service coordination, the MCP processes, exact root and workspace
    selection, permission, cancellation, queue and Steer. It also walks
    the complete synthetic archive from two ordinary bridge connections.
+
+The queue tests include a letter accepted while its recipient is busy.
+They restart the service with that turn still on its host and cancel
+through the reattached editor. After another restart both peers can
+reopen. The pending letter must follow a new manual input exactly once.
+The tests also delay an insertion receipt across a second stop and
+exercise a Steer that arrives after the original turn ends.
 
 A missing, repeated, failed or skipped case fails the check. Running the
 same script without `--catalog` keeps the original pilot and external

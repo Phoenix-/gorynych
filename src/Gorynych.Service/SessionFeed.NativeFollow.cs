@@ -106,7 +106,14 @@ internal sealed partial class SessionFeed
             if (NativeViewerUnderGate || native?.Readers.GetValueOrDefault(client) is not { Active: true } active)
                 return Task.CompletedTask;
             reader = active;
-            if (origin == "client" && reader.CurrentUnderGate) native.Automatic?.Cancel();
+            if (origin == "client" && reader.CurrentUnderGate)
+            {
+                native.UserStops++;
+                if (native.Automatic is { } opening) opening.Cancel();
+                else if (PublishedReader(reader) && NativeSelection?.CanWrite(SessionId) == true &&
+                    reader.Link.NativeOwner is { } owner)
+                    NativeUserObserver?.UserCancelled(new(owner.Name, SessionId));
+            }
         }
         return reader.CancelAsync(origin);
     }

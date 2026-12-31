@@ -42,6 +42,7 @@ public sealed partial class Conductor
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Expected one plain text block without a key.");
 
         Func<bool> cancelled = dispatch is null ? client.PromptCancellation(root, request.Sequence) : dispatch.Withdrawn;
+        var accepted = dispatch is null ? feed.TrackUnpublishedInput(client) : null;
         var interval = feed.NativeSteerInterval(client, sender);
         using var use = await UseAsync(root, ct, nativeStart: true);
         var host = HostOf(use.Record);
@@ -92,6 +93,7 @@ public sealed partial class Conductor
                 !host.OnCurrentRoute(root, link.Rpc, route => route == link && feed.ActiveNativeReader(client) == sender, false))
                 throw new IOException("Missing native steering receipt or insertion in this turn.");
 
+            accepted?.Invoke();
             await RestoreNativeAfterInputAsync(root);
             var result = AcpSteering.Result(AcpSteering.Injected);
             if (returnId) result["_meta"] = new JsonObject { [GorynychProtocol.MetaSteeringMessageId] = id };
