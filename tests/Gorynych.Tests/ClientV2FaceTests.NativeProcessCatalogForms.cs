@@ -155,7 +155,7 @@ public sealed partial class ClientV2FaceTests
             if (peers) await PeerStatus(user, 1, ct);
             Assert.IsFalse(File.Exists(receipts));
             answer.SetResult(new JsonObject { ["action"] = "accept", ["content"] = new JsonObject { ["answer"] = "yes" } });
-            await LinkHarness.Until(() => File.Exists(receipts), "one explicit answer").WaitAsync(ct);
+            await LinkHarness.Until(() => File.Exists(receipts + ".ready"), "one explicit answer").WaitAsync(ct);
             await PilotSend(user, root, ct);
             await PilotWait(user, root, "Amber reply 3", ct);
             var receipt = JsonNode.Parse(File.ReadLines(receipts).Single())!;

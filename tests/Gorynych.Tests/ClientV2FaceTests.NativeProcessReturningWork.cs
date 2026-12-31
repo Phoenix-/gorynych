@@ -240,7 +240,7 @@ public sealed partial class ClientV2FaceTests
         var stop = await CatalogManagement(control, GorynychProtocol.MethodStop, "codex-acp", ct);
         Assert.IsFalse((bool)stop!["stopped"]!);
         answer.SetResult(new JsonObject { ["action"] = "decline" });
-        await LinkHarness.Until(() => File.Exists(receipts), "form answered").WaitAsync(ct);
+        await LinkHarness.Until(() => File.Exists(receipts + ".ready"), "form answered").WaitAsync(ct);
         Assert.HasCount(1, File.ReadAllLines(receipts));
         Assert.HasCount(sameRoot ? 2 : 3, lab.Calls("session/resume"));
         Assert.HasCount(2, lab.Calls("session/prompt"));

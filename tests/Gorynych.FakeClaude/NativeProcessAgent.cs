@@ -37,7 +37,12 @@ internal static partial class NativeProcessAgent
             if ((string?)frame["method"] is not { } method)
             {
                 if (frame["id"]?.ToString() is "form-async" or "form-blocking")
-                    File.AppendAllText(Path.Combine(directory, "form-replies.jsonl"), line + "\n");
+                {
+                    var replies = Path.Combine(directory, "form-replies.jsonl");
+                    File.AppendAllText(replies, line + "\n");
+                    // File creation precedes closing the append handle on Windows.
+                    File.WriteAllText(replies + ".ready", "");
+                }
                 continue;
             }
             var parameters = frame["params"];
