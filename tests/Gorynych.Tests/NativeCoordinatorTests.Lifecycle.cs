@@ -88,6 +88,7 @@ public sealed partial class NativeCoordinatorTests
 
     [TestMethod]
     [DataRow("turn")]
+    [DataRow("permission")]
     [DataRow("close")]
     [DataRow("stop")]
     [DataRow("background")]
@@ -110,6 +111,10 @@ public sealed partial class NativeCoordinatorTests
         var captured = await ready.Task.WaitAsync(TimeSpan.FromSeconds(10));
         switch (race)
         {
+            case "permission":
+                second.Observe(State("requires_action"), false);
+                second.Observe(State("running"), false);
+                break;
             case "turn":
                 second.Observe(State(), false);
                 second.Observe(User("other", "working"), false);

@@ -125,7 +125,9 @@ public sealed partial class NativeCoordinatorTests
     }
 
     [TestMethod]
-    public async Task InterleavedTurnsQueueThenSteerAndReplyToMailboxIdentity()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task InterleavedTurnsQueueThenSteerAndReplyToMailboxIdentity(bool afterPermission)
     {
         await using var c = NativeCoordinator.Start(Options);
         using var first = Open(c, create: true);
@@ -144,6 +146,11 @@ public sealed partial class NativeCoordinatorTests
         Assert.AreEqual(letter, (string?)(await Send(c, req))["messageId"]);
         await Assert.ThrowsAsync<JsonRpcException>(() => Send(c, Args(first, id: letter, body: "conflict")));
         await Assert.ThrowsAsync<JsonRpcException>(() => Send(c, Args(first, link: letter)));
+        if (afterPermission)
+        {
+            first.Observe(State("requires_action"), false);
+            first.Observe(State("running"), false);
+        }
         var answer = await Send(c, Args(second, link: letter));
         await Settled(c);
         Assert.AreEqual("steer", (string?)answer["delivery"]);
