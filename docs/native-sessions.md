@@ -15,16 +15,11 @@ Changing the service data while agents are active is unsafe.
 
 Run `node tools/adapter-bundle/smoke.mjs <extracted-install>` on Windows
 to initialize both bundled adapters over ACP v1 and v2 without a live
-harness. Add `--require-native-steer` for the native promotion check.
-A successful v1 handshake or a declaration of Steer support alone
-cannot establish that the adapter returns a verifiable insertion ID.
-
-The pinned Codex adapter `2.18.0-gorynych.1` negotiates
-`gorynych/steeringMessageId`. The published Claude adapter
-`0.119.2-gorynych.2` advertises Steer but lacks that extension. The
-ordinary smoke test warns for that exact pin. Strict mode fails.
-Ordinary prompts and queued mail remain available. A working Claude
-override on one machine does not establish support in a fresh install.
+harness. The check requires both Steer support and negotiation of
+`gorynych/steeringMessageId` on v2. Both bundled adapters, Codex
+`2.18.0-gorynych.1` and Claude `0.120.1-gorynych.1`, must pass.
+This verifies negotiation only. During a live turn, match the ID in the
+`injected` reply to the user message echoed when the harness accepts it.
 
 ## Editor input and work controls
 

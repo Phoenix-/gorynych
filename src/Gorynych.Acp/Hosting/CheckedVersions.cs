@@ -10,9 +10,9 @@ public static class CheckedVersions
     public static readonly string[] Omp = ["19.3.0", "19.4.9", "19.6.1", "19.7.0"];
     public const string ClaudeAcp = "0.117.1";
     public const string CodexAcp = "2.15.0";
-    public const string AdapterBundle = "3fc0eac24525a0e5";
+    public const string AdapterBundle = "c26566cd3a115cb0";
     public const string BundledNode = "26.12.1";
-    public const string BundledClaudeAcp = "0.119.2-gorynych.2";
+    public const string BundledClaudeAcp = "0.120.1-gorynych.1";
     public const string BundledCodexAcp = "2.18.0-gorynych.1";
     public const string ClaudeMinimum = "2.1.328";
 }

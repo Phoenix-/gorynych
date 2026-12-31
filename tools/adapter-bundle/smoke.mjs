@@ -38,7 +38,7 @@ try {
   `);
   const steerId = "gorynych/steeringMessageId";
   for (const bin of ["claude-agent-acp", "codex-acp"]) {
-    const { path, version } = checked(bin);
+    const { path } = checked(bin);
     await initialize(path, { protocolVersion: 1, clientCapabilities: {} });
     const v2 = await initialize(path, {
       protocolVersion: 2, info: { name: "gorynych-smoke", version: "1" },
@@ -46,15 +46,8 @@ try {
     });
     assert.ok(v2.capabilities?.session, bin + " lacks ACP v2 sessions");
     assert.equal(v2._meta?.steering?.supported, true, bin + " lacks steering");
-    // Only the current Claude release still lacks confirmed native input IDs.
-    // Keep that gap visible and require the negotiated extension on the next pin.
-    if (bin === "claude-agent-acp" && version === "0.119.2-gorynych.2" &&
-        v2._meta?.[steerId] === undefined && !process.argv.includes("--require-native-steer")) {
-      console.warn(bin, version, "has no native Steer IDs. Native sessions cannot steer this adapter.");
-    } else {
-      assert.equal(v2._meta?.[steerId], true, bin + " lacks " + steerId);
-      console.log(bin, "confirmed ACP v2 Steer IDs");
-    }
+    assert.equal(v2._meta?.[steerId], true, bin + " lacks " + steerId);
+    console.log(bin, "confirmed ACP v2 Steer IDs");
   }
 
   async function initialize(path, params) {

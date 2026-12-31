@@ -1383,7 +1383,7 @@ ACP v2 schema 2.0.0-beta.4's [Terminal Output RFD](https://github.com/agentclien
 
 ## Claude ACP (preview)
 
-`claude-acp` runs the bundled Phoenix- fork (0.119.2-gorynych.2) with private Node.js on Windows.
+`claude-acp` runs the bundled Phoenix- fork (0.120.1-gorynych.1) with private Node.js on Windows.
 `--claude-acp-executable` takes precedence. Unbundled builds use `claude-agent-acp` on PATH.
 The service sets `CLAUDE_CODE_EXECUTABLE` to the installed
 `claude` on PATH (Claude Code 2.1.328 or newer is required). Startup warns, without refusing,

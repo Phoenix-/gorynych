@@ -31,11 +31,11 @@ observations do not establish hands-free recovery on the next upgrade.
 
 ## Before changing the default
 
-* Publish a reproducible Claude adapter with the confirmed Steer ID
-  extension (tested locally in `276c49c`), update the bundle pin and lock
-  and run the [strict package check](native-sessions.md#checking-the-packaged-adapters).
-  Exercise both providers without machine-specific overrides. Check
-  editor Steer and a linked peer reply on an active turn.
+* Run the [package check](native-sessions.md#checking-the-packaged-adapters)
+  on every distribution. The pinned Claude release
+  [0.120.1-gorynych.1](https://github.com/Phoenix-/claude-agent-acp/releases/tag/v0.120.1-gorynych.1)
+  includes confirmed Steer IDs. Exercise both providers without machine-specific
+  overrides. Check editor Steer and a linked peer reply on an active turn.
 * Repeat a normal logon and an upgrade with a current bridge on both
   sides of the restart. Check long busy tabs, all pending questions,
   retained work and idle recovery without manual Reload Agent. Compare
