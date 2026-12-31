@@ -293,13 +293,14 @@ internal sealed partial class SessionFeed
 
     internal async Task AttachNewNativeAsync(ClientConnection client, HostLink link, NativeHostRead.NewStart start,
         CancellationToken ct, Action<Func<Task>> afterAnswer, bool work, ReadOnlyState? restriction,
-        NativeSessionPeers? automatic = null)
+        NativeSessionPeers? automatic = null, JsonArray? initialOptions = null)
     {
         if (start.Link != link || start.Connection == Guid.Empty || start.Position < 0)
             throw Conductor.NativeHistoryUnavailable();
         var stream = new NativeStream(this, link, RouteEvidenceEpoch,
             new(start.Connection, SessionId, start.Position), new() { ["sessionId"] = SessionId }, created: true, work)
             { KeyOpening = start.KeyOpening, Restriction = restriction, PriorReply = start.PilotThrough, Automatic = automatic };
+        if (initialOptions is not null) stream.Result["configOptions"] = initialOptions.DeepClone();
         var reader = await RegisterNativeAsync(client, stream, first: true, ct);
         // No replay marker on session/new. Drain from index zero, including
         // notifications the host observed before we even knew the new ID.
@@ -337,6 +338,7 @@ internal sealed partial class SessionFeed
                     {
                         reader.Prefix = stream.JoinThrough(transfer);
                         reader.Result = transfer.Result;
+                        reader.AnswerPosition = transfer.Through.Position;
                         if (Conductor.ReadOnlyOf(transfer.Result["_meta"]) is { } denied) stream.Restriction = denied;
                     }
                     else
@@ -383,6 +385,7 @@ internal sealed partial class SessionFeed
         internal readonly HostLink Link = link;
         internal readonly bool Created = created;
         internal long? PriorReply { get; init; }
+        internal readonly long StartPosition = start.Position;
         internal Guid? KeyOpening;
         internal Task<bool>? KeyActivation;
         internal CancellationToken Lifetime => lifetime.Token;
@@ -703,6 +706,7 @@ internal sealed partial class SessionFeed
         internal long StalledAt = -1, CatchUpTo;
         internal TaskCompletionSource? CaughtUp;
         internal JsonObject? Result;
+        internal long? AnswerPosition;
         internal NativeTranscript.Frame[] Prefix = [];
 
         internal bool CurrentUnderGate => stream.CurrentUnderGate && !Client.Rpc.IsClosed &&
@@ -727,6 +731,20 @@ internal sealed partial class SessionFeed
             try
             {
                 var history = LiteralReplay ? Prefix : NativeTranscript.Snapshot(feed.SessionId, Prefix, stream.FromCreation);
+                // A tab applies the opening result after its replay. Only a
+                // root snapshot newer than the adapter reply may replace it.
+                var boundary = AnswerPosition ?? stream.PriorReply ?? stream.StartPosition;
+                JsonArray? currentOptions = null;
+                void ObserveOptions(NativeTranscript.Frame frame)
+                {
+                    if (frame.Position > boundary && frame.Session == feed.SessionId &&
+                        frame.Kind == "config_option_update" && frame.Value["configOptions"] is JsonArray options)
+                        currentOptions = options;
+                }
+                // Snapshot coalesces current values and discards positions.
+                if (feed.NativeSelection is { FullCatalog: true } &&
+                    Prefix.LastOrDefault(f => f.Kind == "config_option_update" && f.Session == feed.SessionId) is { } latest)
+                    ObserveOptions(latest);
                 foreach (var row in history) await WriteAsync(row, ct);
                 Prefix = [];
                 // Check for a gap during client I/O, then finish a fixed
@@ -742,6 +760,7 @@ internal sealed partial class SessionFeed
                     // mirror. Deliver it and the rest as live after the reply.
                     if (row.Kind == "state_update" && row.Value["background"] is JsonArray { Count: > 0 }) break;
                     await WriteAsync(row, ct);
+                    ObserveOptions(row);
                     lock (feed.clientsGate) Next++;
                     // The initial history is already on the wire. This
                     // child's first update belongs to the live suffix, so
@@ -751,6 +770,8 @@ internal sealed partial class SessionFeed
                 ct.ThrowIfCancellationRequested();
                 if (!Current()) throw Conductor.NativeHistoryUnavailable();
                 var result = (Result ?? stream.Result).DeepClone().AsObject();
+                if (currentOptions is not null && feed.NativeSelection is { FullCatalog: true })
+                    result["configOptions"] = currentOptions.DeepClone();
                 if (peer is not null) feed.EnrollPeer(stream, this, peer);
                 // The client may leave as soon as the reply is readable,
                 // before AfterResult gets a turn. Retain the proven host

@@ -14,6 +14,13 @@ internal sealed class NativeSessionPeers(INativePeerOpening opening, string agen
     internal bool FullAccess => Volatile.Read(ref elevated);
     internal bool IsSenderOf(NativePeerInput input) => input.IsSender(opening);
     bool elevated;
+    internal volatile bool Changing;
+    internal void BeginConfiguration() => Changing = true;
+    internal void EndConfiguration()
+    {
+        Changing = false;
+        ReaderAvailable();
+    }
     int disposed;
 
     internal void Configuration(JsonObject value)

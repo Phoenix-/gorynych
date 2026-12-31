@@ -62,6 +62,25 @@ the service rejects a nonempty client `mcpServers` with `-32602` before
 starting a host or looking up the session. The service supplies its
 own private tool descriptor independently.
 
+## Editor settings and titles
+
+In the full catalog, `session/set_config_option` uses the caller's active
+writable opening. The adapter receives the ACP v2 typed selection and returns
+the current configuration. The host checks the stream position before the
+write. An operation holding the turn gate can temporarily prevent changes.
+The service never retries a failed write or opens another session to apply it.
+
+`session/set_title` also works on stored roots in the selected provider.
+The adapter supplies the saved title. The service announces the list change.
+Neither operation creates a prompt or restores an archived card.
+
+The host projects confirmed responses into the same bounded stream as
+adapter updates. A joining tab receives the latest root configuration
+through its replay boundary. Coordination defers dispatch while either
+opening changes settings and rechecks full access before sending. With
+coordination disabled, the editor uses the same adapter calls. No settings
+database or title overlay is required.
+
 ## Maintenance
 
 Use the usual `status`, `stop --agent <name>` and `start --agent <name>`

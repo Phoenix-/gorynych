@@ -242,6 +242,8 @@ public sealed partial class ClientV2FaceTests
                 {
                     Assert.IsNull(response?["capabilities"]?["session"]?["mcp"]);
                     Assert.IsNull(response?["capabilities"]?["session"]?["delete"]);
+                    if (File.Exists(Path.Combine(home, "settings-enabled")))
+                        Assert.IsInstanceOfType<JsonObject>(response?["capabilities"]?["session"]?["title"]);
                     bool? expected = expectCatalogArchive ? true : null;
                     Assert.AreEqual(expected, (bool?)response?["_meta"]?[GorynychProtocol.MetaArchive]);
                     Assert.AreEqual(expected, (bool?)response?["capabilities"]?["_meta"]?[GorynychProtocol.MetaArchive]);

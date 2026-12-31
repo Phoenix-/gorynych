@@ -37,6 +37,13 @@ merge. Recheck ancestry and the bundle pins when the base moves.
 
 ## Regression scenarios for promotion
 
+Run `NativeProcessCatalogSettings` on both providers. Check typed defaults
+immediately after creation or resume, a second reader joining after a
+change, live updates, refusals, and stored and open titles. With peers
+enabled, change the recipient's permission through the editor, decline the
+approval and check that no prompt reached the adapter. Restore ordinary
+access and verify exactly one delivery.
+
 Exercise `NativeProcessCatalogRecoversWithPendingForm`,
 `NativeProcessCatalogRejoinDeliversWhileAsyncFormRemainsOpen`,
 `ReaderReturnWakesUnclaimedHeadWithoutAnotherState` and

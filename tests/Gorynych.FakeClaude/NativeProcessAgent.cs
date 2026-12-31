@@ -103,6 +103,8 @@ internal static partial class NativeProcessAgent
                 case "initialize":
                     var welcome = JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}""")!.AsObject();
                     pilot?.AdvertiseSteering(parameters, welcome);
+                    if (File.Exists(Path.Combine(directory, "settings-enabled")))
+                        welcome["capabilities"]!["session"]!["title"] = new JsonObject();
                     Reply(welcome);
                     break;
                 case "session/list" when discovery is not null:

@@ -120,6 +120,8 @@ COORDINATION = {
 # phases. Catalog and archive must work without the coordinator's SQLite.
 # The control copy retains SQLite for in-process coordination.
 CATALOG = {
+    "NativeProcessCatalogSettingsReachBothReaders": 2,
+    "NativeProcessCatalogSettingsRenameStoredAndOpen": 2,
     "NativeProcessCatalogBootsFromTwoOrdinaryBridges": 1,
     "NativeProcessCatalogScopesBothEditorsOnOnePipe": 1,
     "NativeProcessCatalogRefusesAnUnavailableProviderBeforeSync": 2,
@@ -135,6 +137,7 @@ CATALOG = {
     "NativeProcessZedCopyStartsBothProvidersWithAnExistingArchive": 2,
 }
 AUTOMATIC = {
+    "NativeProcessCatalogSettingsGuardPeerInput": 2,
     "NativeProcessCatalogKeepsTransportIndependentOfCoordination": 3,
     "NativeProcessCatalogKeepsOnePeerPerOpeningAndRotatesOnRestart": 2,
     "NativeProcessCatalogDoesNotSharePeerSelectionOrTakeUntrustedServers": 2,

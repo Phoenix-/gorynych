@@ -243,6 +243,9 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         }
         var parameters = request.Params as JsonObject;
         var sessionId = UpdateMetadata.Text(parameters?["sessionId"]);
+        if (Ingress is { FullCatalog: true } && sessionId is not null &&
+            request.Method is AcpMethods.Agent.SessionSetConfigOption or "session/set_title")
+            return await ForwardNativeSettingAsync(request.Method, sessionId, parameters!, ct);
         if (request.Method == GorynychProtocol.MethodSteering && NativePermissions && Ingress is not null)
             return await ForwardNativeSteerAsync(parameters, sessionId, ct);
         if (Ingress is not null && request.Method == AcpMethods.Agent.SessionList &&

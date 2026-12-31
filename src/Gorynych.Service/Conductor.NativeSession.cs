@@ -142,9 +142,11 @@ public sealed partial class Conductor
             if (store.Update(id, host.Name, r => { r.Cwd = FolderPath.Normalize(request.Cwd); r.Draft = false; },
                     durable: !NativeRuntime) is not { Deleted: false } record || record.Agent != host.Name)
                 throw NativeHistoryUnavailable();
-            if (offered is not null) offered.Configuration(AcpJson.ToNode(response)!.AsObject());
+            var initial = offered is not null || NativeCatalog && response.ConfigOptions is not null
+                ? AcpJson.ToNode(response)!.AsObject() : null;
+            offered?.Configuration(initial!);
             await feed.AttachNewNativeAsync(client, link, start, ct, afterAnswer, options.ReplayNativeWork,
-                ReadOnlyOf(response.Meta), offered);
+                ReadOnlyOf(response.Meta), offered, initial?["configOptions"] as JsonArray);
             offered = null; // the validated native stream owns the grant
             if (options.Answering is { } hold) await hold(id);
             if (NativeRuntime)
