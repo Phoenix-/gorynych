@@ -297,6 +297,15 @@ public sealed partial class ClientV2FaceTests
             {
                 // Check journals and their sidecars even for child sessions.
                 Assert.IsFalse(Path.GetFileName(file).Contains(".jsonl", StringComparison.OrdinalIgnoreCase), file);
+                // A restart deliberately leaves the Unix host holding this
+                // exact file with FileShare.None. Stat it without acquiring
+                // the lock. A non-empty file cannot pass the content check.
+                if (!OperatingSystem.IsWindows() && detached && slot is not null &&
+                    file == UnixFileLock.LockPath(Data, UnixFileLock.HostKey(name, slot)))
+                {
+                    Assert.AreEqual(0L, new FileInfo(file).Length, file);
+                    continue;
+                }
                 var bytes = ReadAfterShutdown(file);
                 foreach (var pattern in patterns)
                     if (bytes.AsSpan().IndexOf(pattern) >= 0) Assert.Fail($"Found transcript in {file}");
