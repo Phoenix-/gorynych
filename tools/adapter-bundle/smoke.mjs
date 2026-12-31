@@ -19,9 +19,9 @@ try {
     assert.equal(check?.status, "ok", JSON.stringify(check));
     assert.ok(check.path.startsWith(join(install, "adapters") + "\\"));
     console.log(name, check.version);
-    return check.path;
+    return check;
   };
-  const node = checked("node");
+  const node = checked("node").path;
   const root = dirname(node);
   const notices = readFileSync(join(root, "THIRD-PARTY-NOTICES.md"), "utf8");
   for (const file of ["@anthropic-ai/claude-agent-sdk/LICENSE.md", "@openai/codex/NOTICE",
@@ -36,20 +36,41 @@ try {
       if (id != null) console.log(JSON.stringify({id, result: {userAgent:"test", data:[], nextCursor:null}}));
     });
   `);
+  const steerId = "gorynych/steeringMessageId";
   for (const bin of ["claude-agent-acp", "codex-acp"]) {
-    const child = spawn(node, [checked(bin)], { cwd, timeout: 15000, stdio: ["pipe", "pipe", "inherit"],
+    const { path, version } = checked(bin);
+    await initialize(path, { protocolVersion: 1, clientCapabilities: {} });
+    const v2 = await initialize(path, {
+      protocolVersion: 2, info: { name: "gorynych-smoke", version: "1" },
+      capabilities: { _meta: { [steerId]: true } },
+    });
+    assert.ok(v2.capabilities?.session, bin + " lacks ACP v2 sessions");
+    assert.equal(v2._meta?.steering?.supported, true, bin + " lacks steering");
+    // Only the current Claude release still lacks confirmed native input IDs.
+    // Keep that gap visible and require the negotiated extension on the next pin.
+    if (bin === "claude-agent-acp" && version === "0.119.2-gorynych.2" &&
+        v2._meta?.[steerId] === undefined && !process.argv.includes("--require-native-steer")) {
+      console.warn(bin, version, "has no native Steer IDs. Native sessions cannot steer this adapter.");
+    } else {
+      assert.equal(v2._meta?.[steerId], true, bin + " lacks " + steerId);
+      console.log(bin, "confirmed ACP v2 Steer IDs");
+    }
+  }
+
+  async function initialize(path, params) {
+    const child = spawn(node, [path], { cwd, timeout: 15000, stdio: ["pipe", "pipe", "inherit"],
       env: { ...env, CODEX_PATH: node, CLAUDE_CODE_EXECUTABLE: node } });
     const closed = once(child, "close");
     try {
       const lines = createInterface({ input: child.stdout });
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize",
-        params: { protocolVersion: 1, clientCapabilities: {} } }) + "\n");
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params }) + "\n");
       let response;
       for await (const line of lines) {
         const message = JSON.parse(line);
         if (message.id === 1) { response = message; break; }
       }
-      assert.equal(response?.result?.protocolVersion, 1, JSON.stringify(response));
+      assert.equal(response?.result?.protocolVersion, params.protocolVersion, JSON.stringify(response));
+      return response.result;
     } finally {
       child.stdin.end();
       await closed;

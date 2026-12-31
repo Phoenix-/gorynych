@@ -11,6 +11,21 @@ Use the [reviewed handoff](native-daily-handoff.md) to prepare an offline
 editor copy, retain the previous installation and verify a local switch.
 Changing the service data while agents are active is unsafe.
 
+## Checking the packaged adapters
+
+Run `node tools/adapter-bundle/smoke.mjs <extracted-install>` on Windows
+to initialize both bundled adapters over ACP v1 and v2 without a live
+harness. Add `--require-native-steer` for the native promotion check.
+A successful v1 handshake or a declaration of Steer support alone
+cannot establish that the adapter returns a verifiable insertion ID.
+
+The pinned Codex adapter `2.18.0-gorynych.1` negotiates
+`gorynych/steeringMessageId`. The published Claude adapter
+`0.119.2-gorynych.2` advertises Steer but lacks that extension. The
+ordinary smoke test warns for that exact pin. Strict mode fails.
+Ordinary prompts and queued mail remain available. A working Claude
+override on one machine does not establish support in a fresh install.
+
 ## Editor input and work controls
 
 The scoped catalog bridge exposes image and embedded context support for
@@ -110,6 +125,11 @@ After a service upgrade, an earlier host can keep serving active work.
 Changes to settings and titles require a host that reports ordered settings
 on the private link. If it predates that support, finish work before
 restarting the host. A service restart alone can reconnect to the same host.
+
+The native bridge [retries a short interruption](native-streaming.md#losing-a-long-busy-tab-in-zed)
+only before any output for that root. If a long busy tab stays read-only,
+let the accepted turn finish and use **Reload Agent** for a fresh replay.
+Do not resubmit the input.
 
 ## Maintenance
 
