@@ -43,7 +43,7 @@ public sealed partial class ClientV2FaceTests
             {
                 ["sessionUpdate"] = "state_update", ["state"] = working ? "running" : "idle", ["background"] = new JsonArray(),
             }, false);
-            Assert.IsTrue(opening.Publish(root, TestDirs.New(), root, (input, token) =>
+            Assert.IsTrue(opening.Publish(root, TestDirs.New(), root, supportsSteer: true, (input, token) =>
             {
                 token.ThrowIfCancellationRequested();
                 if (!input.TryCommit() || input.TryCommit()) return Task.FromResult<string?>(null);

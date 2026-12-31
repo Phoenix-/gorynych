@@ -51,16 +51,14 @@ public sealed partial class ClientV2FaceTests
         }
 
         internal async Task<string?> CallAsync(bool reply, string target, string body, bool steer, CancellationToken ct,
-            bool denied = false)
+            bool denied = false, bool omitDelivery = false)
         {
             var delivery = steer ? "steer" : "queue";
+            var args = new JsonObject { [reply ? "message_id" : "session_id"] = target, ["text"] = body };
+            if (!omitDelivery) args["delivery"] = delivery;
             var result = await rpc.SendRequestAsync("tools/call", new JsonObject
             {
-                ["name"] = reply ? "reply_message" : "send_message",
-                ["arguments"] = new JsonObject
-                {
-                    [reply ? "message_id" : "session_id"] = target, ["text"] = body, ["delivery"] = delivery,
-                },
+                ["name"] = reply ? "reply_message" : "send_message", ["arguments"] = args,
             }, ct);
             Assert.AreEqual(denied, (bool?)result?["isError"] == true, result?.ToJsonString());
             if (denied) return null;

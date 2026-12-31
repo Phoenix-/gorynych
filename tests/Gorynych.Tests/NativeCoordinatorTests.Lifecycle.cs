@@ -176,7 +176,7 @@ public sealed partial class NativeCoordinatorTests
             if (proof == "extra") reader.Observe(User(id, "tail", true), true);
         }
         reader.Observe(State(), false);
-        Assert.IsTrue(reader.Publish(B, b, null, (item, _) =>
+        Assert.IsTrue(reader.Publish(B, b, null, supportsSteer: true, (item, _) =>
         {
             writes.Enqueue(item);
             return Task.FromResult<string?>(null);

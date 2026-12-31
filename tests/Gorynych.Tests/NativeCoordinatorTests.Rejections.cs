@@ -13,7 +13,7 @@ public sealed partial class NativeCoordinatorTests
         int tries = 0;
         using var target = c.Offer(Claude, B)!;
         target.Observe(State(), false);
-        Assert.IsTrue(target.Publish(B, b, null, (input, token) =>
+        Assert.IsTrue(target.Publish(B, b, null, supportsSteer: true, (input, token) =>
         {
             if (++tries == 1)
             {
@@ -42,7 +42,7 @@ public sealed partial class NativeCoordinatorTests
         await using var c = NativeCoordinator.Start(Options);
         using var sender = Open(c);
         using var target = c.Offer(Claude, B)!;
-        Assert.IsTrue(target.Publish(B, b, null, (input, _) =>
+        Assert.IsTrue(target.Publish(B, b, null, supportsSteer: true, (input, _) =>
         {
             if (input.Steer) target.Observe(State(), false);
             if (!input.TryCommit()) return Task.FromResult<string?>(null);

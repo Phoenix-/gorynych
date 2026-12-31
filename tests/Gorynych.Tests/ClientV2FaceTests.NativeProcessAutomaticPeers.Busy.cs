@@ -33,7 +33,7 @@ public sealed partial class ClientV2FaceTests
         void Prepare(INativePeerOpening opening, string root)
         {
             opening.Observe(Status(phase), false);
-            Assert.IsTrue(opening.Publish(root, TestDirs.New(), null, (input, _) =>
+            Assert.IsTrue(opening.Publish(root, TestDirs.New(), null, supportsSteer: true, (input, _) =>
             {
                 if (!input.TryCommit()) return Task.FromResult<string?>(null);
                 writes.Enqueue(input);

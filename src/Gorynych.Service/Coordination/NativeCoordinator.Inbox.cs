@@ -185,7 +185,10 @@ internal sealed partial class NativeCoordinator
             if (head is not null && (head.Uncertain || head.Recipient != target.Address ||
                 queues[target.Key].Count >= QueueLimit)) throw Denied("recipient_unavailable");
             held = holds.HeldBy(target.Key);
-            delivery ??= reply && target.Running && head is null ? "steer" : "queue";
+            // Select a default before acceptance. An explicit Steer must never
+            // become a new turn or be claimed on a route without insertion IDs.
+            delivery ??= reply && target.SupportsSteer && target.Running && head is null ? "steer" : "queue";
+            if (delivery == "steer" && !target.SupportsSteer) throw Denied("steer_not_supported");
             if (delivery == "steer" && (!target.Running || head is not null)) throw Denied("no_current_turn");
             turn = target.Revision;
             if (sender.Requests.Count >= 8192) throw Denied("reopen_sender");

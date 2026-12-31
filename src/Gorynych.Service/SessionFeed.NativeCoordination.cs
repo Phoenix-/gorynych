@@ -48,9 +48,9 @@ internal sealed class NativeSessionPeers(INativePeerOpening opening, string agen
     internal void Cancel() => opening.Cancel();
     internal void ReaderAvailable() => opening.ReaderAvailable();
 
-    internal bool Publish(SessionRecord record, NativePeerSubmit submit) =>
+    internal bool Publish(SessionRecord record, bool supportsSteer, NativePeerSubmit submit) =>
         Published = Volatile.Read(ref disposed) == 0 && record.Agent == agent &&
-            opening.Publish(record.SessionId, record.Cwd, record.Title, submit);
+            opening.Publish(record.SessionId, record.Cwd, record.Title, supportsSteer, submit);
 
     public void Dispose()
     {
@@ -108,7 +108,7 @@ internal sealed partial class SessionFeed
             }
             if (stream.AwaitingCreator || stream.InputRetired || !stream.GuardsInput || stream.Restriction is not null ||
                 NativeViewerUnderGate || NativeSelection?.CanWrite(SessionId) != true ||
-                !opening.Publish(record, bind(opening)))
+                !opening.Publish(record, Conductor.NativeSteerSupported(stream.Link), bind(opening)))
                 stream.RevokeAutomatic();
         }
     }

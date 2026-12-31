@@ -31,6 +31,7 @@ internal sealed partial class NativeCoordinator
         internal NativePeerAddress Key { get; private set; }
         internal string Cwd { get; private set; } = "";
         internal string Address { get; private set; } = "";
+        internal bool SupportsSteer { get; private set; }
         internal NativePeerSubmit? Submit { get; private set; }
         internal Attempt? Attempt;
         internal CancellationToken Lifetime => lifetime.Token;
@@ -61,7 +62,7 @@ internal sealed partial class NativeCoordinator
                 recovery = new(head, id, new NativeInputMatch(head.Body));
         }
 
-        public bool Publish(string root, string cwd, string? title, NativePeerSubmit submit)
+        public bool Publish(string root, string cwd, string? title, bool supportsSteer, NativePeerSubmit submit)
         {
             lock (owner.gate)
             {
@@ -81,6 +82,7 @@ internal sealed partial class NativeCoordinator
                     Title = title ?? Title;
                     Updated = DateTimeOffset.UtcNow;
                     if (cancelled) owner.holds.Set(key, true);
+                    SupportsSteer = supportsSteer;
                     Submit = submit;
                     owner.published.Add(key, this);
                     if (recovery is { Match.Complete: true } proof && proof.Letter == owner.Head(key) &&

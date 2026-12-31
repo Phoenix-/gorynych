@@ -56,7 +56,7 @@ internal interface INativePeerOpening : IDisposable
     // Once, after successful publication to the creator/reader and only for
     // a verified writable root. Failure disables peers for this opening.
     // Dispose on failure, unload, close, loss of authority or route change.
-    bool Publish(string root, string cwd, string? title, NativePeerSubmit submit);
+    bool Publish(string root, string cwd, string? title, bool supportsSteer, NativePeerSubmit submit);
 }
 
 // Bound to this specific opening. Check route ownership, generation, input

@@ -54,10 +54,10 @@ head. An explicit new request is distinct even when the text matches.
 | Event | Coordinator decision |
 | --- | --- |
 | New queue delivery during work, a question or background activity | Accept for that opening's address. Wait for a live root `idle` with `background: []` and no intervening input. |
-| Explicit Steer | Require a fresh root user message, `running`, a known empty background and no older letter. Check the same turn again before the write. |
+| Explicit Steer | Require negotiated native Steer IDs before mailbox acceptance. Require a fresh root user message, `running`, a known empty background and no older letter. Check the same turn again before the write. |
 | Permission pause | Invalidate outstanding Steers. After `requires_action` returns to `running` on the same live input, accept new Steers. Idle, unknown and cancellation clear the input. |
 | Reader rejoins a published opening | Recheck unclaimed queue heads for the recipient and for deliveries needing this sender's permission, even without a new state event. Keep the existing turn and grant. |
-| Reply without a delivery mode | Select Steer only for an eligible active turn with an empty queue. Otherwise queue. |
+| Reply without a delivery mode | Select Steer only when the target opening supports native Steer IDs and has an eligible active turn with an empty queue. Otherwise queue. |
 | User cancellation | Remember a hold. Idle and history cannot release it. Fresh user input can. An imported parent stop conveys no parent identity or authority. |
 | A full-access recipient opens before the sender | Keep the letter pending. When a matching sender is published, recheck the waiting head even if the recipient stays idle. |
 | Explicit permission refusal before dispatch | Runtime calls `Reject` once. Persist a terminal failure and advance the queue. This applies to queue and Steer. |
@@ -152,7 +152,11 @@ reopen. The pending letter must follow a new manual input exactly once.
 The tests also delay an insertion receipt across a second stop and
 exercise a Steer that arrives after the original turn ends.
 
-The second group checks delayed and lost Steer receipts. If the
+The second group checks a target that advertises steering without
+`gorynych/steeringMessageId`. An explicit Steer fails before acceptance.
+A reply without a delivery mode selects the queue. Neither case injects
+anything into the active turn. The group also checks delayed and lost
+Steer receipts. If the
 service stays up, both MCP clients must remain usable while the adapter
 is busy. Set `GORYNYCH_TEST_NATIVE_COMPACTION=1` to hold the Codex
 fixture for 215 seconds. The default uses the same barrier briefly.

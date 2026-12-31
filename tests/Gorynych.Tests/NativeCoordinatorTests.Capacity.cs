@@ -48,7 +48,7 @@ public sealed partial class NativeCoordinatorTests
             // background, including on a newly published route.
             reader.Observe(State(), true);
             reader.Observe(State(count: null), false);
-            Assert.IsTrue(reader.Publish(B, b, null, (input, _) =>
+            Assert.IsTrue(reader.Publish(B, b, null, supportsSteer: true, (input, _) =>
             {
                 if (!input.TryCommit()) return Task.FromResult<string?>(null);
                 writes.Enqueue(input);

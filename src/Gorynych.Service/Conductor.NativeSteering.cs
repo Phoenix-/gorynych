@@ -18,12 +18,12 @@ public sealed partial class Conductor
         NativeDirectSteering && client.NativeSteeringIds && !client.IsV2Bridge && sender.Created &&
             nativeCreationPublished && nativeNewRoot == root ? options.NativeNewAdapterForTests : null;
 
-    static bool NativeSteerSupported(HostLink link) =>
+    internal static bool NativeSteerSupported(HostLink link) =>
         link.NativeRead && UpstreamV2Projection.ReportsPromptAcceptance(link.Info.Meta) &&
         AcpSteering.Supports(link.Info) && link.Info.Meta?[GorynychProtocol.MetaSteeringMessageId] is JsonValue ids &&
         ids.TryGetValue<bool>(out var on) && on;
 
-    // Isolated profiles only. Keep the original turn's owner, cancellation and terminal.
+    // Keep the original turn's owner, cancellation and terminal.
     // A client which wants an idle fallback must own that separate prompt.
     internal async Task<JsonObject> SteerNativeAsync(ClientConnection client, JsonRpcRequest request,
         bool returnId, CancellationToken ct, NativeDispatch? dispatch = null)

@@ -68,7 +68,7 @@ public sealed partial class NativeCoordinatorTests
         var o = c.Offer(second ? Claude : Codex, create ? null : root)!;
         Assert.IsNotNull(o);
         if (idle) o.Observe(State(), replay: false);
-        Assert.IsTrue(o.Publish(root, workspace ?? (second ? b : a), "My " + root, send ?? ((input, _) =>
+        Assert.IsTrue(o.Publish(root, workspace ?? (second ? b : a), "My " + root, supportsSteer: true, send ?? ((input, _) =>
         {
             if (!input.TryCommit()) return Task.FromResult<string?>(null);
             writes.Enqueue(input);
@@ -106,14 +106,14 @@ public sealed partial class NativeCoordinatorTests
         Assert.IsNull(c.Offer(Codex, "child"));
         using var first = Open(c);
         using var failed = c.Offer(Claude, B)!;
-        Assert.IsFalse(failed.Publish("different", b, null, (_, _) => throw new AssertFailedException()));
-        Assert.IsFalse(failed.Publish(B, b, null, (_, _) => throw new AssertFailedException()));
+        Assert.IsFalse(failed.Publish("different", b, null, supportsSteer: true, (_, _) => throw new AssertFailedException()));
+        Assert.IsFalse(failed.Publish(B, b, null, supportsSteer: true, (_, _) => throw new AssertFailedException()));
         using var offer = c.Offer(Claude, B)!;
         Assert.AreEqual(0, (await List(c, first))["sessions"]!.AsArray().Count);
         await Assert.ThrowsAsync<JsonRpcException>(() => List(c, offer));
         await Assert.ThrowsAsync<JsonRpcException>(() => Send(c, Args(first)));
         using var second = Open(c, true);
-        Assert.IsFalse(offer.Publish(B, b, null, (_, _) => throw new AssertFailedException()));
+        Assert.IsFalse(offer.Publish(B, b, null, supportsSteer: true, (_, _) => throw new AssertFailedException()));
         Assert.AreEqual(B, (string?)(await List(c, first))["sessions"]![0]!["session_id"]);
         second.Dispose();
         Assert.AreEqual(1, c.Status().Openings);

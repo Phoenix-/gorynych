@@ -17,7 +17,7 @@ public sealed partial class NativeCoordinatorTests
         {
             using var sender = Open(c);
             using var target = c.Offer(Claude, B)!;
-            Assert.IsTrue(target.Publish(B, b, null, async (input, token) =>
+            Assert.IsTrue(target.Publish(B, b, null, supportsSteer: true, async (input, token) =>
             {
                 if (Interlocked.Increment(ref tries) == 1)
                 {

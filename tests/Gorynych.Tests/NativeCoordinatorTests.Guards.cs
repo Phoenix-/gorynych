@@ -60,7 +60,7 @@ public sealed partial class NativeCoordinatorTests
             second.Observe(update, replay: true);
         }
         second.Observe(State("running"), false);
-        Assert.IsTrue(second.Publish(B, b, null, (input, _) =>
+        Assert.IsTrue(second.Publish(B, b, null, supportsSteer: true, (input, _) =>
         {
             if (input.TryCommit())
             {

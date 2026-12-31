@@ -16,8 +16,8 @@ public sealed partial class ClientV2FaceTests
         await using var coordinator = NativeCoordinator.Start(new(Environment.ProcessPath!, path));
         using var from = coordinator.Offer(agent, sample.First)!;
         using var to = coordinator.Offer(agent, sample.Second)!;
-        Assert.IsTrue(from.Publish(sample.First, senderCwd, null, (_, _) => throw new InvalidOperationException()));
-        Assert.IsTrue(to.Publish(sample.Second, recipientCwd, null, (_, _) => throw new InvalidOperationException()));
+        Assert.IsTrue(from.Publish(sample.First, senderCwd, null, supportsSteer: true, (_, _) => throw new InvalidOperationException()));
+        Assert.IsTrue(to.Publish(sample.Second, recipientCwd, null, supportsSteer: true, (_, _) => throw new InvalidOperationException()));
         var id = Guid.NewGuid().ToString("N");
         var answer = await coordinator.RequestAsync(GorynychProtocol.MethodSendMessage, new JsonObject
         {

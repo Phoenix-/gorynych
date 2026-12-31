@@ -24,6 +24,59 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod, DoNotParallelize]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task NativeProcessCatalogChecksSteerSupportBeforeAcceptance(bool automaticReply)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare("claude-acp");
+        SetupPair(sample, lab, large: false);
+        lab.ConfigureCatalog(peers: true);
+        await using var observed = new PairObserver(sample.Home);
+        var a = sample.First;
+        var b = sample.Second;
+        // The released adapter advertises steering but cannot confirm the input ID.
+        File.WriteAllText(Path.Combine(sample.Home, "steering"), "unidentified");
+        File.WriteAllText(Path.Combine(sample.Home, "await-cancel"), b);
+        await lab.StartAsync(CatalogMode, ct);
+        await using (var user = await lab.ClientAsync(CatalogMode, true, ct))
+        {
+            await user.Resume(a, ct);
+            await user.Resume(b, ct);
+            await PeerStatus(user, 2, ct);
+            var servers = await observed.Servers.WaitAsync(ct);
+            await using var first = PairTools(servers[a]);
+            await using var second = PairTools(servers[b]);
+            await first.InitializeAsync(ct);
+            await second.InitializeAsync(ct);
+            await PilotSend(user, b, ct, "human starts this turn");
+            try
+            {
+                await LinkHarness.Until(() => user.Routed.Any(r => r.Address == b &&
+                    (string?)r.Update["state"] == "running"), "active turn", 10000).WaitAsync(ct);
+                var original = await second.CallAsync(false, a, "question", false, ct);
+                await PeerStatus(user, 2, ct);
+                if (automaticReply)
+                    await first.CallAsync(true, original!, "answer", false, ct, omitDelivery: true);
+                else
+                    await first.CallAsync(false, b, "correction", true, ct, denied: true);
+                await PeerStatus(user, 2, ct, pending: automaticReply ? 1 : 0);
+                Assert.IsEmpty(lab.Calls(GorynychProtocol.MethodSteering));
+                Assert.HasCount(2, lab.Calls("session/prompt"));
+                Assert.IsEmpty(lab.Calls("session/cancel"));
+            }
+            finally
+            {
+                await user.Rpc.SendNotificationAsync("session/cancel", new JsonObject { ["sessionId"] = b });
+                await user.WaitForTurn(ct);
+            }
+        }
+        await lab.StopAsync(restart: false);
+    }
+
+    [TestMethod, DoNotParallelize]
     [DataRow("codex-acp", true)]
     [DataRow("claude-acp", false)]
     public async Task NativeProcessCatalogUsesTheEditorsTwoOpeningsForPeers(string name, bool reverse)
