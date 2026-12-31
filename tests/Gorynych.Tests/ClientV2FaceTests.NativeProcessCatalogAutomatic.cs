@@ -72,6 +72,22 @@ public sealed partial class ClientV2FaceTests
                 await user.Rpc.SendNotificationAsync("session/cancel", new JsonObject { ["sessionId"] = b });
                 await user.WaitForTurn(ct);
             }
+            await LinkHarness.Until(() => user.Routed.Any(r => r.Address == b &&
+                (string?)r.Update["stopReason"] == "cancelled"), "cancellation").WaitAsync(ct);
+            await PeerStatus(user, 2, ct, pending: automaticReply ? 1 : 0, held: 1);
+            // Only a new human input releases the hold. A rejected correction
+            // must not appear then, and an accepted reply must arrive once.
+            File.WriteAllText(Path.Combine(sample.Home, "await-cancel"), "");
+            await PilotSend(user, b, ct, "resume explicitly");
+            await PilotWait(user, b, automaticReply ? "Blue reply 4" : "Blue reply 3", ct);
+            await PeerStatus(user, 2, ct);
+            var calls = lab.Calls("session/prompt");
+            Assert.HasCount(automaticReply ? 4 : 3, calls);
+            Assert.AreEqual("resume explicitly", (string?)calls[2]["params"]!["prompt"]![0]!["text"]);
+            if (automaticReply)
+                StringAssert.Contains((string)calls[3]["params"]!["prompt"]![0]!["text"]!, "\nanswer\n");
+            Assert.IsEmpty(lab.Calls(GorynychProtocol.MethodSteering));
+            Assert.HasCount(1, lab.Calls("session/cancel"));
         }
         await lab.StopAsync(restart: false);
     }
