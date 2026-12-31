@@ -84,18 +84,22 @@ internal sealed partial class UpstreamV2Connection
         meta.Remove(GorynychProtocol.MetaPromptId);
         meta.Remove(GorynychProtocol.MetaMessageId);
         if (meta.Count == 0) parameters.Remove("_meta");
-        if (parameters["prompt"] is not JsonArray { Count: 1 } prompt ||
-            prompt[0] is not JsonObject block || UpdateMetadata.Text(block["type"]) != "text")
+        var native = after is not null && Ingress is { FullCatalog: true };
+        if (parameters["prompt"] is not JsonArray { Count: > 0 } prompt ||
+            !native && (prompt.Count != 1 || UpdateMetadata.Text(prompt[0]?["type"]) != "text"))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Expected one text block.");
 
+        // The native feed owns the original echo. Keep media out of the
+        // legacy receipt and its bounded pre-response projection buffer.
+        var block = native ? null : prompt[0];
         var pending = new PendingPrompt();
         void Accepted(JsonNode? response)
         {
             accept(response);
-            if (response is JsonObject reply && UpdateMetadata.Text(reply["messageId"]) is { Length: > 0 } id)
+            if (!native && response is JsonObject reply && UpdateMetadata.Text(reply["messageId"]) is { Length: > 0 } id)
                 block = pending.AcceptedBlock(id) ?? block;
         }
-        if (!pendingPrompts.TryAdd(sessionId, pending))
+        if (!native && !pendingPrompts.TryAdd(sessionId, pending))
             throw new JsonRpcException(JsonRpcException.InvalidRequest, "A prompt is already awaiting insertion.");
         try
         {
@@ -119,7 +123,7 @@ internal sealed partial class UpstreamV2Connection
                     ["update"] = new JsonObject
                     {
                         ["sessionUpdate"] = "user_message_chunk", ["messageId"] = id,
-                        ["content"] = block.DeepClone(),
+                        ["content"] = block?.DeepClone(),
                         ["_meta"] = new JsonObject { [GorynychProtocol.MetaPromptId] = promptId },
                     },
                 });
@@ -149,7 +153,7 @@ internal sealed partial class UpstreamV2Connection
                     });
             }
         }
-        finally { pendingPrompts.TryRemove(sessionId, out _); }
+        finally { if (!native) pendingPrompts.TryRemove(sessionId, out _); }
         return pending.Incomplete;
     }
 }

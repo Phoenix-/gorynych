@@ -102,6 +102,8 @@ internal static partial class NativeProcessAgent
             {
                 case "initialize":
                     var welcome = JsonNode.Parse("""{"protocolVersion":2,"info":{"name":"fake","version":"2"},"capabilities":{"session":{}}}""")!.AsObject();
+                    if (File.Exists(Path.Combine(directory, "rich-input")))
+                        welcome["capabilities"]!["session"]!["prompt"] = JsonNode.Parse("""{"image":{},"embeddedContext":{}}""");
                     pilot?.AdvertiseSteering(parameters, welcome);
                     Reply(welcome);
                     break;

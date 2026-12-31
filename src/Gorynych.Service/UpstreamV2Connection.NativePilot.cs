@@ -81,6 +81,7 @@ internal sealed partial class UpstreamV2Connection
             {
                 if (subagents.RootOf(id) is not null || !openSessions.TryAdd(id, 0)) return;
                 Session(id).FollowCreation();
+                PublishNativeCommands(id, obj);
                 end = ingress.Boundary();
                 created = id;
             }

@@ -21,6 +21,8 @@ SQLITE = "e_sqlite3.dll"
 # Select only the scripted cases. No installed agent or saved conversation
 # is needed. A missing method or a skipped case must fail the probe.
 TRANSPORT = {
+    "NativeProcessCatalogRichInput": 3,
+    "NativeProcessCatalogTargetedCancel": 2,
     "NativeProcessDiscoveryUsesOnlyExplicitReadOnlyRoots": 1,
     "NativeProcessDiscoveryNeedsTheCreatorsSuccessfulAnswer": 4,
     "NativeProcessDiscoveryDoesNotPublishAfterARejectedOpening": 2,

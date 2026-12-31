@@ -231,6 +231,12 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             if (selected is UpstreamAcpHandshake.Version1 && projected?["_meta"] is JsonObject legacyMeta)
                 legacyMeta.Remove(PromptAcceptance);
             v2Steering = selected is UpstreamAcpHandshake.Version2 && AcpSteering.Supports(projected);
+            if (projected?["_meta"] is JsonObject localMeta)
+            {
+                localMeta.Remove(WorkCancel);
+                if (selected is UpstreamAcpHandshake.Version2 && Ingress is { FullCatalog: true })
+                    localMeta[WorkCancel] = true;
+            }
             if (v2Steering && projected?["_meta"] is JsonObject extensions)
             {
                 steeringMessageIds = extensions[SteeringMessageId] is JsonValue flag && flag.TryGetValue<bool>(out var ids) && ids;
@@ -243,6 +249,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         }
         var parameters = request.Params as JsonObject;
         var sessionId = UpdateMetadata.Text(parameters?["sessionId"]);
+        if (Ingress is not null && request.Method is V2.AcpMethods.Agent.TerminalCancel or V2.AcpMethods.Agent.ToolCallCancel)
+            return await ForwardNativeCancelAsync(request.Method, parameters, sessionId, ct);
         if (request.Method == GorynychProtocol.MethodSteering && NativePermissions && Ingress is not null)
             return await ForwardNativeSteerAsync(parameters, sessionId, ct);
         if (Ingress is not null && request.Method == AcpMethods.Agent.SessionList &&
@@ -367,6 +375,21 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         return result;
     }
 
+    // The catalog bypasses the legacy update queue. Preserve the position
+    // of commands returned inline relative to later command replacements.
+    void PublishNativeCommands(string root, JsonNode? reply)
+    {
+        if (Ingress is { FullCatalog: true } ingress && reply is JsonObject obj &&
+            obj["availableCommands"] is JsonArray commands)
+        {
+            obj.Remove("availableCommands");
+            ingress.Append(new(root, null, new JsonObject
+            {
+                ["sessionUpdate"] = "available_commands_update", ["availableCommands"] = commands,
+            }));
+        }
+    }
+
     JsonNode? OpenResult(JsonNode? result, string? id, JsonRpcRequest request)
     {
         UpstreamV2Projection.ConfigResult(result);
@@ -466,7 +489,11 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                         after = relay.End;
                     }
                     else if (follow) marked &= after is { } cursor && Ingress!.SealFollowReply(cursor);
-                    if (follow && marked) session.NativeReplayAnswered();
+                    if (follow && marked)
+                    {
+                        session.NativeReplayAnswered();
+                        PublishNativeCommands(sessionId, reply);
+                    }
                 }
                 if (relay is not null && parameters["mcpServers"] is JsonArray { Count: > 0 } tools)
                 {

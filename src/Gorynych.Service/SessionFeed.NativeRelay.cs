@@ -79,7 +79,7 @@ internal sealed partial class SessionFeed
                 if (page is null || !current()) throw Conductor.NativeHistoryUnavailable();
                 foreach (var item in page.Rows)
                 {
-                    if (feed.ProjectNative(Transcript, item, ref Restriction) is not { } row) continue;
+                    if (feed.ProjectNative(Transcript, item, link, ref Restriction) is not { } row) continue;
                     // During a refetch the original pump receives live
                     // updates. Only the new history belongs to this reader.
                     if (row.Session == feed.SessionId && Automatic is { } peers && (!peers.Published || item.History))
@@ -108,11 +108,13 @@ internal sealed partial class SessionFeed
         }
     }
 
-    NativeTranscript.Frame? ProjectNative(NativeTranscript transcript, NativeSessionUpdate item, ref ReadOnlyState? restriction)
+    NativeTranscript.Frame? ProjectNative(NativeTranscript transcript, NativeSessionUpdate item, HostLink link, ref ReadOnlyState? restriction)
     {
         if (NativeSelection is { } reserved && SubagentRouting.Announcement(item.Update) is { } child &&
             reserved.Reserved(child)) throw Conductor.NativeHistoryUnavailable();
         if (transcript.Project(item) is not { } frame) return null;
+        if (NativeSelection is { FullCatalog: true } && frame.Kind is "state_update" or "terminal_update" or "tool_call_update")
+            transcript.ProjectCancellation(frame, item.Update, restriction is null && UpstreamV2Connection.HasWorkCancel(link));
         if (!item.History && frame.Session == SessionId && frame.Kind == "session_info_update" &&
             frame.Value["_meta"] is JsonObject meta && meta.ContainsKey(GorynychProtocol.MetaInteractivity))
         {

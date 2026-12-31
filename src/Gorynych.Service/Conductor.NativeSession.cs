@@ -196,8 +196,8 @@ public sealed partial class Conductor
         if (Draining) throw Restarting();
         var prompt = request.ParamsAs<PromptRequest>();
         ValidatePromptMediaSize(prompt.Prompt);
-        if (prompt.SessionId != root || prompt.Prompt is not [TextContent { Text: var text }] ||
-            string.IsNullOrWhiteSpace(text) || text.TrimStart().StartsWith('/'))
+        if (prompt.SessionId != root || !NativeCatalog && (prompt.Prompt is not [TextContent { Text: var text }] ||
+            string.IsNullOrWhiteSpace(text) || text.TrimStart().StartsWith('/')))
             throw new JsonRpcException(JsonRpcException.InvalidParams, "Expected one plain text block.");
 
         var sender = feed.ActiveNativeReader(client) ?? throw NativeHistoryUnavailable();
@@ -217,6 +217,23 @@ public sealed partial class Conductor
             !UpstreamV2Projection.ReportsPromptAcceptance(link.Info.Meta) || host.RouteOf(root) != link)
             throw NativeHistoryUnavailable();
 
+        if (NativeCatalog)
+        {
+            var caps = host.PromptCapabilitiesFor(link.Rpc);
+            if (prompt.Prompt.All(block => block is TextContent t && string.IsNullOrWhiteSpace(t.Text)) ||
+                prompt.Prompt.Any(block => block switch
+                {
+                    TextContent { Text: not null } => false,
+                    ResourceLink resource => string.IsNullOrWhiteSpace(resource.Uri),
+                    ImageContent image => caps?.Image != true || string.IsNullOrWhiteSpace(image.Data),
+                    EmbeddedResource resource => caps?.EmbeddedContext != true || resource.Resource is not { } data ||
+                        string.IsNullOrWhiteSpace(data.Uri) || (data.Text is null) == (data.Blob is null) ||
+                        data.Blob is { } blob && (!System.Buffers.Text.Base64.IsValid(blob.AsSpan(), out var bytes) ||
+                            bytes > MaxPromptMediaBytes),
+                    _ => true,
+                }))
+                throw new JsonRpcException(JsonRpcException.InvalidParams, "Empty or unsupported prompt content for this adapter.");
+        }
         // This token pairs a host frame with an in-flight call. It never
         // becomes a message ID and is stripped before reaching the adapter.
         var attempt = Guid.NewGuid().ToString("N");

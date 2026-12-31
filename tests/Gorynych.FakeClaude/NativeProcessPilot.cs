@@ -107,7 +107,10 @@ internal static partial class NativeProcessAgent
                     late = null;
                     await pause("hold-new");
                     NewChild("before-child");
-                    reply(new JsonObject { ["sessionId"] = root });
+                    var created = new JsonObject { ["sessionId"] = root };
+                    if (File.Exists(Path.Combine(home, "rich-input")))
+                        created["availableCommands"] = JsonNode.Parse("""[{"name":"help","description":"Help"}]""");
+                    reply(created);
                     NewChild("after-child");
                     return;
                 case "session/resume" when selected is not null:
@@ -192,6 +195,11 @@ internal static partial class NativeProcessAgent
                         State("running");
                     }
                     else State("idle");
+                    if (File.Exists(Path.Combine(home, "rich-input")))
+                    {
+                        reply(JsonNode.Parse("""{"availableCommands":[{"name":"help","description":"Help"}]}""")!.AsObject());
+                        return;
+                    }
                     var replyMode = Path.Combine(home, "peer-mode");
                     if (File.Exists(replyMode) && File.ReadAllLines(replyMode) is [var who, var mode, var source] && who == root)
                     {
@@ -258,6 +266,14 @@ internal static partial class NativeProcessAgent
                         return;
                     }
                     var waiting = Path.Combine(home, "await-cancel");
+                    if (File.Exists(Path.Combine(home, "targeted")))
+                    {
+                        awaiting.Add(root!);
+                        emit(JsonNode.Parse("""{"sessionUpdate":"terminal_update","terminalId":"same","command":"echo","capabilities":{"cancel":{}}}""")!.AsObject(), root);
+                        emit(JsonNode.Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"same","title":"Build","status":"in_progress","capabilities":{"cancel":{}}}""")!.AsObject(), root);
+                        reply(new JsonObject { ["messageId"] = id });
+                        return;
+                    }
                     if (File.Exists(waiting) && File.ReadAllText(waiting) == root)
                     {
                         awaiting.Add(root!);
@@ -315,6 +331,14 @@ internal static partial class NativeProcessAgent
                         await SteerAsync(root!, parameters, reply, row => emit(row, root + "-child"), State, pause);
                     else
                         await SteerAsync(root!, parameters, reply, Message, State, pause);
+                    return;
+                case "terminal/cancel" when selected is not null:
+                    emit(JsonNode.Parse("""{"sessionUpdate":"terminal_update","terminalId":"same","exitStatus":{"exitCode":1}}""")!.AsObject(), root);
+                    reply(new JsonObject());
+                    return;
+                case "tool_call/cancel" when selected is not null:
+                    emit(JsonNode.Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"same","status":"cancelled"}""")!.AsObject(), root);
+                    reply(new JsonObject());
                     return;
                 case "session/cancel":
                     if (awaiting.Remove(root!)) State("idle", "cancelled");

@@ -513,7 +513,7 @@ internal sealed partial class SessionFeed
                                 "subagent_update" => "child",
                                 _ => "update",
                             };
-                            if (feed.ProjectNative(transcript, item, ref restriction) is not { } frame) continue;
+                            if (feed.ProjectNative(transcript, item, Link, ref restriction) is not { } frame) continue;
                             if (frame.Session == feed.SessionId) Volatile.Read(ref Automatic)?.Observe(item);
                             rows.Add(frame);
                             if (frame.Session == feed.SessionId && frame.Kind == "state_update")
@@ -626,7 +626,7 @@ internal sealed partial class SessionFeed
         }
     }
 
-    internal sealed class NativeReader(SessionFeed feed, NativeStream stream, ClientConnection client)
+    internal sealed partial class NativeReader(SessionFeed feed, NativeStream stream, ClientConnection client)
     {
         internal readonly ClientConnection Client = client;
         internal HostLink Link => stream.Link;

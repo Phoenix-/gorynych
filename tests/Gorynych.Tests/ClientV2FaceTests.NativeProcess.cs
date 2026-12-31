@@ -232,6 +232,7 @@ public sealed partial class ClientV2FaceTests
                     ["_meta"] = requests ? null : new JsonObject { [GorynychProtocol.MetaRequests] = false },
                 }, ct);
                 Assert.AreEqual(2, (int?)response?["protocolVersion"]);
+                reader.PromptCaps = response?["capabilities"]?["session"]?["prompt"];
                 if (mode == OrdinaryFixture)
                 {
                     Assert.AreEqual(true, (bool?)response?["_meta"]?[GorynychProtocol.MetaArchive]);
@@ -346,6 +347,7 @@ public sealed partial class ClientV2FaceTests
 
     sealed class ProcessReader : IAsyncDisposable
     {
+        internal JsonNode? PromptCaps;
         readonly Process? process;
         readonly Task<string>? errors;
         internal Task<string>? BridgeErrors => errors;

@@ -240,6 +240,7 @@ internal sealed class ClientConnection
     // client initializes or when an old catalog survives a service restart.
     bool NativeRequestAllowed(JsonRpcRequest request) => request.Method switch
     {
+        V2.AcpMethods.Agent.TerminalCancel or V2.AcpMethods.Agent.ToolCallCancel => IsV2 && conductor.NativeCatalog,
         GorynychProtocol.MethodStatus or GorynychProtocol.MethodRestart or GorynychProtocol.MethodShutdown => true,
         GorynychProtocol.MethodStop or GorynychProtocol.MethodStart or GorynychProtocol.MethodDoctorStatus => conductor.NativeCatalog,
         GorynychProtocol.MethodArchive => IsV2 && conductor.NativeArchiveAvailable,
@@ -323,6 +324,8 @@ internal sealed class ClientConnection
         if (conductor.NativePilot && IsV2 && request.Method == AcpMethods.Agent.SessionResume)
             await conductor.AwaitPilotHostAsync(RequireSession(request), ct);
         if (conductor.NativeRuntime && !NativeRequestAllowed(request)) throw Conductor.NativeHistoryUnavailable();
+        if (IsV2 && conductor.NativeCatalog && request.Method is V2.AcpMethods.Agent.TerminalCancel or V2.AcpMethods.Agent.ToolCallCancel)
+            return await conductor.CancelNativeWorkAsync(this, request, ct);
         if (PeerMachine is not null && request.Method == "_gorynych/peer/sessions") return conductor.PeerSessions(request.Params);
         if (PeerMachine is not null && request.Method is "_gorynych/peer/send" or "_gorynych/peer/hold_notice") return await conductor.ReceiveMachineMessageAsync(PeerMachine, request, ct);
         if (PeerMachine is not null && request.Method == GorynychProtocol.MethodStopSession)
@@ -679,21 +682,21 @@ internal sealed class ClientConnection
 
         // List, resume (including replay) and close are part of the v2 session baseline.
         var prompt = capabilities.PromptCapabilities;
-        var session = conductor.NativeRuntime ? new V2.SessionCapabilities() : new V2.SessionCapabilities
+        var session = new V2.SessionCapabilities
         {
-            Prompt = new V2.PromptCapabilities
+            Prompt = conductor.NativeRuntime && !conductor.NativeCatalog ? null : new V2.PromptCapabilities
             {
                 Image = prompt?.Image == true ? new V2.PromptImageCapabilities() : null,
                 Audio = prompt?.Audio == true ? new V2.PromptAudioCapabilities() : null,
                 EmbeddedContext = prompt?.EmbeddedContext == true ? new V2.PromptEmbeddedContextCapabilities() : null,
             },
             // Stdio is implicit in v1. V2 advertises it explicitly and has no SSE transport.
-            Mcp = new V2.McpCapabilities
+            Mcp = conductor.NativeRuntime ? null : new V2.McpCapabilities
             {
                 Stdio = new V2.McpStdioCapabilities(),
                 Http = capabilities.McpCapabilities?.Http == true ? new V2.McpHttpCapabilities() : null,
             },
-            Delete = capabilities.SessionCapabilities?.Delete is not null ? new V2.SessionDeleteCapabilities() : null,
+            Delete = !conductor.NativeRuntime && capabilities.SessionCapabilities?.Delete is not null ? new V2.SessionDeleteCapabilities() : null,
         };
         return new JsonObject
         {

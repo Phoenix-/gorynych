@@ -11,6 +11,30 @@ Use the [reviewed handoff](native-daily-handoff.md) to prepare an offline
 editor copy, retain the previous installation and verify a local switch.
 Changing the service data while agents are active is unsafe.
 
+## Editor input and work controls
+
+The scoped catalog bridge exposes image and embedded context support for
+Codex and Claude. A writable `session/prompt` accepts ordered text, image,
+resource link and embedded resource blocks. Check the actual route's
+negotiated support before forwarding media. The service validates image
+types, base64 and the 20 MiB per-block limit on images and embedded blobs.
+Audio is disabled. Slash commands are ordinary adapter input. The adapter
+decides which commands it recognizes. An inline command list on new or
+resume enters the same ordered stream as later command updates.
+
+The host returns the adapter's insertion ID separately from the native
+echo. Only the echo supplies the editor's message body. The separate
+[Steer](native-steering.md) operation still requires plain text.
+
+For [ACP v2 work controls](https://agentclientprotocol.com/protocol/v2/tool-calls),
+only a current writable reader can request `terminal/cancel` or
+`tool_call/cancel` for the exact owning session, kind and ID with
+`capabilities.cancel`. A final update, explicit withdrawal or verified
+quiet owner clears the permission. Older hosts without the guarded write
+do not expose this control. A stale position fails closed. Acceptance
+does not imply exit. Wait for the adapter's terminal or tool update.
+Neither operation sends `session/cancel`.
+
 ## Standalone transport
 
 A minimal service `settings.json` in a fresh service data directory follows.
