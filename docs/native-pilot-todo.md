@@ -136,6 +136,20 @@ Keep the previous installation and its data available for rollback.
   and later assignments. Reuse the [spawn evidence](session-runtime.md)
   when available. Preserve only the relationship if the harness cannot
   supply it on reopen. Do not retain a transcript to rebuild the tree.
+- [ ] **Recover legacy creation calls.** First run a read-only survey.
+  Group candidate child IDs from a backup of the legacy database by
+  immediate parent. Scan each parent's native history once. Match a
+  completed `spawn_session` call to its full result by native `toolCallId`
+  within that parent. Require a unique match on the returned `session_id`
+  and verify the original `assignment_id` and `generation` against creation
+  records. Follow [RuntimeSpawnLinks](../src/Gorynych.Service/RuntimeSpawnLinks.cs)
+  for evidence rules. Never substitute the latest assignment or generation.
+  Report counts for verified, display-only, missing and ambiguous or
+  conflicting cases before any import. A matching assignment without
+  generation can support display only. In a separate, idempotent migration,
+  persist only verified origins in the same form used for new children.
+  Leave unresolved sessions independently usable. Do not copy transcripts,
+  grant rights or reactivate old work.
 - [ ] Project that same relationship into AHP and Zed. Derive
   [ACP v2 metadata](https://agentclientprotocol.com/protocol/v2/extensibility)
   for `session/list` and `session_info_update` after selecting the root.

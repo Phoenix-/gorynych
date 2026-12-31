@@ -7,6 +7,10 @@ base moves. The candidate adds an opt-in local runtime for hosted Codex
 and Claude over ACP v2. Keep the existing default and leave the earlier
 experimental storage and replay branches out of this merge.
 
+The legacy runtime is frozen. Keep it as the default during the transition
+and direct new development to the native runtime. Changing the default
+and retiring the legacy path are separate decisions.
+
 [Issue #207](https://github.com/Phoenix-/gorynych/issues/207) originally
 proposed changing the journal schema, migrating stored turns and projecting
 them to v1. The [target design](ideal-architecture.md) gives native history
