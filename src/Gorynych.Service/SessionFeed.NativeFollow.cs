@@ -65,7 +65,7 @@ internal sealed partial class SessionFeed
     // route independently of the compatibility feed's activity snapshots.
     // An unreadable page must not turn a busy foreground or a nonempty
     // background list into an idle signal. Count a route only once.
-    sealed record NativeUse(JsonRpcConnection Source, bool Foreground, bool Background, bool Returning = false);
+    internal sealed record NativeUse(JsonRpcConnection Source, bool Foreground, bool Background, bool Returning = false);
     volatile NativeUse? nativeUse; // written under clientsGate
     internal NativeDiscovery? NativeSelection { get; init; }
     internal bool HasNativeWork => nativeUse is not null;
@@ -81,12 +81,24 @@ internal sealed partial class SessionFeed
                 nativeUse = new(source, Foreground: false, Background: true, Returning: true);
     }
 
-    internal bool ConfirmReturningIdle(JsonRpcConnection source)
+    // A failed live stream leaves its last work pinned. Only an explicit
+    // idle report for that same hold can allow a new, complete replay.
+    internal NativeUse? UnobservedUse
+    {
+        get
+        {
+            if (nativeUse is null) return null;
+            lock (clientsGate)
+                return !retired && native is null && adopted is null && PendingAdapterPrompt is null &&
+                    PendingRequests == 0 && Asking == 0 ? nativeUse : null;
+        }
+    }
+
+    internal bool ConfirmReturningIdle(NativeUse expected)
     {
         lock (clientsGate)
         {
-            if (retired || native is not null || adopted is not null || ReturningNativeBackground != source ||
-                PendingRequests != 0 || Asking != 0) return false;
+            if (!ReferenceEquals(UnobservedUse, expected)) return false;
             nativeUse = null;
             return true;
         }
@@ -456,6 +468,7 @@ internal sealed partial class SessionFeed
         async Task PullAsync(CancellationToken ct, bool initial)
         {
             await reading.WaitAsync(ct);
+            string? stage = null;
             try
             {
                 if (!OnRoute()) throw Conductor.NativeHistoryUnavailable();
@@ -478,6 +491,7 @@ internal sealed partial class SessionFeed
                     do
                     {
                         stop.CancelAfter(SendTimeout);
+                        stage = "page";
                         var (batch, end, supportsGuard, supportsClose, supportsPacing) =
                             await NativeHostRead.PageAsync(Link, cursor, through, pace, stop.Token);
                         pace &= supportsPacing;
@@ -491,6 +505,14 @@ internal sealed partial class SessionFeed
                                 (item.Position <= last || item.Position > batch.Next.Position))
                                 throw Conductor.NativeHistoryUnavailable();
                             last = item.Position;
+                            stage = UpdateMetadata.Text(item.Update["sessionUpdate"]) switch
+                            {
+                                "tool_call_update" => "tool",
+                                "state_update" => "state",
+                                "terminal_update" => "terminal",
+                                "subagent_update" => "child",
+                                _ => "update",
+                            };
                             if (feed.ProjectNative(transcript, item, ref restriction) is not { } frame) continue;
                             if (frame.Session == feed.SessionId) Volatile.Read(ref Automatic)?.Observe(item);
                             rows.Add(frame);
@@ -503,6 +525,7 @@ internal sealed partial class SessionFeed
                         if (!initial && feed.NativeSelection is { Pilot: true } && cursor.Position < through)
                             Publish(tail: false);
                     } while (cursor.Position < through);
+                    stage = "boundary";
                     transcript.ValidateOpening();
                     // The initial pages end at the reply. A restriction in
                     // that reply wins over any earlier full advertisement.
@@ -574,8 +597,10 @@ internal sealed partial class SessionFeed
                     rows.Clear();
                 }
             }
-            catch
+            catch (Exception e)
             {
+                if (!initial && !lifetime.IsCancellationRequested)
+                    ServiceLog.Warn($"{feed.SessionId}: native follow failed at {stage ?? "route"} ({e.GetType().Name})");
                 lock (feed.clientsGate) StopUnderGate(failed: true);
                 throw;
             }

@@ -1822,7 +1822,10 @@ public sealed partial class Conductor : IAsyncDisposable
             if (feed.Asking > 0) reasons.Add("an approval or form is open; new prompts can run when the agent turn is idle");
             if (feed.HasSteeringInFlight) reasons.Add("a steer is on its way");
             if (feed.Adopted is not null) reasons.Add("a turn adopted from a host is running");
-            if (feed.Users > 0 && reasons.Count == 0) reasons.Add("an operation is in progress");
+            if (feed.Users > 0 && reasons.Count == 0)
+                reasons.Add(NativeCatalog && feed.UnobservedUse is not null
+                    ? "native activity is unconfirmed after disconnect, reopen the session to verify idle"
+                    : "an operation is in progress");
             if (reasons.Count == 0) continue;
             blockers.Add(BlockerOf(record, reasons.Distinct(StringComparer.Ordinal).ToArray()));
         }

@@ -54,6 +54,11 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
             row["_meta"] is not (null or JsonObject) || SubagentRouting.SessionOf(row) is not null || kind is null)
             throw Conductor.NativeHistoryUnavailable();
 
+        // Codex ACP 2.18 emits a per-call token_usage sample without a
+        // message ID. It is not a transcript patch or a context-window
+        // snapshot. Keep the separately reported usage_update for Zed.
+        if (kind == "token_usage") return null;
+
         bool complete = isNew || opened || marked.Contains(session);
         string? liveChild = null;
         if (item.History)

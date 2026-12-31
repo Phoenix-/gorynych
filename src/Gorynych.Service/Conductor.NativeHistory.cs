@@ -28,31 +28,32 @@ public sealed partial class Conductor
         link.NativeRead && link.ReturningWorkspaces?[root] is JsonValue entry &&
         entry.TryGetValue<string>(out var value) && Path.IsPathFullyQualified(value) ? value : null;
 
-    // A long opening can fall outside the retake window. With no reader,
-    // a background hold restored from the host snapshot cannot observe its
-    // own completion. Recheck that exact host before attempting a full replay.
+    // A lost reader or a restart can leave no stream to observe completion.
+    // Recheck the exact host before attempting a full replay.
     async Task RefreshReturningWorkAsync(AgentHost host, string root, CancellationToken ct)
     {
-        if (!NativeCatalog || host.RouteOf(root) is not { NativeRead: true, ReturningWorkspaces: not null } link) return;
-        var pending = host.SessionsOf(link).Where(id => feeds.TryGetValue(id, out var feed) &&
-            feed.ReturningNativeBackground == link.Rpc && feed.Adopted is null).ToArray();
-        if (pending.Length == 0) return;
+        if (!NativeCatalog || host.RouteOf(root) is not { NativeRead: true } link) return;
+        List<(SessionFeed Feed, SessionFeed.NativeUse Hold)> pending = [];
+        foreach (var id in host.SessionsOf(link))
+            if (feeds.TryGetValue(id, out var feed) && feed.UnobservedUse is { } hold && hold.Source == link.Rpc)
+                pending.Add((feed, hold));
+        if (pending.Count == 0) return;
 
         var report = await link.Rpc.SendRequestAsync(GorynychProtocol.MethodHostState, new JsonObject(), ct);
         if (report is not JsonObject || report["sessionActivities"] is not JsonObject activities ||
             report["sessions"] is not JsonArray sessions || report["turns"] is not JsonArray turns ||
             report["requests"] is not JsonValue requests || !requests.TryGetValue<int>(out var count) || count != 0)
             return;
-        foreach (var id in pending)
+        foreach (var (feed, hold) in pending)
         {
+            var id = feed.SessionId;
             if (activities[id] is not JsonObject activity ||
                 activity["background"] is not JsonArray { Count: 0 } || NativeHostRead.HasBackground(activity) ||
                 activity["upstreamForeground"] is not JsonObject foreground ||
                 UpdateMetadata.Text(foreground["state"]) != "idle" ||
                 !sessions.Any(item => UpdateMetadata.Text(item) == id) ||
                 turns.Any(turn => turn is not JsonObject t || UpdateMetadata.Text(t["sessionId"]) is not { Length: > 0 } session || session == id)) continue;
-            if (feeds.TryGetValue(id, out var feed))
-                host.OnCurrentRoute(id, link.Rpc, current => current == link && feed.ConfirmReturningIdle(link.Rpc), false);
+            host.OnCurrentRoute(id, link.Rpc, current => current == link && feed.ConfirmReturningIdle(hold), false);
         }
     }
 

@@ -231,6 +231,25 @@ internal static partial class NativeProcessAgent
                         ["content"] = new JsonArray(new JsonObject { ["type"] = "text",
                             ["text"] = (string)selected["title"]! + " reply " + number }),
                     };
+                    if (File.Exists(Path.Combine(home, "usage-sample")))
+                    {
+                        emit(JsonNode.Parse("""{"sessionUpdate":"token_usage","usage":{"inputTokens":1234,"outputTokens":123,"totalTokens":1357}}""")!.AsObject(), root);
+                        emit(JsonNode.Parse("""{"sessionUpdate":"usage_update","used":1357,"size":200000}""")!.AsObject(), root);
+                    }
+                    if (File.Exists(Path.Combine(home, "break-reader")))
+                    {
+                        reply(new JsonObject { ["messageId"] = id });
+                        var until = DateTime.UtcNow.AddSeconds(25);
+                        while (!File.Exists(Path.Combine(home, "break-now")) && DateTime.UtcNow < until)
+                            await Task.Delay(20);
+                        // Invalid live update, never included in the durable history.
+                        emit(new JsonObject { ["sessionUpdate"] = "tool_call_update" }, root);
+                        while (!File.Exists(Path.Combine(home, "finish-now")) && DateTime.UtcNow < until)
+                            await Task.Delay(20);
+                        Message(Answer());
+                        State("idle", "end_turn");
+                        return;
+                    }
                     var waiting = Path.Combine(home, "await-cancel");
                     if (File.Exists(waiting) && File.ReadAllText(waiting) == root)
                     {

@@ -75,6 +75,11 @@ creates no synthetic list addition.
   an empty background list, no outstanding requests and no turn on that
   route. This releases only the initial background hold. The reader still
   needs a complete replay. Unknown background state keeps the hold.
+* The same idle check applies after losing a live reader mid-turn.
+  The original work stays protected until a new full replay can start.
+  A stop still requires an observed idle position and a guarded close.
+* Codex ACP per-call `token_usage` samples do not enter the transcript.
+  The separate `usage_update` continues to supply context use to the editor.
 * An automatic reconnect restores the client view by ID. The bridge keeps
   the second replay marker internal. The original viewer can receive the
   same headers again. Each new reader sees one complete replay per address.

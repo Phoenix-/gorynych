@@ -110,4 +110,81 @@ public sealed partial class ClientV2FaceTests
         }
         await lab.StopAsync(restart: false);
     }
+
+    [TestMethod, DoNotParallelize]
+    [DataRow("codex-acp")]
+    [DataRow("claude-acp")]
+    public async Task NativeProcessCatalogReloadsAfterFailedLiveReader(string name)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare(name);
+        SetupPair(sample, lab, true);
+        lab.ConfigureCatalog(peers: true);
+        var root = sample.First;
+        void Signal(string path) => File.WriteAllText(Path.Combine(sample.Home, path), "");
+        Signal("break-reader");
+        await lab.StartAsync(CatalogMode, ct);
+        await using var control = await lab.ClientAsync(CatalogMode, false, ct);
+        await using var user = await lab.ClientAsync(CatalogMode, true, ct);
+        await user.Resume(root, ct);
+        await PilotSend(user, root, ct);
+        await LinkHarness.Until(() => PilotRunning(user, root), "running").WaitAsync(ct);
+        await PeerStatus(control, 1, ct);
+        Signal("break-now");
+        await PeerStatus(control, 0, ct);
+        await using var fresh = await lab.ClientAsync(CatalogMode, true, ct);
+        try
+        {
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => fresh.Resume(root, ct));
+            var busy = await CatalogManagement(control, GorynychProtocol.MethodStop, name, ct);
+            Assert.IsFalse((bool)busy!["stopped"]!);
+            Assert.HasCount(1, lab.Calls("session/resume"));
+        }
+        finally { Signal("finish-now"); }
+        while (true)
+        {
+            var status = await control.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+            var hosts = status!["agents"]!.AsArray().SelectMany(agent => agent!["hosts"]!.AsArray()).ToArray();
+            if (hosts.Length > 0 && hosts.All(h => (int)h!["turns"]! == 0)) break;
+            await Task.Delay(50, ct);
+        }
+        await fresh.Resume(root, ct);
+        await PilotWait(fresh, root, "Amber reply 1", ct);
+        await PeerStatus(fresh, 1, ct);
+        Assert.HasCount(2, lab.Calls("session/resume"));
+        Assert.HasCount(1, lab.Calls("session/prompt"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+        var result = await CatalogManagement(control, GorynychProtocol.MethodStop, name, ct);
+        Assert.IsTrue((bool)result!["stopped"]!, result.ToJsonString());
+    }
+
+    [TestMethod, DoNotParallelize]
+    public async Task NativeProcessCatalogKeepsReaderAcrossPerCallTokenUsage()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare("codex-acp");
+        SetupPair(sample, lab, true);
+        lab.ConfigureCatalog(peers: true);
+        var root = sample.First;
+        File.WriteAllText(Path.Combine(sample.Home, "usage-sample"), "");
+        await lab.StartAsync(CatalogMode, ct);
+        await using var user = await lab.ClientAsync(CatalogMode, true, ct);
+        await user.Resume(root, ct);
+        await PeerStatus(user, 1, ct);
+        for (var i = 1; i <= 2; i++)
+        {
+            await PilotSend(user, root, ct);
+            await PilotWait(user, root, $"Amber reply {i}", ct);
+            await PeerStatus(user, 1, ct);
+        }
+        Assert.AreEqual(2, user.Routed.Count(r => r.Address == root &&
+            (string?)r.Update["sessionUpdate"] == "usage_update" && (int?)r.Update["used"] == 1357));
+        Assert.HasCount(1, lab.Calls("session/resume"));
+        Assert.HasCount(2, lab.Calls("session/prompt"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+    }
 }
