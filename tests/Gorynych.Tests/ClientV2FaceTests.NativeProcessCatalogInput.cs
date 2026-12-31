@@ -93,9 +93,11 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod, DoNotParallelize]
-    [DataRow("codex-acp", "terminal/cancel", "terminalId")]
-    [DataRow("claude-acp", "tool_call/cancel", "toolCallId")]
-    public async Task NativeProcessCatalogTargetedCancel(string name, string method, string field)
+    [DataRow("codex-acp", "terminal/cancel", "terminalId", false)]
+    [DataRow("claude-acp", "tool_call/cancel", "toolCallId", false)]
+    [DataRow("claude-acp", "terminal/cancel", "terminalId", true)]
+    [DataRow("claude-acp", "tool_call/cancel", "toolCallId", true)]
+    public async Task NativeProcessCatalogTargetedCancel(string name, string method, string field, bool child)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         var ct = limit.Token;
@@ -103,6 +105,7 @@ public sealed partial class ClientV2FaceTests
         await using var lab = sample.Prepare(name);
         lab.ConfigureCatalog(peers: false);
         File.WriteAllText(Path.Combine(sample.Home, "targeted"), "");
+        if (child) File.WriteAllText(Path.Combine(sample.Home, "target-child"), "");
         await lab.StartAsync(CatalogMode, ct);
         await using (var user = await lab.ClientAsync(CatalogMode, true, ct))
         {
@@ -111,16 +114,21 @@ public sealed partial class ClientV2FaceTests
             Task<JsonNode?> Stop(string address, string id) => user.Rpc.SendRequestAsync(method,
                 new JsonObject { ["sessionId"] = address, [field] = id }, ct);
             await PilotSend(user, root, ct);
-            await LinkHarness.Until(() => user.Rows.Any(r => r[field] is not null && r["capabilities"]?["cancel"] is JsonObject), "work").WaitAsync(ct);
+            var address = child ? root + "-child" : root;
+            await LinkHarness.Until(() => user.Routed.Any(r => r.Address == address && r.Update[field] is not null &&
+                r.Update["capabilities"]?["cancel"] is JsonObject), "work").WaitAsync(ct);
+            await using var other = await lab.ClientAsync(CatalogMode, false, ct);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => other.Rpc.SendRequestAsync(method,
+                new JsonObject { ["sessionId"] = address, [field] = "same" }, ct));
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Stop(sample.Second, "same"));
             await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Stop(root, "unknown"));
             Assert.IsEmpty(lab.Calls(method));
-            await Stop(root, "same");
-            await LinkHarness.Until(() => user.Rows.Any(r => r[field] is not null &&
-                (r["exitStatus"] is not null || (string?)r["status"] == "cancelled")), "work stopped").WaitAsync(ct);
-            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Stop(root, "same"));
+            await Stop(address, "same");
+            await LinkHarness.Until(() => user.Routed.Any(r => r.Address == address && r.Update[field] is not null &&
+                (r.Update["exitStatus"] is not null || (string?)r.Update["status"] == "cancelled")), "work stopped").WaitAsync(ct);
+            await Assert.ThrowsExactlyAsync<JsonRpcException>(() => Stop(address, "same"));
             var sent = lab.Calls(method).Single()["params"]!;
-            Assert.AreEqual(root, (string?)sent["sessionId"]);
+            Assert.AreEqual(address, (string?)sent["sessionId"]);
             Assert.AreEqual("same", (string?)sent[field]);
             Assert.IsNull(sent["_meta"]);
             Assert.IsEmpty(lab.Calls("session/cancel"));

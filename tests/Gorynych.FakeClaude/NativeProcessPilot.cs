@@ -293,8 +293,17 @@ internal static partial class NativeProcessAgent
                     if (File.Exists(Path.Combine(home, "targeted")))
                     {
                         awaiting.Add(root!);
-                        emit(JsonNode.Parse("""{"sessionUpdate":"terminal_update","terminalId":"same","command":"echo","capabilities":{"cancel":{}}}""")!.AsObject(), root);
-                        emit(JsonNode.Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"same","title":"Build","status":"in_progress","capabilities":{"cancel":{}}}""")!.AsObject(), root);
+                        void Work(string? address)
+                        {
+                            emit(JsonNode.Parse("""{"sessionUpdate":"terminal_update","terminalId":"same","command":"echo","capabilities":{"cancel":{}}}""")!.AsObject(), address);
+                            emit(JsonNode.Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"same","title":"Build","status":"in_progress","capabilities":{"cancel":{}}}""")!.AsObject(), address);
+                        }
+                        Work(root);
+                        if (File.Exists(Path.Combine(home, "target-child")))
+                        {
+                            emit(new JsonObject { ["sessionUpdate"] = "subagent_update", ["sessionId"] = root + "-child" }, root);
+                            Work(root + "-child");
+                        }
                         reply(new JsonObject { ["messageId"] = id });
                         return;
                     }
@@ -356,11 +365,11 @@ internal static partial class NativeProcessAgent
                     else
                         await SteerAsync(root!, parameters, reply, Message, State, pause);
                     return;
-                case "terminal/cancel" when selected is not null:
+                case "terminal/cancel":
                     emit(JsonNode.Parse("""{"sessionUpdate":"terminal_update","terminalId":"same","exitStatus":{"exitCode":1}}""")!.AsObject(), root);
                     reply(new JsonObject());
                     return;
-                case "tool_call/cancel" when selected is not null:
+                case "tool_call/cancel":
                     emit(JsonNode.Parse("""{"sessionUpdate":"tool_call_update","toolCallId":"same","status":"cancelled"}""")!.AsObject(), root);
                     reply(new JsonObject());
                     return;

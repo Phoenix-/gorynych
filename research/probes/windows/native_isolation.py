@@ -22,7 +22,7 @@ SQLITE = "e_sqlite3.dll"
 # is needed. A missing method or a skipped case must fail the probe.
 TRANSPORT = {
     "NativeProcessCatalogRichInput": 3,
-    "NativeProcessCatalogTargetedCancel": 2,
+    "NativeProcessCatalogTargetedCancel": 4,
     "NativeProcessDiscoveryUsesOnlyExplicitReadOnlyRoots": 1,
     "NativeProcessDiscoveryNeedsTheCreatorsSuccessfulAnswer": 4,
     "NativeProcessDiscoveryDoesNotPublishAfterARejectedOpening": 2,
