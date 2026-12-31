@@ -153,6 +153,18 @@ public sealed partial class ClientV2FaceTests
                 ((string?)r.Update["messageId"])?.StartsWith("long-", StringComparison.Ordinal) == true));
             await PilotWait(user, root, "Amber reply 2", ct);
             if (peers) await PeerStatus(user, 1, ct);
+            if (lab.CatalogServiceCopy is not null && Environment.GetEnvironmentVariable("GORYNYCH_TEST_LEGACY_SETTINGS") == "1")
+            {
+                // A legacy host could forward a mode change without placing
+                // the adapter's response on the stream used for peer access.
+                var refused = await Assert.ThrowsExactlyAsync<JsonRpcException>(() =>
+                    ChangeSetting(user, root, "mode", "agent-full-access", ct));
+                StringAssert.Contains(refused.Message, "host");
+                await Assert.ThrowsExactlyAsync<JsonRpcException>(() => user.Rpc.SendRequestAsync("session/set_title",
+                    new JsonObject { ["sessionId"] = root, ["title"] = "Unconfirmed" }, ct));
+                Assert.IsEmpty(lab.Calls("session/set_config_option"));
+                Assert.IsEmpty(lab.Calls("session/set_title"));
+            }
             Assert.IsFalse(File.Exists(receipts));
             answer.SetResult(new JsonObject { ["action"] = "accept", ["content"] = new JsonObject { ["answer"] = "yes" } });
             await LinkHarness.Until(() => File.Exists(receipts + ".ready"), "one explicit answer").WaitAsync(ct);

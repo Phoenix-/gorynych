@@ -7,6 +7,16 @@ namespace Gorynych.Service;
 
 public sealed partial class Conductor
 {
+    // A surviving older host understands the same method names but
+    // cannot put response-only changes on the native coordination stream.
+    static void RequireOrderedSettings(HostLink? link)
+    {
+        if (link?.Info.Meta?[UpstreamV2Connection.OrderedSettings] is not JsonValue flag ||
+            !flag.TryGetValue<bool>(out var ordered) || !ordered)
+            throw new JsonRpcException(JsonRpcException.InvalidRequest,
+                "This adapter host needs an upgrade. Restart it after active work finishes.");
+    }
+
     internal async Task<JsonNode?> ChangeNativeSettingAsync(ClientConnection client, JsonRpcRequest request,
         string root, CancellationToken ct)
     {
@@ -31,6 +41,7 @@ public sealed partial class Conductor
         if (use.Feed != feed || use.Record.Agent != agent || host.RouteOf(root) != link || !link.NativeRead)
             throw NativeHistoryUnavailable();
 
+        RequireOrderedSettings(link);
         await feed.OpenGate.WaitAsync(ct);
         try
         {
@@ -103,13 +114,16 @@ public sealed partial class Conductor
         var rpc = host.RouteOf(root)?.Rpc ?? await host.GetAsync(ct);
         if (record.Agent != scope || !host.CanSetStandardTitleOn(rpc))
             throw new JsonRpcException(JsonRpcException.MethodNotFound, "This adapter does not support session titles.");
+        var target = host.RouteOf(root) ?? host.OptionsLink;
+        if (target?.Rpc != rpc) throw NativeHistoryUnavailable();
+        RequireOrderedSettings(target);
         var feed = Feed(root);
         await feed.OpenGate.WaitAsync(ct);
         try
         {
             bool Admit() => !Draining && !ct.IsCancellationRequested && !IsStopping(scope) &&
                 !feed.Relaying && !feed.NativeViewOnly && ContinueAdapter(root) == scope &&
-                (host.RouteOf(root) ?? host.OptionsLink) is { Stopping: false } link && link.Rpc == rpc;
+                !target.Stopping && (host.RouteOf(root) ?? host.OptionsLink) == target;
             var result = await rpc.ForwardRequestAsync(request.Method, new JsonObject
             {
                 ["sessionId"] = root, ["title"] = title,
@@ -125,6 +139,8 @@ public sealed partial class Conductor
 
 internal sealed partial class UpstreamV2Connection
 {
+    internal const string OrderedSettings = "gorynych/nativeOrderedSettings";
+
     // Record a response-only change at its position on the adapter reader.
     // Later notifications supersede this snapshot in their original order.
     async Task<JsonNode?> ForwardNativeSettingAsync(string method, string root, JsonObject parameters, CancellationToken ct)

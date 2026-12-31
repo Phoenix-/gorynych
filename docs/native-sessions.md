@@ -106,6 +106,11 @@ opening changes settings and rechecks full access before sending. With
 coordination disabled, the editor uses the same adapter calls. No settings
 database or title overlay is required.
 
+After a service upgrade, an earlier host can keep serving active work.
+Changes to settings and titles require a host that reports ordered settings
+on the private link. If it predates that support, finish work before
+restarting the host. A service restart alone can reconnect to the same host.
+
 ## Maintenance
 
 Use the usual `status`, `stop --agent <name>` and `start --agent <name>`

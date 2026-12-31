@@ -37,6 +37,14 @@ merge. Recheck ancestry and the bundle pins when the base moves.
 
 ## Regression scenarios for promotion
 
+For an upgrade from a host predating ordered configuration, set
+`GORYNYCH_TEST_CATALOG_PREVIOUS_EXE` to that Native AOT executable,
+`GORYNYCH_TEST_NATIVE_EXE` to the candidate and
+`GORYNYCH_TEST_LEGACY_SETTINGS=1`. Run
+`NativeProcessCatalogReopensWithAnAsyncForm`. The two restart cases must
+reject a mode change before the adapter, keep the question answerable
+and accept the next ordinary prompt.
+
 Run `NativeProcessCatalogSettings` on both providers. Check typed defaults
 immediately after creation or resume, a second reader joining after a
 change, live updates, refusals, and stored and open titles. With peers

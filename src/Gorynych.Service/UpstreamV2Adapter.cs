@@ -234,8 +234,12 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             if (projected?["_meta"] is JsonObject localMeta)
             {
                 localMeta.Remove(WorkCancel);
+                localMeta.Remove(OrderedSettings);
                 if (selected is UpstreamAcpHandshake.Version2 && Ingress is { FullCatalog: true })
+                {
                     localMeta[WorkCancel] = true;
+                    localMeta[OrderedSettings] = true;
+                }
             }
             if (v2Steering && projected?["_meta"] is JsonObject extensions)
             {
