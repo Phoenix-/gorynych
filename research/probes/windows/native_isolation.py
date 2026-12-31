@@ -145,6 +145,8 @@ AUTOMATIC = {
     "NativeProcessCatalogKeepsUserStopAfterBusyRetake": 4,
     "NativeProcessCatalogLateReceiptCannotReleaseANewerUserStop": 2,
     "NativeProcessCatalogRetakenStopNeedsAnAcceptedSteer": 4,
+    "NativeProcessCatalogKeepsBothToolsDuringDelayedSteer": 2,
+    "NativeProcessCatalogIsolatesALostSteerReceiptAcrossServiceExit": 4,
     "NativeProcessCatalogChecksFullAccessForEachLetter": 2,
     "NativeProcessZedCopyProjectsBothCatalogsWithoutOpeningAnyRoot": 1,
     "NativeProcessZedCopyChecksTheSenderBeforeAskingForDelayedPermission": 10,

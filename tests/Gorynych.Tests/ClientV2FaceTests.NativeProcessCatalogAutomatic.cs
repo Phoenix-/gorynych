@@ -8,14 +8,14 @@ namespace Gorynych.Tests;
 public sealed partial class ClientV2FaceTests
 {
     static async Task<JsonObject> PeerStatus(ProcessReader client, int openings, CancellationToken ct,
-        int pending = 0, int held = 0, int rejected = 0)
+        int pending = 0, int held = 0, int rejected = 0, int uncertain = 0)
     {
         for (int i = 0; ; i++)
         {
             var status = await CatalogStatus(client, ct);
             Assert.AreEqual("on", (string?)status["peers"]);
             if ((int?)status["openings"] == openings && (int?)status["pending"] == pending &&
-                (int?)status["inFlight"] == 0 && (int?)status["uncertain"] == 0 &&
+                (int?)status["inFlight"] == 0 && (int?)status["uncertain"] == uncertain &&
                 (int?)status["held"] == held && (int?)status["rejected"] == rejected)
                 return status;
             Assert.IsLessThan(150, i, status.ToJsonString());

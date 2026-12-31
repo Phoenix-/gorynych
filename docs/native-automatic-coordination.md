@@ -150,6 +150,18 @@ reopen. The pending letter must follow a new manual input exactly once.
 The tests also delay an insertion receipt across a second stop and
 exercise a Steer that arrives after the original turn ends.
 
+The second group checks delayed and lost Steer receipts. If the
+service stays up, both MCP clients must remain usable while the adapter
+is busy. Set `GORYNYCH_TEST_NATIVE_COMPACTION=1` to hold the Codex
+fixture for 215 seconds. The default uses the same barrier briefly.
+
+The crash cases stop only the isolated service before or after the first
+reader sees the input. The original host finishes the turn. After a
+restart, the editor bridge must replay the same input exactly once. Without
+a receipt the coordinator marks one delivery uncertain, refuses a reply
+to it and blocks more mail to that address. The reverse queue and direct
+human input must still work.
+
 A missing, repeated, failed or skipped case fails the check. Running the
 same script without `--catalog` keeps the original pilot and external
 mailbox checks.
