@@ -1,10 +1,49 @@
 # Native sessions integration checklist (#207)
 
-The review base is `a04c1a71`. The daily service at `50852d30` includes
-that base. The local candidate also takes the remaining tests from
-`00179bf1` for terminal reply races, delayed Steer and lost receipts.
-Keep the earlier experimental storage and replay branches out of this
-merge. Recheck ancestry and the bundle pins when the base moves.
+## Scope of the proposed merge
+
+The review base is `a04c1a71`. Recheck ancestry and bundle pins when the
+base moves. The candidate adds an opt-in local runtime for hosted Codex
+and Claude over ACP v2. Keep the existing default and leave the earlier
+experimental storage and replay branches out of this merge.
+
+[Issue #207](https://github.com/Phoenix-/gorynych/issues/207) originally
+proposed changing the journal schema, migrating stored turns and projecting
+them to v1. The [target design](ideal-architecture.md) gives native history
+to the harness. The new path streams that history and keeps bounded replay
+data for connected readers. The coordinator persists its own delivery
+obligations. There is no conversion of the legacy journal here. Keep the
+issue open until the legacy scope is explicitly resolved.
+
+| Area | What to verify in the opt-in path | Limit |
+| --- | --- | --- |
+| Discovery and history | Page each provider, restore by native ID before listing, stream a long history and fail closed on gaps. | No history beyond what the adapter can replay. Local archive flags cannot create a session. |
+| Editor | New and existing threads, text, images, embedded context, slash commands, Model, Effort, permissions, titles and scoped cancellation. | Respect negotiated capabilities and the host generation. No audio, deletion or arbitrary client MCP servers. |
+| Input | Match insertion ID to echo. Steer targets the current foreground interval. | The daily bridge does not accept idempotency keys. Never retry an ambiguous submission. Key delegation remains an isolated experiment. |
+| Peer communication | List published local roots, queue, Steer, reply, hold on cancellation and check permission before dispatch. | Discovery confers no rights. A queued letter can wait for a writable reopening. No automatic launch of an offline recipient. |
+| Lifecycle | Retain active work through service restart, reject unsafe stop and release idle harnesses. | A surviving host can have older capabilities. A long busy tab may need a fresh opening after the turn ends. |
+| Other clients and adapters | Run the existing suite with the original defaults. | Native sessions require ACP v2 on both sides. AHP, v1, remote routing and additional providers remain separate work. |
+
+The everyday Zed profile reopened the two existing Codex threads and
+exchanged a linked message. The operator also confirmed the setting
+controls after reloading onto a current host with `dacb70e7`. These
+observations do not establish hands-free recovery on the next upgrade.
+
+## Before changing the default
+
+* Publish a reproducible Claude adapter with the confirmed Steer ID
+  extension (tested locally in `276c49c`), update the bundle pin and lock
+  and run the [strict package check](native-sessions.md#checking-the-packaged-adapters).
+  Exercise both providers without machine-specific overrides. Check
+  editor Steer and a linked peer reply on an active turn.
+* Repeat a normal logon and an upgrade with a current bridge on both
+  sides of the restart. Check long busy tabs, all pending questions,
+  retained work and idle recovery without manual Reload Agent. Compare
+  input IDs and verify no duplicate prompt or cancel.
+* Complete the [daily checks](native-pilot-todo.md) and agree on the
+  supported provider and client set. Decide separately how to support
+  legacy history, delegation, reports and interactive parent links.
+  Keep a verified return path until those decisions are made.
 
 ## Review and verification
 
@@ -53,6 +92,11 @@ approval and check that no prompt reached the adapter. Restore ordinary
 access and verify exactly one delivery. Repeat with Steer on a running
 turn. Setting changes and refusals must leave the original turn active
 until the editor explicitly cancels it.
+
+Run `NativeProcessCatalogChecksSteerSupportBeforeAcceptance` with an
+adapter advertising Steer without confirmed IDs. An explicit Steer must
+fail before acceptance. A reply with no delivery preference must wait
+for idle and appear once as a queued input.
 
 Exercise `NativeProcessCatalogRecoversWithPendingForm`,
 `NativeProcessCatalogRejoinDeliversWhileAsyncFormRemainsOpen`,

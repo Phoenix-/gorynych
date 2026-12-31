@@ -99,11 +99,15 @@ Keep the previous installation and its data available for rollback.
 - [x] [Exercise automatic delivery](native-automatic-coordination.md)
   during long replay, delayed insertion and user cancellation. Release
   inactive harnesses even when a stale tool process still exists.
-- [ ] Switch after both pilot sessions finish. Verify the normal shortcut,
-  both existing conversations, a new tab in another workspace, ordinary
-  input and linked Steer in both directions. Check the archive and local
-  cards, then repeat after normal logon with the pilot console closed.
-  Keep both backups through this check.
+- [x] Move both existing conversations to the everyday Zed profile.
+  Verify ordinary input and a linked peer exchange. Check Model, Effort
+  and permission changes after reloading onto the updated host.
+- [ ] After normal logon with the pilot console closed, use the normal
+  shortcut. Check the archive, local cards, a new tab in another workspace
+  and linked Steer in both directions. Keep both backups through this check.
+- [ ] Upgrade with a retry-capable bridge already running. Check automatic
+  reconnection of a long busy tab without Reload Agent, duplicate input
+  or cancellation. Record any manual recovery separately.
 - [x] [Isolate editor commit](native-daily-handoff.md#editor-memory-during-daily-use)
   from adapter processes and compare retained ANSI buffers using both long topics.
 - [ ] Measure editor private bytes and system commit separately from
