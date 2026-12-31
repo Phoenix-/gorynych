@@ -80,6 +80,15 @@ creates no synthetic list addition.
   A stop still requires an observed idle position and a guarded close.
 * Codex ACP per-call `token_usage` samples do not enter the transcript.
   The separate `usage_update` continues to supply context use to the editor.
+  The reader also ignores ephemeral `prompt_suggestions_update` events.
+* [ACP v2 plans](https://agentclientprotocol.com/rfds/v2/plan-variants)
+  keep their own IDs. The reader forwards replacements and removals in
+  order on live input, full replay and join. A replacement needs
+  `plan.planId` and a type. Items carry an entries array and Markdown
+  carries a content string. A future plan variant with an ID can travel
+  intact. A removal needs the top-level `planId`. Neither event needs
+  a message header or a synthetic content reset. A missing ID, a rewind
+  or a missing replay boundary still invalidates the opening.
 * An automatic reconnect restores the client view by ID. The bridge keeps
   the second replay marker internal. The original viewer can receive the
   same headers again. Each new reader sees one complete replay per address.

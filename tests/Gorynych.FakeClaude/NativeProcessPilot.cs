@@ -231,6 +231,13 @@ internal static partial class NativeProcessAgent
                         ["content"] = new JsonArray(new JsonObject { ["type"] = "text",
                             ["text"] = (string)selected["title"]! + " reply " + number }),
                     };
+                    if (File.Exists(Path.Combine(home, "plan-sample")))
+                    {
+                        Message(JsonNode.Parse("""{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"p","entries":[]}}""")!.AsObject());
+                        Message(JsonNode.Parse("""{"sessionUpdate":"plan_update","plan":{"type":"markdown","planId":"p","content":"# Plan"}}""")!.AsObject());
+                        Message(JsonNode.Parse("""{"sessionUpdate":"plan_removed","planId":"p"}""")!.AsObject());
+                        emit(JsonNode.Parse("""{"sessionUpdate":"prompt_suggestions_update","suggestions":[]}""")!.AsObject(), root);
+                    }
                     if (File.Exists(Path.Combine(home, "usage-sample")))
                     {
                         emit(JsonNode.Parse("""{"sessionUpdate":"token_usage","usage":{"inputTokens":1234,"outputTokens":123,"totalTokens":1357}}""")!.AsObject(), root);

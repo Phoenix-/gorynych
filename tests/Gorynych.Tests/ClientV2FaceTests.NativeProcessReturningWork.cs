@@ -161,6 +161,39 @@ public sealed partial class ClientV2FaceTests
     }
 
     [TestMethod, DoNotParallelize]
+    public async Task NativeProcessCatalogKeepsPlansAcrossLiveAndReplay()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var ct = limit.Token;
+        var sample = new PilotCase();
+        await using var lab = sample.Prepare("codex-acp");
+        SetupPair(sample, lab, true);
+        lab.ConfigureCatalog(peers: true);
+        var root = sample.First;
+        File.WriteAllText(Path.Combine(sample.Home, "plan-sample"), "");
+        await lab.StartAsync(CatalogMode, ct);
+        await using var user = await lab.ClientAsync(CatalogMode, true, ct);
+        await user.Resume(root, ct);
+        await PilotSend(user, root, ct);
+        await PilotWait(user, root, "Amber reply 1", ct);
+        await PeerStatus(user, 1, ct);
+        await using var other = await lab.ClientAsync(CatalogMode, true, ct);
+        await other.Resume(root, ct);
+        await PilotWait(other, root, "Amber reply 1", ct);
+        foreach (var reader in new[] { user, other })
+        {
+            var plans = reader.Routed.Where(r => r.Address == root &&
+                (string?)r.Update["sessionUpdate"] is "plan_update" or "plan_removed").Select(r => r.Update).ToArray();
+            Assert.HasCount(3, plans);
+            Assert.AreEqual("items", (string?)plans[0]["plan"]!["type"]);
+            Assert.AreEqual("# Plan", (string?)plans[1]["plan"]!["content"]);
+            Assert.AreEqual("p", (string?)plans[2]["planId"]);
+        }
+        Assert.HasCount(1, lab.Calls("session/prompt"));
+        Assert.IsEmpty(lab.Calls("session/cancel"));
+    }
+
+    [TestMethod, DoNotParallelize]
     public async Task NativeProcessCatalogKeepsReaderAcrossPerCallTokenUsage()
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(45));

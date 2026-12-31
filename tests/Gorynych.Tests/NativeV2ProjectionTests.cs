@@ -30,6 +30,35 @@ public sealed class NativeV2ProjectionTests
     }
 
     [TestMethod]
+    [DataRow("""{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"p","entries":[]}}""")]
+    [DataRow("""{"sessionUpdate":"plan_update","plan":{"type":"markdown","planId":"p","content":""}}""")]
+    [DataRow("""{"sessionUpdate":"plan_update","plan":{"type":"future","planId":"p","extra":1}}""")]
+    [DataRow("""{"sessionUpdate":"plan_removed","planId":"p"}""")]
+    public void NativePlanSurvivesJoin(string json)
+    {
+        var stream = new NativeTranscript("root", follow: true, work: true, streaming: true);
+        var row = Parse(json);
+        var frame = stream.Project(new NativeSessionUpdate("root", null, row) { History = true })!;
+        var snapshot = NativeTranscript.Snapshot("root", [frame, NativeTranscript.Frame.ReplayEnd("root")], false).ToArray();
+        Assert.HasCount(2, snapshot);
+        AssertCopy(row, snapshot[0].Value);
+        Assert.AreEqual("replay_complete", snapshot[1].Kind);
+    }
+
+    [TestMethod]
+    [DataRow("""{"sessionUpdate":"plan_update","plan":{"type":"items","entries":[]}}""")]
+    [DataRow("""{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"p","entries":false}}""")]
+    [DataRow("""{"sessionUpdate":"plan_update","plan":{"type":"markdown","planId":"p"}}""")]
+    [DataRow("""{"sessionUpdate":"plan_removed","messageId":"p"}""")]
+    [DataRow("""{"sessionUpdate":"session_rewound"}""")]
+    public void NativePlanRejectsBrokenHistory(string json)
+    {
+        var stream = new NativeTranscript("root", follow: true, work: true, streaming: true);
+        Assert.Throws<Gorynych.Acp.JsonRpc.JsonRpcException>(() =>
+            stream.Project(new NativeSessionUpdate("root", null, Parse(json)) { History = true }));
+    }
+
+    [TestMethod]
     [DataRow("""{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}""")]
     [DataRow("""{"sessionUpdate":"replay_complete"}""")]
     [DataRow("""{"sessionUpdate":"available_commands_update","availableCommands":[]}""")]

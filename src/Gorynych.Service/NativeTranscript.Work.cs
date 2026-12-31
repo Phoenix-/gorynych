@@ -61,6 +61,23 @@ internal sealed partial class NativeTranscript
 
     void ValidatePatch(string session, string kind, JsonObject row, bool history)
     {
+        // A plan has its own identity, and a replacement carries the
+        // full variant. Preserve future variants for clients that know them.
+        if (includeWork && kind == "plan_update")
+        {
+            if (row["plan"] is not JsonObject plan) throw Conductor.NativeHistoryUnavailable();
+            RequiredId(plan, "planId");
+            var type = RequiredId(plan, "type");
+            if (type == "items" && plan["entries"] is not JsonArray ||
+                type == "markdown" && UpdateMetadata.Text(plan["content"]) is null)
+                throw Conductor.NativeHistoryUnavailable();
+            return;
+        }
+        if (includeWork && kind == "plan_removed")
+        {
+            RequiredId(row, "planId");
+            return;
+        }
         if (includeWork && kind == "subagent_update")
         {
             var child = RequiredId(row, "sessionId");

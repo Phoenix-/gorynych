@@ -142,6 +142,8 @@ AUTOMATIC = {
     "NativeProcessCatalogUsesTheEditorsTwoOpeningsForPeers": 2,
     "NativeProcessCatalogRoutesBetweenEditorsOnDifferentAdapters": 2,
     "NativeProcessCatalogKeepsMailOnHoldAcrossUserCancellation": 2,
+    "NativeProcessCatalogKeepsReaderAcrossPerCallTokenUsage": 1,
+    "NativeProcessCatalogKeepsPlansAcrossLiveAndReplay": 1,
     "NativeProcessCatalogKeepsUserStopAfterBusyRetake": 4,
     "NativeProcessCatalogLateReceiptCannotReleaseANewerUserStop": 2,
     "NativeProcessCatalogRetakenStopNeedsAnAcceptedSteer": 4,

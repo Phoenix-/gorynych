@@ -57,7 +57,8 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
         // Codex ACP 2.18 emits a per-call token_usage sample without a
         // message ID. It is not a transcript patch or a context-window
         // snapshot. Keep the separately reported usage_update for Zed.
-        if (kind == "token_usage") return null;
+        // Prompt suggestions are also ephemeral and unsupported here.
+        if (kind is "token_usage" or "prompt_suggestions_update") return null;
 
         bool complete = isNew || opened || marked.Contains(session);
         string? liveChild = null;
@@ -139,6 +140,11 @@ internal sealed partial class NativeTranscript(string root, bool follow, bool cr
             {
                 case "replay_complete":
                     markers.Add(session, frames[i]);
+                    break;
+                case "plan_update":
+                case "plan_removed":
+                    // Preserve replacements and removals in source order.
+                    yield return frames[i];
                     break;
                 case "notice":
                     break;
