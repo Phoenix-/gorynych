@@ -47,6 +47,9 @@ internal interface INativePeerOpening : IDisposable
     // explicitly, including any repeated replay on the same connection.
     void Observe(JsonObject update, bool replay);
 
+    // Another reader has successfully joined the same published opening.
+    void ReaderAvailable();
+
     // Explicit user stop. Idle alone must not release a hold.
     void Cancel();
 

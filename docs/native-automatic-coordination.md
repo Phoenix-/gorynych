@@ -55,6 +55,8 @@ head. An explicit new request is distinct even when the text matches.
 | --- | --- |
 | New queue delivery during work, a question or background activity | Accept for that opening's address. Wait for a live root `idle` with `background: []` and no intervening input. |
 | Explicit Steer | Require a fresh root user message, `running`, a known empty background and no older letter. Check the same turn again before the write. |
+| Permission pause | Invalidate outstanding Steers. After `requires_action` returns to `running` on the same live input, accept new Steers. Idle, unknown and cancellation clear the input. |
+| Reader rejoins a published opening | Recheck unclaimed queue heads for the recipient and for deliveries needing this sender's permission, even without a new state event. Keep the existing turn and grant. |
 | Reply without a delivery mode | Select Steer only for an eligible active turn with an empty queue. Otherwise queue. |
 | User cancellation | Remember a hold. Idle and history cannot release it. Fresh user input can. An imported parent stop conveys no parent identity or authority. |
 | A full-access recipient opens before the sender | Keep the letter pending. When a matching sender is published, recheck the waiting head even if the recipient stays idle. |
