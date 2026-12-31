@@ -591,6 +591,15 @@ static async Task<int> HostCommand(CommandLine line)
         ServiceLog.Info($"host {adapterName}: another host runs this adapter for {pipe}; exiting");
         return 3;
     }
+    if (OperatingSystem.IsWindows() && options.NativeSessions)
+    {
+        try { Gorynych.Service.Hosts.HostNames.RememberNativeSlot(data, adapterName, slot); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            ServiceLog.Error($"host {adapterName}: cannot record its slot before launch: {e.Message}");
+            return 2;
+        }
+    }
     string? token = null;
     for (var i = 0; i < 100 && (token = Gorynych.Service.Hosts.HostNames.ReadToken(data)) is null; i++) await Task.Delay(100);
     if (token is null)

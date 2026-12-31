@@ -73,6 +73,21 @@ The host checks the position again at the actual close. An explicit
 cancel remains a separate user action. A start releases the maintenance
 hold and lets the next operation launch the adapter.
 
+After an update a bridge can return before the previous build's host.
+The native catalog starts empty, so the conductor checks the host slots
+in `locks/` for each provider. Unix already uses these files to hold
+the locks. On Windows the names identify which mutexes to check. The
+files are empty and contain no session IDs or text. An old filename alone
+never blocks a tab. While a live host has yet to report its sessions, a
+resume waits for it or fails closed on timeout. A fresh host cannot take
+over that tab during the wait.
+
+For the first Windows upgrade from a build without these files, run the
+**incoming** `Gorynych.Service.exe update <package> --install <directory>`
+with the same pipe and data directory. Before restarting, this command
+records the previous host slots from the running service's status.
+A dry run does not write them. Later native hosts record their own slots.
+
 A reader can see a terminal state before the service receives the host's
 internal prompt result. If the terminal follows foreground activity for
 that same pending prompt, closing a tab waits for the result without

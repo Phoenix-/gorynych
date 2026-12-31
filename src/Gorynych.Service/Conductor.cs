@@ -352,6 +352,13 @@ public sealed partial class Conductor : IAsyncDisposable
     /// <summary>Starts the adapter hosts; null when the adapters run in this process.</summary>
     internal IHostLauncher? Hosts => options.Hosts;
 
+    // Snapshot once, before the service starts accepting clients. Other
+    // adapters still use the slot recorded in each durable session.
+    internal string[] ReturningNativeSlots(string adapter) =>
+        NativeCatalog && adapter is ("claude-acp" or "codex-acp") && Hosts is { } hosts
+            ? HostNames.NativeSlots(options.DataDirectory, adapter).Where(slot => hosts.IsAlive(adapter, slot)).ToArray()
+            : [];
+
     internal Func<string, Task>? TakingHost => options.TakingHost;
     internal Task StartupReportRecovery { get; }
     internal Func<string, Task>? BeforeHostAdoptionForTests => options.BeforeHostAdoptionForTests;

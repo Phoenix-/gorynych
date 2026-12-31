@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using Gorynych.Acp.JsonRpc;
 using Gorynych.Acp.Hosting;
+using Gorynych.Service;
 
 namespace Gorynych.Tests;
 
@@ -103,6 +104,11 @@ public sealed partial class ClientV2FaceTests
             await user.WaitForTurn(ct);
             await LinkHarness.Until(() => first.Count == (style == "mixed" ? 2 : 1), "open question").WaitAsync(ct);
             File.Delete(marker);
+            if (lab.CatalogServiceCopy is not null && OperatingSystem.IsWindows())
+            {
+                var status = await user.Rpc.SendRequestAsync(GorynychProtocol.MethodStatus, new JsonObject(), ct);
+                UpdateCommand.RememberNativeHosts(status!.AsObject(), lab.Data);
+            }
         }
         if (restart)
         {

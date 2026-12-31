@@ -80,6 +80,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
     // Both an in-process adapter and a returning host may have executed it.
     static readonly string[] RestartErrorKeys = [GorynychProtocol.MetaRestarting, GorynychProtocol.MetaRestart];
 
+    readonly string[] returningSlots = conductor.ReturningNativeSlots(adapter.Name);
     readonly SemaphoreSlim startGate = new(1, 1);
     readonly Lock linksGate = new();
     readonly List<HostLink> links = [];                                                          // under linksGate
@@ -940,7 +941,11 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         if (record.HostSlot is { } slot) slots.Add(slot);
         // An abrupt stop may leave no catalog slot. Wait for the isolated
         // host before taking TurnGate, which it needs to adopt a running turn.
-        if (conductor.NativeRuntime && !PerSession) slots.Add(GeneralSlot);
+        if (conductor.NativeRuntime && !PerSession)
+        {
+            slots.Add(GeneralSlot);
+            slots.UnionWith(returningSlots);
+        }
         foreach (var s in slots)
         {
             Task<HostLink> arrival;
@@ -959,7 +964,10 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             }
             ct.ThrowIfCancellationRequested();
             if (!arrival.IsCompleted && hosts.IsAlive(Name, s))
+            {
                 ServiceLog.Warn($"{Name} {record.SessionId}: the host from before ({SlotName(s)}) runs but did not come back within {AttachTimeout.TotalSeconds:0} s");
+                if (conductor.NativeCatalog) throw Conductor.NativeHistoryUnavailable();
+            }
         }
         if (record.HostOf is not null && !IsLive(record.SessionId) && !HostIsAround(record))
             await conductor.SettleGoneAsync(this, record);
