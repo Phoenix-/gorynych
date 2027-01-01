@@ -366,8 +366,12 @@ public sealed partial class ClientV2FaceTests
                     "session/prompt", Keyed(Session, "no-owner", input), ct));
             }
             await WaitForTimer();
-            await Advance(delay);
-            Assert.IsFalse(lab.Host.IsLive(Session), "The next full interval must still unload.");
+            // The clock can expose Task.Delay before StartIdle attaches its continuation.
+            // Keep time fixed at the deadline until the close becomes observable.
+            clock.Advance(delay);
+            await LinkHarness.Until(() => !lab.Host.IsLive(Session),
+                $"unload at the next full interval (turn {turn})").WaitAsync(ct);
+            await lab.Service.CleanupsIdleAsync().WaitAsync(ct);
             Assert.HasCount(turn, lab.Calls);
             Assert.HasCount(turn, controls);
             Assert.Contains("session/close", controls.Last());
