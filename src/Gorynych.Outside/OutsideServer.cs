@@ -214,7 +214,15 @@ internal sealed class OutsideServer(string pipe, string serviceExe, bool inside,
         try
         {
             if (await TryConnectAsync(TimeSpan.FromMilliseconds(300), ct) is { } ready) return ready; // another request started it
-            if (ManagementState.Read(ManagementState.DefaultDirectory()).StoppedAll)
+#if OUTSIDE_TEST_PROBE
+            // The test shim owns a private pipe and a fake service. Do not
+            // consult the user's maintenance marker on that unrelated pipe.
+            var directory = Environment.GetEnvironmentVariable("GORYNYCH_TEST_OUTSIDE_DATA")
+                ?? throw new InvalidOperationException("The Outside probe needs an isolated data directory.");
+#else
+            var directory = ManagementState.DefaultDirectory();
+#endif
+            if (ManagementState.Read(directory).StoppedAll)
                 throw new ServiceUnreachableException("Gorynych was stopped by `Gorynych.Service stop --all`; " +
                     "run `Gorynych.Service start --all` (or `start --agent <name>`) to enable it again");
             if (Environment.TickCount64 - lastStart < (long)StartRetry.TotalMilliseconds)

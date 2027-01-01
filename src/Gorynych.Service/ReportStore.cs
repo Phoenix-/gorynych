@@ -349,7 +349,10 @@ internal sealed partial class ReportStore
     string AllocateId() => sqlite.AllocateId();
 
     internal const string UnstartedSpawnReason = "The spawned session's initial native prompt was not started";
-    internal ReportReceipt Reserve(ReportIdentity identity, string? unstartedError = null)
+    internal ReportReceipt Reserve(ReportIdentity identity, string? unstartedError = null) =>
+        ReserveCore(identity, unstartedError, null);
+
+    ReportReceipt ReserveCore(ReportIdentity identity, string? unstartedError, Func<bool>? tryHoldSource)
     {
         ValidateIdentity(identity);
         if (unstartedError is not null && (identity.Cause != ReportCause.Spawn || Utf8.GetByteCount(unstartedError) > ReportCapture.ErrorBytes))
@@ -388,6 +391,10 @@ internal sealed partial class ReportStore
                     if (File.Exists(path)) reclaimable += new FileInfo(path).Length;
                 removed.Add(oldId); entries.Remove(victim);
             }
+            // Hold the source after the capacity check, before the first
+            // durable change. Recovery of a prior reservation needs no new admission.
+            if (tryHoldSource is not null && !tryHoldSource())
+                throw new InvalidOperationException("No authority for a new report reservation.");
             // Commit eviction before touching its bodies; no new reservation is admitted until
             // physical cleanup succeeds. A retry cleans an interrupted eviction as orphans.
             if (removed.Count > 0)

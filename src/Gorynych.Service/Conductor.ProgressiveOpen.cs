@@ -17,7 +17,7 @@ public sealed partial class Conductor
         var feed = use.Feed;
         var host = HostOf(record);
         var id = record.SessionId;
-        if (!client.TakesNotices || host.Name is not ("claude-acp" or "codex-acp" or "omp") ||
+        if (feed.PendingJournalRepair is not null || !client.TakesNotices || host.Name is not ("claude-acp" or "codex-acp" or "omp") ||
             !record.Listed || record.SwitchedOpenPending || host.IsLive(id) || host.HasUnattachedHost(record) ||
             feed.ReattachedOpenRoute is not null || feed.ReadOnly is not null || feed.AgentTurnRunning ||
             feed.Clients().Length != 0 || !feed.OpenGate.Wait(0)) return null;

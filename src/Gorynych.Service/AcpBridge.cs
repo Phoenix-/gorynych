@@ -21,12 +21,13 @@ namespace Gorynych.Service;
 public static class AcpBridge
 {
     /// <param name="serviceArgs">Arguments for the service if the bridge has to start it.</param>
-    public static async Task<int> RunAsync(string agent, string pipe, IReadOnlyList<string> serviceArgs)
+    public static async Task<int> RunAsync(string agent, string pipe, IReadOnlyList<string> serviceArgs,
+        bool nativePilot = false, bool nativeSessions = false)
     {
         NamedPipeClientStream service;
         try
         {
-            service = await ConnectOrStartAsync(pipe, serviceArgs);
+            service = await ConnectOrStartAsync(pipe, serviceArgs, nativePilot: nativePilot, nativeSessions: nativeSessions);
         }
         catch (Exception e) when (e is InvalidDataException or UsageException)
         {
@@ -53,14 +54,14 @@ public static class AcpBridge
         {
             try
             {
-                var again = await ConnectOrStartAsync(pipe, serviceArgs, ct);
+                var again = await ConnectOrStartAsync(pipe, serviceArgs, ct, nativePilot, nativeSessions);
                 return (again, again);
             }
             catch (Exception e) when (e is InvalidDataException or UsageException)
             {
                 throw new ResumableLink.StartupException(e.Message, CommandLine.UsageExitCode);
             }
-        }, LinkOptions(agent));
+        }, LinkOptions(agent, nativePilot || nativeSessions));
         return await link.RunAsync((service, service));
     }
 
@@ -68,18 +69,70 @@ public static class AcpBridge
     /// The bridge's link: it scopes the client's <c>initialize</c> to its agent, says on stderr what
     /// happens to the connection, and gives up when no service is back within 60 seconds.
     /// </summary>
-    internal static ResumableLinkOptions LinkOptions(string agent) => new()
+    internal static ResumableLinkOptions LinkOptions(string agent, bool nativePilot = false) => new()
     {
+        CountV2ReplayProgress = nativePilot,
+        RetryV2Resume = nativePilot ? static error => error.Code == JsonRpcException.InternalError &&
+            (error.Message == Conductor.NativeHistoryUnavailable().Message ||
+             error.Message == Hosts.NativeHostRead.Unavailable().Message) : null,
+        V2ResumeLossReason = nativePilot
+            ? "Updates stopped. The agent may still be working. In Zed, choose … → Reload Agent to reopen this thread."
+            : null,
         Log = m => Console.Error.WriteLine($"gorynych acp: {m}"),
         InitializeMeta = new JsonObject { [GorynychProtocol.MetaAgent] = agent },
     };
 
     /// <summary>Connects to the service's pipe; when it is missing, starts the service and waits for it.</summary>
-    internal static async Task<NamedPipeClientStream> ConnectOrStartAsync(string pipe, IReadOnlyList<string> serviceArgs, CancellationToken ct = default)
+    internal static async Task<NamedPipeClientStream> ConnectOrStartAsync(string pipe, IReadOnlyList<string> serviceArgs,
+        CancellationToken ct = default, bool nativePilot = false, bool nativeSessions = false)
     {
         if (await ServicePipe.ConnectAsync(pipe, TimeSpan.FromMilliseconds(300), ct) is { } running) return running;
         ct.ThrowIfCancellationRequested();
-        return await StartAndConnectAsync(pipe, serviceArgs);
+        if (!nativePilot && !nativeSessions) return await StartAndConnectAsync(pipe, serviceArgs);
+
+        // A service contender can wait for the instance lock and take it
+        // just after an explicit shutdown. Share the launch itself across
+        // native bridges. Check the pipe again inside the claim in case a
+        // previous launcher has already connected and released it.
+        var directory = DataDirectoryOf(serviceArgs);
+        var deadline = Environment.TickCount64 + 20_000;
+        do
+        {
+            using var launch = nativePilot ? TryClaimPilotLaunch(pipe, directory) : TryClaimNativeLaunch(pipe, directory);
+            var poll = launch is null ? TimeSpan.FromMilliseconds(300) : TimeSpan.Zero;
+            if (await ServicePipe.ConnectAsync(pipe, poll, ct) is { } joined) return joined;
+            ct.ThrowIfCancellationRequested();
+            if (launch is not null) return await StartAndConnectAsync(pipe, serviceArgs, nativePilot);
+        }
+        while (Environment.TickCount64 < deadline);
+        throw new TimeoutException("Another native bridge did not finish starting the service.");
+    }
+
+    internal static IDisposable? TryClaimPilotLaunch(string pipe, string directory)
+    {
+        if (TestIsolation.IsDefaultPipe(pipe) || DataFolder.IsDefaultPath(directory))
+            throw new NotStartedException("A pilot launch requires isolated --pipe and --data.");
+        return TryClaimNativeLaunch(pipe, directory);
+    }
+
+    static IDisposable? TryClaimNativeLaunch(string pipe, string directory)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            // The first handle keeps the name alive across awaits. No
+            // thread owns the mutex. A lost bridge releases its handle.
+            var handle = new Mutex(false, "Gorynych.PilotLaunch." + pipe.ToUpperInvariant(),
+                Hosts.HostNames.MutexOptions, out var first);
+            if (first) return handle;
+            handle.Dispose();
+            return null;
+        }
+        // Unix Native AOT needs a real file lock shared by processes.
+        if (DataFolder.Refusal(directory) is { } refusal) throw new NotStartedException(refusal);
+        Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        DataFolder.Claim(directory);
+        if (DataFolder.Protect(directory) is { Failed: true } protection) throw new IOException(protection.Said);
+        return UnixFileLock.Acquire(directory, "pilot-launch", TimeSpan.Zero);
     }
 
     /// <summary>The elevation hint for a pipe whose ACL refused this process; none for a pipe someone else owns.</summary>
@@ -370,14 +423,21 @@ public static class AcpBridge
     /// Starts the service, as <see cref="ServiceLaunch.Decide"/> says, and waits for its pipe: with
     /// the logon task when there is one, else as a detached process, but never from an ssh login.
     /// </summary>
-    static async Task<NamedPipeClientStream> StartAndConnectAsync(string pipe, IReadOnlyList<string> serviceArgs)
+    static async Task<NamedPipeClientStream> StartAndConnectAsync(string pipe, IReadOnlyList<string> serviceArgs,
+        bool nativePilot = false)
     {
         const int wait = 20;
         // A management stop-all is explicit: a bridge or a client must not undo it by starting a service.
         var dataDirectory = DataDirectoryOf(serviceArgs);
         if (ManagementState.Read(dataDirectory).StoppedAll)
-            throw new NotStartedException("Gorynych was stopped by `Gorynych.Service stop --all`. " +
-                "Run `Gorynych.Service start --all` (or `start --agent <name>`) to enable it again.");
+        {
+            // A pilot never saves its launch arguments. Starting a service
+            // from remembered options would lose the selected profile.
+            var hint = nativePilot
+                ? "Run `Gorynych.Service start --agent <name> --pipe <pilot-pipe> --data <pilot-directory>` and relaunch the pilot."
+                : "Run `Gorynych.Service start --all` (or `start --agent <name>`) to enable it again.";
+            throw new NotStartedException("Gorynych was stopped by `Gorynych.Service stop --all`. " + hint);
+        }
         var exe = Environment.ProcessPath ?? throw new InvalidOperationException("no process path");
         List<string> args = ["--pipe", pipe, .. serviceArgs];
         ServiceLaunch.Way way;

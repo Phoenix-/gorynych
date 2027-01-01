@@ -34,6 +34,8 @@ internal sealed class CommandLine
         new("--no-peer-turn-replies", OptionKind.Flag, true, true, "Disable peer turn results"),
         new("--journal-shadow", OptionKind.Flag, true, false, "Write a v1 primary journal and a v2 diagnostic copy"),
         new("--acp-v2", OptionKind.Flag, true, false, "Enable ACP v2"),
+        new("--native-sessions", OptionKind.Flag, true, true, "Serve the native Codex and Claude ACP v2 catalogs"),
+        new("--native-peer-roots", OptionKind.Value, true, false, "Restrict native peer tools to comma-separated adapter/session IDs"),
         new("--upstream-acp-v2", OptionKind.OptionalList, true, true, "Enable ACP v2 for upstream adapters"),
         new("--console", OptionKind.Flag, false, true, "Also log to console"),
         new("--adapter", OptionKind.Value, false, true, "Adapter to host"),
@@ -101,6 +103,25 @@ internal sealed class CommandLine
             case "--ahp":
                 option = new Option<AhpSetting>(name) { CustomParser = r => { var value = Required(r); if (value is not ("on" or "off") && !(int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var port) && port is > 0 and < 65536)) { r.AddError($"Invalid AHP setting: '{value}'"); return default; } return AhpSetting.Parse(value); } };
                 break;
+            case "--native-peer-roots":
+                option = new Option<string[]>(name)
+                {
+                    Arity = ArgumentArity.ExactlyOne,
+                    CustomParser = r =>
+                    {
+                        var roots = Required(r).Split(',', StringSplitOptions.TrimEntries);
+                        foreach (var address in roots)
+                        {
+                            var slash = address.IndexOf('/');
+                            if (slash < 1 || !UpstreamNames.Contains(address[..slash]) ||
+                                address[(slash + 1)..] is not { Length: > 0 and <= 512 } root ||
+                                root.Trim() != root || root.Any(char.IsControl) || root == "*")
+                                r.AddError("Expected adapter/sessionId for each native peer root.");
+                        }
+                        return roots;
+                    },
+                };
+                break;
             case "--agents":
             case "--upstream-acp-v2":
                 option = new Option<string[]>(name) { Arity = name == "--upstream-acp-v2" ? ArgumentArity.ZeroOrOne : ArgumentArity.ExactlyOne,
@@ -112,6 +133,9 @@ internal sealed class CommandLine
                 choice.AcceptOnlyFromAmong(accepted); option = choice;
                 break;
             case "--env":
+            case "--native-test-root":
+            case "--native-test-write-root":
+            case "--native-test-peer-pin":
                 option = new Option<string[]>(name) { Arity = ArgumentArity.OneOrMore, AllowMultipleArgumentsPerToken = false, CustomParser = r => r.Tokens.Select(t => t.Value).ToArray() };
                 break;
             default:
@@ -119,9 +143,14 @@ internal sealed class CommandLine
                 break;
         }
         option.Description = description;
+        if (name.StartsWith("--native-test-", StringComparison.Ordinal)) option.Hidden = true;
         option.Validators.Add(r =>
         {
-            if (name != "--env" && r.IdentifierTokenCount > 1) r.AddError($"{name} may be specified once");
+            bool selector = name is "--native-test-root" or "--native-test-write-root" or "--native-test-peer-pin";
+            if (!selector && name != "--env" && r.IdentifierTokenCount > 1)
+                r.AddError($"{name} may be specified once");
+            if (selector && r.Tokens.Count != r.IdentifierTokenCount)
+                r.AddError(name == "--native-test-peer-pin" ? $"Each {name} requires one pin." : $"Each {name} requires one session ID.");
             if (r.Tokens.Any(t => t.Value.Length == 0 || t.Value.StartsWith("--", StringComparison.Ordinal))) r.AddError($"{name} requires a value");
         });
         return option;
@@ -178,7 +207,10 @@ internal sealed class CommandLine
             registry.Add(command, symbols);
         }
         var serviceFlags = ServiceFlags.Concat(["--console"]).ToArray();
-        Declare(root, ServiceValues, serviceFlags);
+        // Isolated process fixtures only. Keep these out of settings, saved options and tasks.
+        var launchValues = ServiceValues.Concat(["--native-test-mode", "--native-test-root", "--native-test-write-root"]);
+        var directValues = launchValues.Append("--native-test-peer-pin");
+        Declare(root, directValues, serviceFlags);
         Command Add(Command parent, string name, IEnumerable<string> values, IEnumerable<string> flags, bool positional = false)
         {
             var command = new Command(name) { Description = name switch { "serve" => "Run the service", "acp" => "Run the ACP bridge", "peer" => "Connect or manage machine peers", "status" => "Show service status", "doctor" => "Diagnose the installation", "setup" => "Configure the installation", "host" => "Run an adapter host", _ => name + " service resources" } };
@@ -186,8 +218,8 @@ internal sealed class CommandLine
             Declare(command, values, flags, positional);
             return command;
         }
-        Add(root, "serve", ServiceValues, serviceFlags);
-        Add(root, "acp", ServiceValues.Append("--agent"), ServiceFlags);
+        Add(root, "serve", directValues, serviceFlags);
+        Add(root, "acp", launchValues.Append("--agent"), ServiceFlags);
         var peer = Add(root, "peer", ServiceValues, ServiceFlags);
         Add(peer, "add", ["--data", "--env"], [], true);
         Add(peer, "remove", ["--data"], [], true);
@@ -200,7 +232,7 @@ internal sealed class CommandLine
         Add(root, "start", ["--pipe", "--data", "--agent"], ["--all"]);
         Add(root, "update", ["--pipe", "--data", "--install"], ["--dry-run"], true);
         Add(root, "restart", ["--pipe", "--timeout"], ["--no-wait", "--force"]);
-        Add(root, "host", Definitions.Where(d => d.Host && d.Kind == OptionKind.Value).Select(d => d.Name), Definitions.Where(d => d.Host && d.Kind != OptionKind.Value).Select(d => d.Name));
+        Add(root, "host", Definitions.Where(d => d.Host && d.Kind == OptionKind.Value).Select(d => d.Name), Definitions.Where(d => d.Host && d.Kind != OptionKind.Value).Select(d => d.Name).Append("--native-test-ingress"));
         Add(root, "peers", ["--pipe", "--token", "--channel-url", "--agents"], ["--peer-turn-replies"]);
         var ahp = Add(root, "ahp", [], []);
         Add(ahp, "address", ["--pipe"], []);

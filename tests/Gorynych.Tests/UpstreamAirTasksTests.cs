@@ -135,7 +135,17 @@ public sealed class UpstreamAirTasksTests
         await service.CancelSessionAsync(Session, new JsonObject { ["sessionId"] = Session });
         await LinkHarness.Until(() => !service.Feed(Session).AgentTurnRunning, "turn ended", 15000).WaitAsync(TimeSpan.FromSeconds(17));
         await Send(adapter.Current!, State("autonomous-turn-test", "stopped"));
-        await Task.Delay(200);
+        // AgentTurnRunning clears before publication. Wait for a later update
+        // on the same host pipe so the duplicate stop has also passed.
+        const string barrier = "after duplicate stop";
+        await Send(adapter.Current!, new JsonObject
+        {
+            ["sessionUpdate"] = "agent_message_chunk",
+            ["content"] = new JsonObject { ["type"] = "text", ["text"] = barrier },
+        });
+        await LinkHarness.Until(() => service.Feed(Session).Journal.ReadAll().OfType<JsonObject>().Any(u =>
+            (string?)u["sessionUpdate"] == "agent_message_chunk" && (string?)u["content"]?["text"] == barrier),
+            "host advanced past the duplicate stop");
         var ends = service.Feed(Session).Journal.ReadAll().OfType<JsonObject>().Where(u =>
             (string?)u["_meta"]?[GorynychProtocol.MetaAgentTurn] == "ended").ToArray();
         Assert.AreEqual(1, ends.Length);

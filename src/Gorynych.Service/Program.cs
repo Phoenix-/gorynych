@@ -41,7 +41,9 @@ catch (UsageException e)
     Console.Error.Write(e.Help ?? CommandLine.Usage);
     return CommandLine.UsageExitCode;
 }
-if (testIsolation && !TestIsolation.Allows(line))
+if ((testIsolation || line.Flag("--native-test-mode") || line.Flag("--native-test-root") || line.Flag("--native-test-write-root") ||
+    line.Flag("--native-test-peer-pin") || line.Flag("--native-test-ingress")) &&
+    !TestIsolation.Allows(line))
 {
     Console.Error.WriteLine("Gorynych test isolation requires an explicit non-default --pipe and --data where supported.");
     return 2;
@@ -83,7 +85,29 @@ switch (line.Command)
     // The stdio entry point for external ACP clients (Zed); starts the service when needed.
     case "acp":
         var bridgeOptions = ServiceSettings.FromCommandLine(line);
-        return await AcpBridge.RunAsync(line.Value("--agent")!, bridgeOptions.Pipe ?? GorynychProtocol.DefaultPipeName, bridgeOptions.Arguments("--pipe"));
+        var launch = bridgeOptions.Arguments("--pipe");
+        NativeProcessExperiment? bridgeExperiment;
+        var nativeBridge = bridgeOptions.NativeSessions;
+        try
+        {
+            bridgeExperiment = NativeProcessExperiment.Read(line, bridgeOptions);
+            bridgeExperiment?.ForwardToService(launch);
+            // The regular editor command has only --agent. Detect the
+            // installed profile for startup arbitration and long replays.
+            // A damaged file must not block a connection to a live service.
+            if (bridgeExperiment is null && !nativeBridge)
+            {
+                try { nativeBridge = ServiceSettings.Load(DataDirectory(bridgeOptions), line).NativeSessions; }
+                catch (InvalidDataException) { } // the actual starter validates before launching
+            }
+        }
+        catch (UsageException e)
+        {
+            Console.Error.WriteLine($"gorynych acp: {e.Message}");
+            return CommandLine.UsageExitCode;
+        }
+        return await AcpBridge.RunAsync(line.Value("--agent")!, bridgeOptions.Pipe ?? GorynychProtocol.DefaultPipeName,
+            launch, nativePilot: bridgeExperiment?.Discovery?.Pilot == true, nativeSessions: nativeBridge);
     // The Windows logon task that starts the service in this user's session (docs/external-clients.md).
     case "task":
         return TaskCommand(line);
@@ -143,6 +167,37 @@ catch (Exception e) when (e is InvalidDataException or UsageException)
     Console.Error.WriteLine($"gorynych: {e.Message}");
     return CommandLine.UsageExitCode;
 }
+// Report an invalid test selection on stderr only. Creating logs before
+// claiming an empty directory would make the next launch refuse it.
+NativeProcessExperiment? experiment;
+NativePeerAddress[]? nativePeerRoots = null;
+try
+{
+    experiment = NativeProcessExperiment.Read(line, options);
+    if (options.NativePeerRoots is { } selected)
+    {
+        nativePeerRoots = selected.Select(entry =>
+        {
+            var slash = entry.IndexOf('/');
+            return new NativePeerAddress(entry[..slash], entry[(slash + 1)..]);
+        }).ToArray();
+        if (!options.NativeSessions || nativePeerRoots.Length == 0 ||
+            nativePeerRoots.Distinct().Count() != nativePeerRoots.Length ||
+            nativePeerRoots.Any(address => !NativeRootFlags.Valid(address) || options.Agents?.Contains(address.Agent) != true))
+            throw new UsageException("Select distinct native peer roots of offered adapters with --native-sessions.");
+    }
+    if (options.NativeSessions && (experiment is not null || !options.RunHosts || !options.AcpV2 ||
+        options.JournalShadow || options.Ahp.Port is not null || options.Agents is not { Length: > 0 } offered ||
+        offered.Any(a => a is not ("codex-acp" or "claude-acp") || !options.UpstreamAcpV2.Contains(a))))
+        throw new UsageException("Native sessions require explicit hosted codex-acp and/or claude-acp agents with upstream ACP v2, no experiments, AHP or journal shadow.");
+}
+catch (UsageException e)
+{
+    Console.Error.WriteLine($"gorynych: {e.Message}");
+    return CommandLine.UsageExitCode;
+}
+if (experiment is not null) options = options with { NativeIngressAdapterForTests = experiment.Adapter };
+var nativeRuntime = experiment is not null || options.NativeSessions;
 Directory.CreateDirectory(dataDirectory);
 DataFolder.Claim(dataDirectory);
 ServiceLog.Init(Path.Combine(dataDirectory, "logs"), console: options.Console);
@@ -160,7 +215,7 @@ SessionDefaults sessionDefaults;
 try
 {
     sessionDefaults = SessionDefaults.Load(dataDirectory);
-    _ = PeerConfiguration.Read(PeerConfiguration.PathIn(dataDirectory));
+    if (!nativeRuntime) _ = PeerConfiguration.Read(PeerConfiguration.PathIn(dataDirectory));
 }
 catch (Exception e) when (e is InvalidDataException or FormatException or IOException or UnauthorizedAccessException)
 {
@@ -237,36 +292,43 @@ if (!OperatingSystem.IsWindows())
 }
 
 var adapters = Adapters(options, dataDirectory);
+if (experiment is not null) adapters.RemoveAll(a => a.Name != experiment.Adapter);
+if (options.NativeSessions) adapters.RemoveAll(a => !options.Agents!.Contains(a.Name));
 foreach (var identity in adapters.OfType<IGenerationIdentity>()) { identity.RefreshGenerationIdentity(); identity.RefreshGenerationIdentity(); }
-SessionStore sessions;
-ReportStore reports;
-MailboxStore mailbox;
-UiMetadataStore uiMetadata;
-try
+// A native-only process has no custody of service deliveries. Do not
+// import their stores or consume the previous owner's clean marker.
+SessionStore? sessions = null;
+ReportStore? reports = null;
+MailboxStore? mailbox = null;
+UiMetadataStore? uiMetadata = null;
+if (!nativeRuntime)
 {
-    var previousClean = SessionStorage.HasCleanMarker(dataDirectory);
-    IReadOnlyList<SessionRecord>? migrationSessions = null;
-    IReadOnlyList<SessionRecord> ReadMigrationSessions() => migrationSessions ??= SessionStorage.ReadForMigration(dataDirectory);
-    bool HostIsAlive(string adapter, string slot) => Gorynych.Service.Hosts.HostNames.IsHeldForMigration(pipeName, adapter, slot, dataDirectory);
-    string? CurrentSlot(string adapter) => Generation(options, adapter, serviceBuild, adapters)?.Key;
+    try
+    {
+        var previousClean = SessionStorage.HasCleanMarker(dataDirectory);
+        IReadOnlyList<SessionRecord>? migrationSessions = null;
+        IReadOnlyList<SessionRecord> ReadMigrationSessions() => migrationSessions ??= SessionStorage.ReadForMigration(dataDirectory);
+        bool HostIsAlive(string adapter, string slot) => Gorynych.Service.Hosts.HostNames.IsHeldForMigration(pipeName, adapter, slot, dataDirectory);
+        string? CurrentSlot(string adapter) => Generation(options, adapter, serviceBuild, adapters)?.Key;
 
-    // Check the host gate for this data folder and acquire report producer leases before any domain writes.
-    reports = ReportStorage.Open(dataDirectory, ReadMigrationSessions, CommandLine.AdapterNames, HostIsAlive, CurrentSlot, previousClean);
-    sessions = SessionStorage.Import(dataDirectory);
-    mailbox = MailboxStorage.Open(dataDirectory);
-    uiMetadata = UiMetadataStorage.Open(dataDirectory);
-    SessionStorage.ConsumeCleanMarker(dataDirectory);
-}
-catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException or
-    Microsoft.Data.Sqlite.SqliteException or InvalidOperationException or ArgumentException or FormatException)
-{
-    ServiceLog.Error($"service storage: {error.Message}");
-    Console.Error.WriteLine($"gorynych: {error.Message}");
-    return 2;
+        // Check the host gate for this data folder and acquire report producer leases before any domain writes.
+        reports = ReportStorage.Open(dataDirectory, ReadMigrationSessions, CommandLine.AdapterNames, HostIsAlive, CurrentSlot, previousClean);
+        sessions = SessionStorage.Import(dataDirectory);
+        mailbox = MailboxStorage.Open(dataDirectory);
+        uiMetadata = UiMetadataStorage.Open(dataDirectory);
+        SessionStorage.ConsumeCleanMarker(dataDirectory);
+    }
+    catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException or
+        Microsoft.Data.Sqlite.SqliteException or InvalidOperationException or ArgumentException or FormatException)
+    {
+        ServiceLog.Error($"service storage: {error.Message}");
+        Console.Error.WriteLine($"gorynych: {error.Message}");
+        return 2;
+    }
 }
 
 // Only the owner may record its arguments; a losing competing start must not replace them.
-RememberedServiceOptions.Write(dataDirectory, options.PersistentServiceArguments());
+if (experiment is null) RememberedServiceOptions.Write(dataDirectory, options.PersistentServiceArguments());
 
 var state = LoadState(Path.Combine(dataDirectory, "service.json"));
 ServiceLog.Info($"service {state.ServiceId} starting, pid {Environment.ProcessId}, pipe {pipeName}, data {dataDirectory}, build {serviceBuild} (read in {buildTook.TotalMilliseconds:0} ms)");
@@ -288,24 +350,66 @@ if (hosted)
     ServiceLog.Info($"service: the adapters run in hosts, which a restart leaves running (pipe {Gorynych.Service.Hosts.HostNames.Pipe(pipeName)})");
 }
 
+NativeArchiveOverlay? nativeArchive = null;
+if (options.NativeSessions)
+{
+    try { nativeArchive = new NativeArchiveOverlay(Path.Combine(dataDirectory, "native-archive")); }
+    catch (Exception e) when (e is not OutOfMemoryException)
+    {
+        // Keep existing sessions available but do not publish a misleading
+        // directory without its flags to editors that reconcile archives.
+        ServiceLog.Warn($"Native archive unavailable ({e.GetType().Name}). Listing is disabled.");
+    }
+}
+
+// The coordinator owns its own storage and pipe. An unavailable mailbox
+// must not prevent the use of either native adapter.
+INativeCoordinator? StartNativePeers()
+{
+    if (!options.NativeSessions || options.NoPeers || nativeArchive is null) return null;
+    try
+    {
+        var path = Path.Combine(dataDirectory, "Gorynych-native-coordination");
+        return NativeCoordinator.Start(new(Environment.ProcessPath!, path, nativePeerRoots), nativeArchive);
+    }
+    catch (Exception e) when (e is not OutOfMemoryException)
+    {
+        ServiceLog.Warn($"Native coordination unavailable ({e.GetType().Name}). Session transport remains available.");
+        return null;
+    }
+}
+
+await using var nativePeers = StartNativePeers();
 await using var conductor = new Conductor(new ConductorOptions
 {
     ServiceSettings = settingsSnapshot,
     DataDirectory = dataDirectory,
-    SessionStoreFactory = () => sessions,
-    MailboxStoreFactory = () => mailbox,
-    UiMetadataStoreFactory = () => uiMetadata,
-    ReportStoreFactory = () => reports,
-    SessionCleanExit = () => SessionStorage.WriteCleanMarker(dataDirectory),
+    SessionStoreFactory = sessions is null ? null : () => sessions,
+    MailboxStoreFactory = mailbox is null ? null : () => mailbox,
+    UiMetadataStoreFactory = uiMetadata is null ? null : () => uiMetadata,
+    ReportStoreFactory = reports is null ? null : () => reports,
+    SessionCleanExit = !nativeRuntime ? () => SessionStorage.WriteCleanMarker(dataDirectory) : null,
     ServiceId = state.ServiceId,
-    DefaultAgent = options.DefaultAgent,
+    DefaultAgent = experiment?.Adapter ?? options.DefaultAgent,
+    NativeRuntime = nativeRuntime,
+    NativeArchive = nativeArchive,
+    NativePeers = nativePeers,
+    NativePeersRequested = options.NativeSessions && !options.NoPeers,
+    NativeHistoryRootForTests = experiment?.Root,
+    NativeSelection = options.NativeSessions
+        ? NativeDiscovery.Catalog(options.DefaultAgent ?? options.Agents![0]) : experiment?.Discovery,
+    FollowNativeHistory = nativeRuntime,
+    ReplayNativeWork = nativeRuntime,
+    NativeNewAdapterForTests = experiment is { Root: null, Discovery: null or { Pilot: true } } ? experiment.Adapter : null,
+    NativePromptKeysForTests = experiment is { Root: null, Keys: true },
+    NativeContinueAdapterForTests = experiment is { Continue: true } ? experiment.Adapter : null,
     OfferedAgents = options.Agents,
     PeerTurnReplies = options.PeerTurnReplies,
     JournalShadow = options.JournalShadow,
     AcpV2 = options.AcpV2,
     SessionDefaults = sessionDefaults,
     UnloadAfter = options.UnloadAfter ?? ConductorOptions.DefaultUnloadAfter,
-    PeerServerCommand = options.NoPeers ? null : options.PeerTurnReplies
+    PeerServerCommand = nativeRuntime || options.NoPeers ? null : options.PeerTurnReplies
         ? [Environment.ProcessPath!, "peers", "--pipe", pipeName, "--peer-turn-replies"] : [Environment.ProcessPath!, "peers", "--pipe", pipeName],
     Hosts = hosts,
     HostToken = hostToken,
@@ -321,7 +425,7 @@ await using var ahp = await AhpFaceStart(options, dataDirectory, conductor);
 
 // Drafts a client left behind in an earlier run (Zed quits without closing them), once the bridges
 // that come back after a restart had the time to resume theirs.
-_ = Task.Run(() => conductor.SweepDraftsAsync(ConductorOptions.DefaultComeBackGrace));
+if (!nativeRuntime) _ = Task.Run(() => conductor.SweepDraftsAsync(ConductorOptions.DefaultComeBackGrace));
 
 using var stop = CancellationTokenSource.CreateLinkedTokenSource(conductor.ShutdownRequested);
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; Stop(stop); };
@@ -390,8 +494,8 @@ static List<IAgentAdapter> Adapters(ServiceOptions options, string dataDirectory
     }),
     new KimiAdapter(new KimiAdapterOptions { Log = ServiceLog.Info }),
     new CodexAdapter(new CodexAdapterOptions { Log = ServiceLog.Info, ClientVersion = AgentHost.Version, AutoTitle = true, HostedIdleEvidence = hosted, HostedPeerTerminal = hosted && options.PeerTurnReplies }),
-    UpstreamAcpAdapter(options, dataDirectory, "claude-acp"),
-    UpstreamAcpAdapter(options, dataDirectory, "codex-acp"),
+    UpstreamAcpAdapter(options, dataDirectory, "claude-acp", hosted),
+    UpstreamAcpAdapter(options, dataDirectory, "codex-acp", hosted),
     new OmpAdapter(new OmpAdapterOptions { DataDirectory = Path.Combine(dataDirectory, "omp"), Executable = options.OmpExecutable, Instructions = options.NoPeers ? null : PeersServer.SystemPrompt, Log = ServiceLog.Info }),
     new DshAdapter(new DshAdapterOptions
     {
@@ -401,11 +505,16 @@ static List<IAgentAdapter> Adapters(ServiceOptions options, string dataDirectory
     }),
 ];
 
-static IAgentAdapter UpstreamAcpAdapter(ServiceOptions options, string dataDirectory, string name)
+static IAgentAdapter UpstreamAcpAdapter(ServiceOptions options, string dataDirectory, string name, bool hosted)
 {
     var adapter = new UpstreamAdapter(name, options.UpstreamExecutable(name),
         Path.Combine(dataDirectory, name), ServiceLog.Info, AdapterBundle.Current);
-    return new UpstreamV2Adapter(adapter, preferV2: options.UpstreamAcpV2.Contains(name));
+    return new UpstreamV2Adapter(adapter, preferV2: options.UpstreamAcpV2.Contains(name))
+    {
+        // Only the child host owns this connection and its retained window.
+        Ingress = hosted && (options.NativeSessions || options.NativeIngressAdapterForTests == name)
+            ? new NativeIngress(NativeIngress.FollowMaxRows, NativeIngress.FollowMaxBytes, options.NativeSessions) : null,
+    };
 }
 
 static Gorynych.Service.Hosts.HostGeneration? Generation(ServiceOptions options, string adapter, string build, IEnumerable<IAgentAdapter> adapters)
@@ -425,6 +534,21 @@ static async Task<int> HostCommand(CommandLine line)
 {
     var options = ServiceSettings.FromCommandLine(line);
     var adapterName = line.Value("--adapter")!;
+    if (options.NativeSessions && (line.Flag("--native-test-ingress") ||
+        adapterName is not ("claude-acp" or "codex-acp") || !options.UpstreamAcpV2.Contains(adapterName)))
+    {
+        Console.Error.WriteLine("Native sessions require an upstream ACP v2 host.");
+        return CommandLine.UsageExitCode;
+    }
+    if (line.Flag("--native-test-ingress"))
+    {
+        if (adapterName is not ("claude-acp" or "codex-acp") || !options.UpstreamAcpV2.Contains(adapterName))
+        {
+            Console.Error.WriteLine("Native test ingress requires a hosted upstream ACP v2 adapter.");
+            return CommandLine.UsageExitCode;
+        }
+        options = options with { NativeIngressAdapterForTests = adapterName };
+    }
     var pipe = options.Pipe ?? GorynychProtocol.DefaultPipeName;
     var data = DataDirectory(options);
     var slot = line.Value("--slot") ?? "";
@@ -467,6 +591,15 @@ static async Task<int> HostCommand(CommandLine line)
         ServiceLog.Info($"host {adapterName}: another host runs this adapter for {pipe}; exiting");
         return 3;
     }
+    if (OperatingSystem.IsWindows() && options.NativeSessions)
+    {
+        try { Gorynych.Service.Hosts.HostNames.RememberNativeSlot(data, adapterName, slot); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            ServiceLog.Error($"host {adapterName}: cannot record its slot before launch: {e.Message}");
+            return 2;
+        }
+    }
     string? token = null;
     for (var i = 0; i < 100 && (token = Gorynych.Service.Hosts.HostNames.ReadToken(data)) is null; i++) await Task.Delay(100);
     if (token is null)
@@ -475,7 +608,10 @@ static async Task<int> HostCommand(CommandLine line)
         return 1;
     }
     var database = Path.Combine(data, "gorynych.db");
-    if (!SqliteSessionBackend.HasImportMarker(database) || !DomainImport.HasMarker(database, "reports"))
+    // Only the ordinary host is a report producer. The private ingress
+    // host starts without a database and gets neither producer callback.
+    var nativeOnly = options.NativeSessions || options.NativeIngressAdapterForTests == adapterName;
+    if (!nativeOnly && (!SqliteSessionBackend.HasImportMarker(database) || !DomainImport.HasMarker(database, "reports")))
     {
         ServiceLog.Error($"host {adapterName}: storage migration is incomplete. Start the service before adapter hosts");
         return 2;
@@ -497,9 +633,10 @@ static async Task<int> HostCommand(CommandLine line)
         return (stream, stream);
     }, new Gorynych.Service.Hosts.AdapterHostOptions { Adapter = adapterName, Token = token, Slot = slot, Generation = generation, Log = ServiceLog.Info,
         Shadow = (adapter as UpstreamV2Adapter)?.Shadow,
-        ReportStore = ReportStore.ForDataDirectory(data),
-        NativeReportSession = id => SessionStorage.ReadForHost(data, id),
-        PeerTerminal = options.PeerTurnReplies,
+        Ingress = (adapter as UpstreamV2Adapter)?.Ingress,
+        ReportStore = nativeOnly ? null : ReportStore.ForDataDirectory(data),
+        NativeReportSession = nativeOnly ? null : id => SessionStorage.ReadForHost(data, id),
+        PeerTerminal = !nativeOnly && options.PeerTurnReplies,
         });
     ServiceLog.Info($"host {adapterName} {host.HostId} starting, pid {Environment.ProcessId}, pipe {pipe}, data {data}, slot {(slot.Length == 0 ? "(none)" : slot)}, " +
         $"build {build} (read in {buildTook.TotalMilliseconds:0} ms)");

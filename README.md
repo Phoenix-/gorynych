@@ -114,6 +114,8 @@ glad to help.
   each agent.
 - [Messaging](docs/messaging.md): how sessions talk to each other.
 - [External clients](docs/external-clients.md): Zed, another machine, agents outside Gorynych.
+- [Native sessions](docs/native-sessions.md) covers the opt-in local ACP v2 mode for
+  Codex and Claude, including adapter history and optional peer messaging.
 - [Design](docs/design.md): the architecture, its decisions and the probes behind them.
 - [Similar solutions](docs/similar-solutions.md): T3 Code, herder, Orca, herdr and others, and
   why Gorynych differs.

@@ -18,6 +18,7 @@
     <Project Path="tools/Gorynych.AdoptClaude/Gorynych.AdoptClaude.csproj" />
     <Project Path="tools/Gorynych.AcpGen/Gorynych.AcpGen.csproj" />
     <Project Path="tools/Gorynych.CodexGen/Gorynych.CodexGen.csproj" />
+    <Project Path="tools/Gorynych.PilotPair/Gorynych.PilotPair.csproj" />
     <Project Path="tools/Gorynych.TestClient/Gorynych.TestClient.csproj" />
   </Folder>
 </Solution>

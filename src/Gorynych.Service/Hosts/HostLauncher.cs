@@ -124,6 +124,34 @@ public static class HostNames
 
     public static NamedWaitHandleOptions MutexOptions => new() { CurrentUserOnly = true, CurrentSessionOnly = false };
 
+    // The catalog is in memory. An editor can reconnect before an older
+    // generation reports its roots. Unix already leaves these empty lock
+    // files behind. On Windows record the same names to discover which
+    // mutexes to check. A name alone never proves liveness or ownership.
+    internal static void RememberNativeSlot(string dataDirectory, string adapter, string slot)
+    {
+        if (slot.Length == 0) return; // the original adapter-wide slot is always checked
+        if (slot.Length != 12 || !slot.All(Uri.IsHexDigit)) throw new IOException("Invalid native host slot");
+        var path = UnixFileLock.LockPath(dataDirectory, UnixFileLock.HostKey(adapter, slot));
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        try { using var marker = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read); }
+        catch (IOException) when (File.Exists(path)) { } // persistent, including after this host exits
+    }
+
+    internal static IEnumerable<string> NativeSlots(string dataDirectory, string adapter)
+    {
+        var prefix = UnixFileLock.HostKey(adapter, "") + "-";
+        var directory = Path.GetDirectoryName(UnixFileLock.LockPath(dataDirectory, prefix))!;
+        if (!Directory.Exists(directory)) yield break;
+        foreach (var path in Directory.EnumerateFiles(directory, prefix + "*.lock"))
+        {
+            var key = Path.GetFileNameWithoutExtension(path);
+            if (!key.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            var slot = key[prefix.Length..];
+            if (slot.Length == 12 && slot.All(Uri.IsHexDigit)) yield return slot;
+        }
+    }
+
     /// <summary>Whether a host of the adapter holds its mutex: it runs.</summary>
     public static bool IsHeld(string servicePipe, string adapter, string slot, string dataDirectory) =>
         IsHeldCore(servicePipe, adapter, slot, dataDirectory, strict: false);

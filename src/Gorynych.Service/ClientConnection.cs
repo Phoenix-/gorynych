@@ -16,6 +16,7 @@ internal sealed class ClientConnection
     public ClientConnection(Conductor conductor, JsonRpcConnection rpc)
     {
         this.conductor = conductor;
+        if (conductor.NativeRuntime) nativeOpenings = new(StringComparer.Ordinal);
         Rpc = rpc;
         rpc.RequestHandler = HandleAsync;
         rpc.NotificationHandler = OnNotificationAsync;
@@ -91,13 +92,17 @@ internal sealed class ClientConnection
             (tool?["content"] as JsonArray)?.OfType<JsonObject>()
                 .Where(item => UpdateMetadata.Text(item["type"]) == "terminal")
                 .Select(item => UpdateMetadata.Text(item["terminalId"])).FirstOrDefault();
-        var approval = foregroundCandidate && nativeRoot is null ? await feed.BeginV2ApprovalAsync(toolId, terminalId) : null;
+        var approval = foregroundCandidate && nativeRoot is null && !feed.NativeHistoryOnly
+            ? await feed.BeginV2ApprovalAsync(toolId, terminalId) : null;
         try
         {
             ct.ThrowIfCancellationRequested();
             if (!IsV2) return await Rpc.SendRequestAsync(method, parameters, ct);
             if (method == AcpMethods.Client.SessionRequestPermission && parameters is JsonObject permission)
-                V2ClientProjection.Permission(permission, toolId is null ? null : feed.ToolTitle(toolId));
+            {
+                if (conductor.NativeRuntime) V2ClientProjection.CleanMeta(permission);
+                else V2ClientProjection.Permission(permission, toolId is null ? null : feed.ToolTitle(toolId));
+            }
             // A session close withdraws this connection's outstanding permission and form requests.
             var signal = V2RequestLifetime(sessionId);
             using var request = CancellationTokenSource.CreateLinkedTokenSource(ct, signal);
@@ -215,6 +220,44 @@ internal sealed class ClientConnection
         _ => true,
     };
 
+    internal bool NativeSteeringIds { get; private set; }
+    // A peer enrollment uses a dedicated direct connection. Its end also
+    // invalidates that external coordinator's authority over this reader.
+    // null until the first opening, "" on a regular multi-tab connection,
+    // the selected ID on a dedicated one. Coordinate even different roots,
+    // since the normal lifecycle semaphore is per session.
+    string? peerRoot;
+
+    void ChooseNativeReader(string opening)
+    {
+        if (!conductor.NativePilot) return;
+        var prior = Interlocked.CompareExchange(ref peerRoot, opening, null);
+        if (prior is not null && (prior.Length != 0 || opening.Length != 0))
+            throw Conductor.NativeHistoryUnavailable();
+    }
+
+    // Restrict the isolated process to the selected root, even before a
+    // client initializes or when an old catalog survives a service restart.
+    bool NativeRequestAllowed(JsonRpcRequest request) => request.Method switch
+    {
+        V2.AcpMethods.Agent.TerminalCancel or V2.AcpMethods.Agent.ToolCallCancel => IsV2 && conductor.NativeCatalog,
+        GorynychProtocol.MethodStatus or GorynychProtocol.MethodRestart or GorynychProtocol.MethodShutdown => true,
+        GorynychProtocol.MethodStop or GorynychProtocol.MethodStart or GorynychProtocol.MethodDoctorStatus => conductor.NativeCatalog,
+        GorynychProtocol.MethodArchive => IsV2 && conductor.NativeArchiveAvailable,
+        AcpMethods.Agent.SessionSetConfigOption or "session/set_title" => IsV2 && conductor.NativeCatalog,
+        AcpMethods.Agent.SessionList or AcpMethods.Agent.SessionNew => IsV2,
+        AcpMethods.Agent.SessionResume => IsV2 && (conductor.NativeCatalog || conductor.SelectedNativeRoot(RequireSession(request))),
+        AcpMethods.Agent.SessionPrompt or AcpMethods.Agent.SessionClose => IsV2 && NativeAction(RequireSession(request)),
+        GorynychProtocol.MethodSteering => IsV2 && (conductor.NativePilot || NativeSteeringIds) && NativeAction(RequireSession(request)),
+        _ => false,
+    };
+
+    // The creator can send immediately after the response delimiter.
+    // Only that RPC has the pending opening. AfterNativeOpenAsync still
+    // verifies ordering, successful activation and exact reader identity.
+    bool NativeAction(string root) => conductor.SelectedNativeRoot(root) ||
+        conductor.NativePilot && nativeOpenings?.ContainsKey(root) == true;
+
     async Task<JsonNode?> HandleAsync(JsonRpcRequest request, CancellationToken ct)
     {
         if (request.Method == AcpMethods.Agent.Initialize)
@@ -223,6 +266,7 @@ internal sealed class ClientConnection
             {
                 var init = request.ParamsAs<InitializeRequest>();
                 var meta = init.Meta;
+                if (conductor.NativeRuntime && meta?["gorynych/peer"] is not null) throw Conductor.NativeHistoryUnavailable();
                 var chooseV2 = conductor.AcpV2Enabled && init.ProtocolVersion >= Gorynych.Acp.V2.AcpMethods.ProtocolVersion &&
                     meta?["gorynych/peer"] is null;
                 if (chooseV2 && request.Params?["info"] is not JsonObject)
@@ -258,6 +302,9 @@ internal sealed class ClientConnection
                     throw new JsonRpcException(JsonRpcException.InvalidParams, $"No offered agent for '{requestedScope}'. Pass one of: {string.Join(", ", conductor.OfferedAgents)}.");
                 }
                 IsV2 = chooseV2;
+                NativeSteeringIds = IsV2 && (conductor.NativePilot || !IsV2Bridge && conductor.NativeDirectSteering) &&
+                    request.Params?["capabilities"]?["_meta"]?[GorynychProtocol.MetaSteeringMessageId] is JsonValue ids &&
+                    ids.TryGetValue<bool>(out var wantsIds) && wantsIds;
                 var groupCapability = IsV2 ? request.Params?["capabilities"]?["_meta"]?[GorynychProtocol.CapServiceGroups] : Init.ClientCapabilities?.Meta?[GorynychProtocol.CapServiceGroups];
                 ServiceGroups = groupCapability is JsonValue flag && flag.TryGetValue<bool>(out var serviceGroups) && serviceGroups;
                 if (IsV2 && request.Params?["capabilities"]?["elicitation"]?["form"] is JsonObject)
@@ -270,6 +317,16 @@ internal sealed class ClientConnection
             }
             return IsV2 ? InitializeV2() : AcpJson.ToNode(Initialize());
         }
+        // The native catalog exposes no client MCP transports. Reject
+        // unsupported offers before opening a host or resolving the root.
+        if (IsV2 && conductor.NativeCatalog && request.Method is (AcpMethods.Agent.SessionNew or AcpMethods.Agent.SessionResume) &&
+            request.Params is JsonObject setup && setup["mcpServers"] is not (null or JsonArray { Count: 0 }))
+            throw new JsonRpcException(JsonRpcException.InvalidParams, "This agent does not accept client MCP servers.");
+        if (conductor.NativePilot && IsV2 && request.Method == AcpMethods.Agent.SessionResume)
+            await conductor.AwaitPilotHostAsync(RequireSession(request), ct);
+        if (conductor.NativeRuntime && !NativeRequestAllowed(request)) throw Conductor.NativeHistoryUnavailable();
+        if (IsV2 && conductor.NativeCatalog && request.Method is V2.AcpMethods.Agent.TerminalCancel or V2.AcpMethods.Agent.ToolCallCancel)
+            return await conductor.CancelNativeWorkAsync(this, request, ct);
         if (PeerMachine is not null && request.Method == "_gorynych/peer/sessions") return conductor.PeerSessions(request.Params);
         if (PeerMachine is not null && request.Method is "_gorynych/peer/send" or "_gorynych/peer/hold_notice") return await conductor.ReceiveMachineMessageAsync(PeerMachine, request, ct);
         if (PeerMachine is not null && request.Method == GorynychProtocol.MethodStopSession)
@@ -313,7 +370,11 @@ internal sealed class ClientConnection
             case AcpMethods.Agent.SessionPrompt:
                 return await conductor.PromptAsync(this, request, ct);
             case GorynychProtocol.MethodSteering:
-                return await conductor.SteeringAsync(this, request, ct);
+                if (!conductor.NativeRuntime) return await conductor.SteeringAsync(this, request, ct);
+                var target = RequireSession(request);
+                if (!await AfterNativeOpenAsync(target, request.Sequence, ct) || !held.ContainsKey(target) || IsClosingV2(target))
+                    throw AcpSteering.Refused("turnNotSteerable", "This reader has no active native opening.");
+                return await conductor.SteerNativeAsync(this, request, NativeSteeringIds, ct);
             case AcpMethods.Agent.SessionClose:
                 var closing = RequireSession(request);
                 return await conductor.CloseAsync(this, closing, ct);
@@ -375,7 +436,8 @@ internal sealed class ClientConnection
             case GorynychProtocol.MethodSpawn:
                 return await conductor.SpawnAsync(request, ct);
             case GorynychProtocol.MethodArchive:
-                return await conductor.ArchiveAsync(request, ct);
+                return conductor.NativeCatalog ? await conductor.ArchiveNativeAsync(this, request, ct)
+                    : await conductor.ArchiveAsync(request, ct);
             case GorynychProtocol.MethodRead:
                 return await conductor.ReadMethodAsync(request, ct, timing!, TakesSubagents);
             case GorynychProtocol.MethodMcpMessage:
@@ -408,6 +470,15 @@ internal sealed class ClientConnection
             GorynychProtocol.MethodCodexProvisionalIdle or GorynychProtocol.MethodHostCodexProvisionalIdle or
             GorynychProtocol.MethodClaudePromptObservation or GorynychProtocol.MethodHostClaudePromptObservation) return;
         if ((string?)@params?["sessionId"] is not { } sid) return;
+        if (conductor.NativeRuntime)
+        {
+            if (!IsV2 || !NativeAction(sid) || method != AcpMethods.Agent.SessionCancel) return;
+            // Keep the relative order even while activation is pending.
+            // A preceding prompt waiting on the same opening must see this
+            // cancellation before it can race to dispatch.
+            cancelledAt[sid] = Rpc.NotificationSequence;
+            if (!await AfterNativeOpenAsync(sid, Rpc.NotificationSequence, CancellationToken.None)) return;
+        }
         if (conductor.RootOfSubagent(sid) is not null || IsV2 &&
             (!held.ContainsKey(sid) || method != AcpMethods.Agent.SessionCancel)) return;
         if (method == AcpMethods.Agent.SessionCancel)
@@ -417,9 +488,56 @@ internal sealed class ClientConnection
         }
         try
         {
-            await conductor.ForwardNotificationAsync(method, @params, sid, method == AcpMethods.Agent.SessionCancel ? "client" : "service");
+            await conductor.ForwardNotificationAsync(method, @params, sid, method == AcpMethods.Agent.SessionCancel ? "client" : "service", this);
         }
             catch (Exception e) when (e is IOException or JsonRpcException) { ServiceLog.Warn($"{method} for {sid}: {e.Message}"); }
+    }
+
+    // Between the response delimiter and AfterResult the peer can already
+    // use its ID. Keep the latest opening for each explicitly selected root
+    // on this RPC. An unrelated tab cannot grant or revoke another's access.
+    sealed record NativeOpening(JsonRpcRequest.ResultOrder Order)
+    {
+        internal readonly TaskCompletionSource<bool> Active = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, NativeOpening>? nativeOpenings;
+
+    void TrackNativeOpening(JsonRpcRequest request, string session)
+    {
+        if (nativeOpenings is null) return;
+        var open = new NativeOpening(request.ObserveResultOrder());
+        nativeOpenings[session] = open;
+        request.ResponseCompleted += (error, _) =>
+        {
+            if (error is not null) open.Active.TrySetResult(false);
+        };
+        // Registered after the exact reader's activation. No response
+        // writer, session or routing lock is held by a waiting caller.
+        request.AfterResult(() =>
+        {
+            open.Active.TrySetResult(held.ContainsKey(session) && !Rpc.IsClosed);
+            return Task.CompletedTask;
+        });
+    }
+
+    // Another RPC can have observed this reader's reply before
+    // AfterResult activates it. Await only its already registered opening.
+    // A lost connection cannot keep the requesting RPC waiting.
+    internal async Task AwaitNativeReaderAsync(string root, CancellationToken ct)
+    {
+        if (nativeOpenings?.GetValueOrDefault(root) is not { } opening)
+            throw Conductor.NativeHistoryUnavailable();
+        var active = opening.Active.Task;
+        if (await Task.WhenAny(active, Rpc.Completion).WaitAsync(ct) != active || !await active ||
+            !ReferenceEquals(nativeOpenings.GetValueOrDefault(root), opening))
+            throw Conductor.NativeHistoryUnavailable();
+    }
+
+    async ValueTask<bool> AfterNativeOpenAsync(string session, long sequence, CancellationToken ct)
+    {
+        return nativeOpenings is not null && nativeOpenings.TryGetValue(session, out var open) && open.Order.MayPrecede(sequence) &&
+            await open.Active.Task.WaitAsync(ct) && ReferenceEquals(nativeOpenings.GetValueOrDefault(session), open);
     }
 
     async Task<JsonNode?> HandleV2SessionAsync(JsonRpcRequest request, CancellationToken ct, SessionOpenTiming? timing)
@@ -427,9 +545,12 @@ internal sealed class ClientConnection
         switch (request.Method)
         {
             case AcpMethods.Agent.SessionNew:
+                ChooseNativeReader("");
                 var create = request with { Params = V2ClientProjection.SessionRequest(request.Params) };
-                return V2ClientProjection.SessionResult(AcpJson.ToNode(await conductor.NewSessionAsync(this,
-                    create.ParamsAs<NewSessionRequest>(), request.AfterResult, ct)));
+                var created = await conductor.NewSessionAsync(this, create.ParamsAs<NewSessionRequest>(), request.AfterResult, ct);
+                var result = V2ClientProjection.SessionResult(AcpJson.ToNode(created));
+                TrackNativeOpening(request, created.SessionId);
+                return result;
             case AcpMethods.Agent.SessionList:
                 var list = request with { Params = V2ClientProjection.SessionRequest(request.Params ?? new JsonObject()) };
                 var sessions = await conductor.ListAsync(list.ParamsAs<ListSessionsRequest>(), ct, AgentScope, v2: true);
@@ -437,7 +558,8 @@ internal sealed class ClientConnection
                 return V2ClientProjection.SessionList(AcpJson.ToNode(sessions)!.AsObject());
             case AcpMethods.Agent.SessionPrompt:
                 var sessionId = RequireSession(request);
-                if (!held.ContainsKey(sessionId) || IsClosingV2(sessionId))
+                if (conductor.NativeRuntime && !await AfterNativeOpenAsync(sessionId, request.Sequence, ct) ||
+                    !held.ContainsKey(sessionId) || IsClosingV2(sessionId))
                     throw new JsonRpcException(-32002, "Session is not active on this connection.");
                 if (request.Params?["prompt"] is not JsonArray { Count: > 0 })
                     throw new JsonRpcException(JsonRpcException.InvalidParams, "session/prompt needs a nonempty prompt.");
@@ -445,21 +567,28 @@ internal sealed class ClientConnection
                 var prompt = V2ClientProjection.SessionRequest(request.Params);
                 prompt.Remove("idempotencyKey");
                 return await conductor.PromptV2Async(this, request with { Params = prompt }, sessionId, key, ct);
+            case "session/set_title" when conductor.NativeCatalog:
+                return await conductor.RenameNativeAsync(this, request, RequireSession(request), ct);
             case AcpMethods.Agent.SessionSetConfigOption:
                 var configuring = RequireSession(request);
                 var configGate = SessionLifecycle(configuring);
                 await configGate.WaitAsync(ct);
                 try
                 {
-                    if (!held.ContainsKey(configuring) || IsClosingV2(configuring))
+                    if (conductor.NativeCatalog && !await AfterNativeOpenAsync(configuring, request.Sequence, ct) ||
+                        !held.ContainsKey(configuring) || IsClosingV2(configuring))
                         throw new JsonRpcException(-32002, "Session is not active on this connection.");
+                    if (conductor.NativeCatalog)
+                        return await conductor.ChangeNativeSettingAsync(this, request, configuring, ct);
                     return await conductor.ForwardAsync(request with { Params = V2ClientProjection.SessionRequest(request.Params) },
                         configuring, ct, configV2: true);
                 }
                 finally { configGate.Release(); }
             case AcpMethods.Agent.SessionResume:
+                var peer = conductor.CheckNativePeers(this, RequireSession(request), request.Params?["mcpServers"]);
                 var parameters = V2ClientProjection.SessionRequest(request.Params);
                 var resume = (request with { Params = parameters }).ParamsAs<ResumeSessionRequest>();
+                if (peer is not null && parameters["replayFrom"] is null) throw Conductor.NativeHistoryUnavailable();
                 if (parameters["replayFrom"] is { } replay)
                 {
                     if (replay is not JsonObject || UpdateMetadata.Text(replay["type"]) != "start")
@@ -472,13 +601,27 @@ internal sealed class ClientConnection
                 try
                 {
                     if (!held.ContainsKey(resume.SessionId)) ResetV2Requests(resume.SessionId);
-                    return V2ClientProjection.SessionResult(await conductor.ResumeAsync(this, resume, request.AfterResult, ct, timing!));
+                    ChooseNativeReader(peer is null ? "" : resume.SessionId);
+                    JsonObject resumed;
+                    try
+                    {
+                        resumed = V2ClientProjection.SessionResult(await conductor.ResumeAsync(this, resume, request.AfterResult, ct, timing!, peer));
+                    }
+                    catch
+                    {
+                        if (peer is not null) Interlocked.Exchange(ref peerRoot, null);
+                        throw;
+                    }
+                    TrackNativeOpening(request, resume.SessionId);
+                    return resumed;
                 }
                 finally { resumeGate.Release(); }
             case AcpMethods.Agent.SessionClose:
                 var closing = RequireSession(request);
                 if (conductor.RootOfSubagent(closing) is not null)
                     throw new JsonRpcException(JsonRpcException.InvalidParams, "Close the parent session to stop its subagents.");
+                if (conductor.NativeRuntime && !await AfterNativeOpenAsync(closing, request.Sequence, ct))
+                    return new JsonObject();
                 var closeGate = SessionLifecycle(closing);
                 await closeGate.WaitAsync(ct);
                 try
@@ -486,7 +629,19 @@ internal sealed class ClientConnection
                     if (held.ContainsKey(closing))
                     {
                         BeginV2Close(closing);
-                        try { await conductor.CloseV2Async(this, closing, ct); }
+                        try
+                        {
+                            if (Volatile.Read(ref peerRoot) == closing)
+                            {
+                                // This dedicated connection is leaving. It
+                                // must never cancel an editor's current turn.
+                                await WithdrawV2RequestsAsync(closing);
+                                await conductor.Feed(closing).DetachV2Async(this, ct);
+                                await conductor.CloseAsync(this, closing, ct);
+                                request.AfterResult(() => Rpc.DisposeAsync().AsTask());
+                            }
+                            else await conductor.CloseV2Async(this, closing, ct);
+                        }
                         finally
                         {
                             EndV2Close(closing);
@@ -508,27 +663,47 @@ internal sealed class ClientConnection
         var capabilities = initialize.AgentCapabilities!;
         var extensions = capabilities.Meta!;
         extensions.Remove(GorynychProtocol.CapLink);
-        extensions[GorynychProtocol.MetaSteeringEcho] = true;
-        if (IsV2Bridge) extensions[GorynychProtocol.CapPromptReceipt] = true;
+        if (conductor.NativeRuntime)
+        {
+            extensions.Clear();
+            if (conductor.NativePilot || NativeSteeringIds)
+            {
+                extensions[GorynychProtocol.MetaSteeringEcho] = true;
+                if (NativeSteeringIds) legacy["_meta"]![GorynychProtocol.MetaSteeringMessageId] = true;
+            }
+            else legacy["_meta"]?.AsObject().Remove(GorynychProtocol.MetaSteering);
+            if (conductor.NativeArchiveAvailable)
+            {
+                extensions[GorynychProtocol.MetaArchive] = true;
+                extensions[GorynychProtocol.MetaSessionsChanged] = true;
+            }
+            else legacy["_meta"]?.AsObject().Remove(GorynychProtocol.MetaArchive);
+        }
+        else
+        {
+            extensions[GorynychProtocol.MetaSteeringEcho] = true;
+            if (IsV2Bridge) extensions[GorynychProtocol.CapPromptReceipt] = true;
+        }
         V2ClientProjection.CleanMeta(legacy);
 
         // List, resume (including replay) and close are part of the v2 session baseline.
         var prompt = capabilities.PromptCapabilities;
         var session = new V2.SessionCapabilities
         {
-            Prompt = new V2.PromptCapabilities
+            Title = conductor.NativeCatalog ? new JsonObject() : null,
+            Prompt = conductor.NativeRuntime && !conductor.NativeCatalog ? null : new V2.PromptCapabilities
             {
                 Image = prompt?.Image == true ? new V2.PromptImageCapabilities() : null,
                 Audio = prompt?.Audio == true ? new V2.PromptAudioCapabilities() : null,
                 EmbeddedContext = prompt?.EmbeddedContext == true ? new V2.PromptEmbeddedContextCapabilities() : null,
             },
             // Stdio is implicit in v1. V2 advertises it explicitly and has no SSE transport.
-            Mcp = new V2.McpCapabilities
+            Mcp = conductor.NativeRuntime ? null : new V2.McpCapabilities
             {
                 Stdio = new V2.McpStdioCapabilities(),
                 Http = capabilities.McpCapabilities?.Http == true ? new V2.McpHttpCapabilities() : null,
             },
-            Delete = capabilities.SessionCapabilities?.Delete is not null ? new V2.SessionDeleteCapabilities() : null,
+            Delete = !conductor.NativeRuntime && capabilities.SessionCapabilities?.Delete is not null ? new V2.SessionDeleteCapabilities() : null,
         };
         return new JsonObject
         {

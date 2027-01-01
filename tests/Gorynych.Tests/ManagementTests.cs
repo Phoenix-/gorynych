@@ -134,12 +134,18 @@ public sealed class ManagementTests
         rig.Agent.Hold = true;
         var first = rig.Zed.PromptAsync(session, "first");
         await LinkHarness.Until(() => rig.Zed.Text().Contains("started:first"), "the first turn");
-        var second = rig.Zed.PromptAsync(session, "second"); // queued behind the turn
-        await Task.Delay(100);
+        // A second v1 link attaches to this session on its first prompt,
+        // after EnsureLiveAsync has checked admission. BeginPrompt alone
+        // is too early and a completed client write can still be in transit.
+        await using var waiting = new LinkHarness(rig.Service);
+        await waiting.InitializeAsync().WaitAsync(Wait);
+        var second = waiting.PromptAsync(session, "second");
+        var feed = rig.Service.Feed(session);
+        await Until(() => feed.Clients().Length == 2 && feed.PromptsOnTheirWay == 1,
+            "the second prompt queued behind the first");
 
         var stopping = StopAsync(rig, wait: true, timeoutSeconds: 10, agents: ["turns"]);
-        await Task.Delay(200);
-        Assert.IsTrue(rig.Service.IsStopping("turns"), "maintenance is entered while the stop waits");
+        await Until(() => rig.Service.IsStopping("turns"), "maintenance is entered while the stop waits");
         var refusedNew = await Assert.ThrowsExactlyAsync<JsonRpcException>(() => rig.Zed.NewSessionAsync().WaitAsync(Wait));
         Assert.AreEqual("turns", (string?)refusedNew.ErrorData?[GorynychProtocol.MetaStopped],
             "work that arrives during the stop is refused before it can start");

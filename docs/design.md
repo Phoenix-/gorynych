@@ -14,6 +14,9 @@ Status words used below: **done** (in the code and tested), **in progress** (on 
 
 The [ideal architecture draft](ideal-architecture.md) explores who owns delivery,
 what survives a restart and when transcript history could become an evictable cache.
+The [standalone runtime experiment](native-process-integration.md#storage-and-reconnection)
+exercises ACP sessions across processes with the coordination services absent. The
+ordinary service still owns peer delivery and its durable records.
 
 ## Contents
 
@@ -145,6 +148,20 @@ flowchart LR
   an optional adapter read reconciles stored turns, and a native open establishes the
   authoritative state for interaction. OMP skips the adapter read. The normal open gate
   still orders prompts and configuration changes behind native recovery.
+  For [full ACP v2 reads](native-history-open.md), the target behavior is the
+  same as for a session discovered in the harness for the first time. Local
+  checkpoints can validate cache bytes. Only the adapter can report what the
+  harness retains now. Migration must leave native archives untouched.
+  The [native session experiment](native-session-integration.md) shares a single
+  opening across readers and preserves each child's replay boundary. It relays
+  adapter-confirmed plain input on a newly created opening or on an explicitly
+  selected existing root. The host checks stream continuity when forwarding.
+  [Delegating a prompt key](native-session-keys.md) requires an additional
+  test option and the original live opening created by this conductor.
+  [Native sessions](native-sessions.md) make the catalog available to the
+  two local ACP providers using the same streaming and input boundaries.
+  A revocable peer opening can share a published user reader. A failure
+  in coordination leaves the independent editor transport available.
 - **Adapters are ACP agents.** An external one is an executable that speaks ACP over stdio
   (`kimi acp`); an own one (Claude and Codex) is an assembly with an ACP interface over an
   in-memory link, so moving it into its own process means only wrapping it in JSON-RPC.

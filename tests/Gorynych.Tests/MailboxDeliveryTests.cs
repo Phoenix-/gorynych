@@ -563,10 +563,17 @@ public sealed class MailboxDeliveryTests
         await Send(client, sender, target.Id, "third mail", "hold-third", delivery: "queue");
         await client.Rpc.SendNotificationAsync(AcpMethods.Agent.SessionCancel, new JsonObject { ["sessionId"] = target.Id });
         await stopped.Task.WaitAsync(Wait);
-        await LinkHarness.Until(() => service.Store.Get(target.Id)?.Hold is not null, "hold saved").WaitAsync(Wait);
-        await Task.Delay(300);
+        // SessionStore exposes the hold in memory before writing SQLite.
+        // Cancellation holds ForwardGate through that write. Wait for the
+        // handler to finish before checking persistence on a second connection.
+        var forwarding = service.Feed(target.Id).ForwardGate;
+        Assert.IsTrue(await forwarding.WaitAsync(Wait), "The cancellation handler did not finish.");
+        forwarding.Release();
+        Assert.IsNotNull(service.Store.Get(target.Id)?.Hold);
+        await Task.Delay(300); // Observe that neither queued letter starts.
         Assert.AreEqual(1, target.Prompts.Count);
-        var saved = new SessionStore(TestDirs.StoragePath(Path.Combine(directory, "sessions.json"))).Get(target.Id)!.Hold!;
+        var saved = new SessionStore(TestDirs.StoragePath(Path.Combine(directory, "sessions.json"))).Get(target.Id)?.Hold;
+        Assert.IsNotNull(saved, "The user hold was not committed to SQLite.");
         Assert.AreEqual("user", saved.Owner);
         Assert.IsTrue(saved.Sequence >= 3);
         target.Cancelled = false;

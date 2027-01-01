@@ -8,7 +8,8 @@ public sealed partial class SessionJournal
 {
     internal static readonly TimeSpan PromptReceiptRetention = TimeSpan.FromHours(24);
     const int RecentPromptReceiptCapacity = 4096;
-    string PromptReceiptPath => path + ".prompt-receipts.json";
+    internal static string PromptReceiptPathFor(string journal) => journal + ".prompt-receipts.json";
+    string PromptReceiptPath => PromptReceiptPathFor(path);
 
     internal enum PromptReceiptState { Pending, Handed, Cancelled }
 

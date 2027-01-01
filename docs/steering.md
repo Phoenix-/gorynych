@@ -201,6 +201,12 @@ live or replayed echo can recover a lost `injected` response, even if a client
 reuses its own correlation ID. Without that evidence it reports the outcome
 as uncertain. It sends the original message at most once.
 
+The [isolated native pilot](native-steering.md) uses the same echo
+capability to tell editors to expect a streamed user message. Native
+input carries the adapter's message ID. The pilot strips private prompt
+IDs from updates, so the bridge cannot infer a lost receipt from an
+update in that profile.
+
 The host report's concrete internal encoding is in
 [service-protocol.md](service-protocol.md#adapter-hosts): a numbered
 `_gorynych/steer_accepted {sessionId, messageId, promptId?, origin, prompt, outcome}` notification
@@ -239,7 +245,7 @@ bug in another harness).
 
 Automatic reports use the report outbox. For a busy `codex` or `codex-acp` parent the
 outbox uses the same insert-only steering operation with report provenance. Headless
-Claude keeps its [report-note path](service-protocol.md#headless-claude-report-note-receipts-c2).
+Claude keeps its [report-note path](service-protocol.md#headless-claude-report-note-receipts-iteration-2-c2).
 
 ## The adapters
 

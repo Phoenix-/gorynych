@@ -24,6 +24,8 @@ public sealed class HostLink
 
     public JsonRpcConnection Rpc { get; }
     internal bool NativeRead { get; init; }
+    internal JsonObject? ReturningWorkspaces { get; init; }
+    internal AgentHost? NativeOwner { get; init; }
 
     /// <summary>Its <c>initialize</c> answer.</summary>
     public InitializeResponse Info { get; }
@@ -78,6 +80,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
     // Both an in-process adapter and a returning host may have executed it.
     static readonly string[] RestartErrorKeys = [GorynychProtocol.MetaRestarting, GorynychProtocol.MetaRestart];
 
+    readonly string[] returningSlots = conductor.ReturningNativeSlots(adapter.Name);
     readonly SemaphoreSlim startGate = new(1, 1);
     readonly Lock linksGate = new();
     readonly List<HostLink> links = [];                                                          // under linksGate
@@ -203,10 +206,10 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         var rpc = new JsonRpcConnection(started.Input, started.Output, Name)
         {
             LocalErrorDataKeys = RestartErrorKeys,
-            RequestArrived = request => conductor.OnAgentRequestArrived(this, request),
             RequestDone = conductor.OnAgentRequestDone,
             Log = m => ServiceLog.Warn(m),
         };
+        rpc.RequestArrived = request => conductor.OnAgentRequestArrived(this, request, rpc);
         rpc.RequestHandler = (req, token) => conductor.OnAgentRequestAsync(this, req, token, rpc);
         var airTasks = UpstreamAirTasks.Supports(Name) ? new UpstreamAirTasks(Name) : null;
         rpc.NotificationHandler = (method, p) =>
@@ -546,7 +549,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         // A question counts from the moment it is read: the ones a host that comes back asks again come
         // before the answer to its replay, so before its sessions can move (Conductor.OnAgentRequestArrived).
         rpc.LocalErrorDataKeys = RestartErrorKeys;
-        rpc.RequestArrived = request => conductor.OnAgentRequestArrived(this, request);
+        rpc.RequestArrived = request => conductor.OnAgentRequestArrived(this, request, rpc);
         rpc.RequestDone = conductor.OnAgentRequestDone;
         rpc.RequestHandler = (req, token) => conductor.OnAgentRequestAsync(this, req, token, rpc);
         var shadow = hello.NativeShadow && conductor.WantsNativeShadow && Name is "claude-acp" or "codex-acp";
@@ -571,6 +574,10 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         var link = new HostLink(rpc, init)
         {
             NativeRead = hello.NativeRead && UpstreamV2Projection.IsNegotiated(init.Meta),
+            NativeOwner = hello.NativeRead ? this : null,
+            ReturningWorkspaces = conductor.NativeRuntime && hello.NativeRead &&
+                report?["_meta"]?[GorynychProtocol.MetaHost]?["nativeWorkspaces"] is JsonObject workspaces
+                ? (JsonObject)workspaces.DeepClone() : null,
             HostId = hello.HostId, Slot = hello.Slot, Generation = hello.Generation, ProcessId = hello.ProcessId,
             ProcessStart = ProcessStartedAt(hello.ProcessId),
             CompletionProcessStart = ProcessIncarnation.Read(hello.ProcessId),
@@ -579,6 +586,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
                 ? () => Expected is not { } now || now.Same(hello.Generation) : null,
             ForSession = hello.Slot.Contains('.'),
         };
+        conductor.RestoreNativeRoots(Name, link, sessions);
         lock (linksGate)
         {
             if (Name == "claude" && link.Info.Meta?[GorynychProtocol.CapHostBackgroundEvidence] is JsonValue cap &&
@@ -603,7 +611,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             if (report is not null) await conductor.AdoptAsync(this, link, report, ct);
             stage = "inventory";
             phaseStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-            var inventory = await conductor.ReconcileReportInventoryAsync(hello.HostId);
+            var inventory = conductor.NativeRuntime ? null : await conductor.ReconcileReportInventoryAsync(hello.HostId);
             inventoryElapsed = System.Diagnostics.Stopwatch.GetElapsedTime(phaseStarted);
             stage = "replay";
             var unloaded = report?["_meta"] is JsonObject meta && meta[GorynychProtocol.MetaHost] is JsonObject state
@@ -611,7 +619,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             var after = conductor.HostCursors(hello.HostId, sessions.Concat(Strings(report?["buffered"])).Distinct(StringComparer.Ordinal),
                 inventory, unloaded);
             phaseStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-            var pending = reattached ? conductor.ReplyMailbox.BeginSteerReplay(hello.HostId) : null;
+            var pending = reattached && !conductor.NativeRuntime ? conductor.ReplyMailbox.BeginSteerReplay(hello.HostId) : null;
             HashSet<string>? coverage = null;
             try
             {
@@ -667,6 +675,9 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
                         feed.RequireReattachedOpen(link.Rpc);
                     }
                     else ServiceLog.Warn($"{Name}: host {hello.HostId} has {s} open, which host {route[s].HostId} has too; it goes on there");
+                if (link.NativeRead && link.Current && !link.ForSession && !rpc.IsClosed &&
+                    report?["_meta"]?[GorynychProtocol.MetaHost]?["nativePilot"] is JsonObject granted)
+                    conductor.RestorePilot(Name, granted);
                 // Started for an open: it is not stopped as empty before the session is opened in it.
                 if (link.ForSession && claimed.Remove(link.Slot)) link.Opening++;
                 arriving.Remove(link.Slot, out arrival);
@@ -782,6 +793,16 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
 
     /// <summary>The session is open in a host of an earlier generation: it moves once it is idle.</summary>
     internal bool IsStale(string sessionId) => RouteOf(sessionId) is { Current: false };
+
+    internal bool AllowsNativeCreation(HostLink link, NativeDiscovery? pilot)
+    {
+        lock (linksGate) return links.Contains(link) && !link.Rpc.IsClosed && !link.Stopping &&
+            (pilot is { Pilot: true }
+                // OpenTargetAsync may have restored more tabs from a returning host
+                // since the initial capacity check. Veto before the adapter creates one.
+                ? link.Current && link.Opening > 0 && pilot.HasRoom && link.Sessions.All(pilot.Reserved)
+                : link.Opening == 1 && link.Sessions.Count == 0);
+    }
 
     // Serialize the open response with route replacement and link removal.
     internal bool ApplyOpenState(string sessionId, JsonRpcConnection rpc, Func<bool> apply)
@@ -918,6 +939,13 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         if (Hosts is not { } hosts || IsLive(record.SessionId)) return;
         HashSet<string> slots = [""];
         if (record.HostSlot is { } slot) slots.Add(slot);
+        // An abrupt stop may leave no catalog slot. Wait for the isolated
+        // host before taking TurnGate, which it needs to adopt a running turn.
+        if (conductor.NativeRuntime && !PerSession)
+        {
+            slots.Add(GeneralSlot);
+            slots.UnionWith(returningSlots);
+        }
         foreach (var s in slots)
         {
             Task<HostLink> arrival;
@@ -936,7 +964,10 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             }
             ct.ThrowIfCancellationRequested();
             if (!arrival.IsCompleted && hosts.IsAlive(Name, s))
+            {
                 ServiceLog.Warn($"{Name} {record.SessionId}: the host from before ({SlotName(s)}) runs but did not come back within {AttachTimeout.TotalSeconds:0} s");
+                if (conductor.NativeCatalog) throw Conductor.NativeHistoryUnavailable();
+            }
         }
         if (record.HostOf is not null && !IsLive(record.SessionId) && !HostIsAround(record))
             await conductor.SettleGoneAsync(this, record);
@@ -1052,6 +1083,7 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
         {
             string[] sessions;
             lock (linksGate) sessions = [.. link.Sessions];
+            if (conductor.NativeRuntime) sessions = Array.FindAll(sessions, conductor.VisibleSession);
             var row = new JsonObject
             {
                 ["hostId"] = link.HostId, ["slot"] = link.Slot, ["current"] = link.Current, ["forSession"] = link.ForSession,
@@ -1064,7 +1096,9 @@ public sealed class AgentHost(IAgentAdapter adapter, Conductor conductor) : IAsy
             {
                 var held = new JsonObject();
                 foreach (var s in sessions) held[s] = why?.Invoke(link, s) ?? "it moves at the next look";
-                foreach (var s in PinnedTo(link)) held[s] = "its close failed there: it opens there again at its next use, and moves once a close succeeds or that host has exited";
+                foreach (var s in PinnedTo(link))
+                    if (conductor.VisibleSession(s))
+                        held[s] = "its close failed there: it opens there again at its next use, and moves once a close succeeds or that host has exited";
                 row["waiting"] = held;
             }
             hosts.Add((JsonNode)row);

@@ -9,7 +9,7 @@ namespace Gorynych.Tests;
 public sealed partial class ClientV2FaceTests
 {
     // Test only. Count submissions on the actual native wire, before any echo filtering.
-    sealed class PromptObserver(Stream output, ConcurrentQueue<string> calls) : Stream
+    sealed class PromptObserver(Stream output, ConcurrentQueue<string> calls, ConcurrentQueue<JsonObject>? inputs = null) : Stream
     {
         readonly MemoryStream frame = new();
 
@@ -20,7 +20,11 @@ public sealed partial class ClientV2FaceTests
             {
                 var request = JsonNode.Parse(frame.GetBuffer().AsSpan(0, (int)frame.Length));
                 frame.SetLength(0);
-                if (request?["method"] is JsonValue method && method.TryGetValue<string>(out var name)) calls.Enqueue(name);
+                if (request?["method"] is JsonValue method && method.TryGetValue<string>(out var name))
+                {
+                    calls.Enqueue(name);
+                    if (name == "session/prompt") inputs?.Enqueue(request["params"]!.AsObject());
+                }
             }
             await output.WriteAsync(bytes, ct);
         }
@@ -43,7 +47,8 @@ public sealed partial class ClientV2FaceTests
         }
     }
 
-    sealed class LivePromptAdapter(string name, string entry, string cwd) : IAgentAdapter
+    sealed class LivePromptAdapter(string name, string entry, string cwd, NativeIngress? ingress = null,
+        ConcurrentQueue<JsonObject>? inputs = null) : IAgentAdapter
     {
         public string Name => name;
         public string DisplayName => Name;
@@ -54,9 +59,10 @@ public sealed partial class ClientV2FaceTests
         public async Task<AgentInstance> StartAsync(CancellationToken ct)
         {
             var native = await new UpstreamAdapter(name, entry, cwd).StartAsync(ct);
-            var watched = new AgentInstance(native.Input, new PromptObserver(native.Output, Calls),
+            var watched = new AgentInstance(native.Input, new PromptObserver(native.Output, Calls, inputs),
                 native.Exited, native.DisposeAsync) { NativeProcessId = native.NativeProcessId };
-            return UpstreamV2Adapter.Project(watched, Name, observeNative: Native.Enqueue, observeBinding: Replies.Enqueue);
+            return UpstreamV2Adapter.Project(watched, Name, observeNative: Native.Enqueue, observeBinding: Replies.Enqueue,
+                ingress: ingress);
         }
     }
 

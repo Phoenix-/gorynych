@@ -3,5 +3,9 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Gorynych.Service\Gorynych.Service.csproj" />
     <Compile Include="..\Gorynych.Tests\FakeAppServer.cs" Link="FakeAppServer.cs" />
+    <Compile Include="..\Gorynych.Tests\NativeMailboxClient.cs" Link="NativeMailboxClient.cs" />
+    <Compile Include="..\Gorynych.Tests\NativeMailboxEvidence.cs" Link="NativeMailboxEvidence.cs" />
+    <Compile Include="..\Gorynych.Tests\NativeMailboxOpening.cs" Link="NativeMailboxOpening.cs" />
+    <Compile Include="..\Gorynych.Tests\NativeAssignmentClient.cs" Link="NativeAssignmentClient.cs" />
   </ItemGroup>
 </Project>

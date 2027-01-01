@@ -1119,21 +1119,25 @@ public sealed partial class ClientV2FaceTests
     };
 
     sealed class V2Upstream(ScriptedAdapter adapter, Action<NativeSessionUpdate>? observe = null,
-        Gorynych.Service.Hosts.NativeHostShadow? shadow = null, NativeIngress? ingress = null) : IAgentAdapter
+        Gorynych.Service.Hosts.NativeHostShadow? shadow = null, NativeIngress? ingress = null, bool nativePermissions = false) : IAgentAdapter
     {
         public string Name => adapter.Name;
         public string DisplayName => adapter.DisplayName;
         public async Task<AgentInstance> StartAsync(CancellationToken ct) =>
-            UpstreamV2Adapter.Project(await adapter.StartAsync(ct), Name, observeNative: observe, shadow: shadow, ingress: ingress);
+            UpstreamV2Adapter.Project(await adapter.StartAsync(ct), Name, observeNative: observe, shadow: shadow, ingress: ingress,
+                nativePermissions: nativePermissions);
     }
 
     static async Task<V2Wire> ConnectAsync(Conductor service, int protocol, CancellationToken ct = default,
-        Func<JsonRpcRequest, JsonObject>? answer = null, string? agent = null, bool serviceGroups = false)
+        Func<JsonRpcRequest, JsonObject>? answer = null, string? agent = null, bool serviceGroups = false, Wire? wire = null)
     {
-        var link = new DuplexLink();
-        var (input, output) = link.AgentEnd;
-        var serving = service.ServeClientAsync(input, output, "v2 face test");
-        var (from, to) = link.ClientEnd;
+        var (serving, (from, to)) = wire is null ? Connect() : (wire.Serving, wire.LinkEnd);
+        (Task, (Stream, Stream)) Connect()
+        {
+            var link = new DuplexLink();
+            var (input, output) = link.AgentEnd;
+            return (service.ServeClientAsync(input, output, "v2 face test"), link.ClientEnd);
+        }
         var rpc = new JsonRpcConnection(from, to, "v2 wire");
         var rows = new ConcurrentQueue<JsonObject>();
         var notifications = new ConcurrentQueue<string>();

@@ -19,6 +19,8 @@
     "hosts": { "enum": ["on", "off"] },
     "ahp": { "oneOf": [{ "enum": ["off", "on"] }, { "type": "integer", "minimum": 1, "maximum": 65535 }] },
     "acpV2": { "type": "boolean", "default": true, "description": "Enable the ACP v2 client face." },
+    "nativePeerRoots": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "pattern": "^(codex-acp|claude-acp)/[^,]+$" }, "description": "Optional exact allowlist of existing native dialogs for local peer tools." },
+    "nativeSessions": { "type": "boolean", "default": false, "description": "Use native session catalogs and replay with hosted Claude and Codex ACP v2 adapters." },
     "upstreamAcpV2": { "default": ["codex-acp"], "description": "Upstream adapters offered v2; false disables it.", "oneOf": [{ "type": "boolean" }, { "type": "array", "minItems": 1, "items": { "enum": ["claude-acp", "codex-acp"] } }] },
     "noChannel": { "type": "boolean" },
     "journalShadow": { "type": "boolean", "default": false, "description": "Write v1 primary records and a v2 diagnostic copy. When disabled, write only v2 primary records." },

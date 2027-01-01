@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 // Two npm archives omit the license files from their source repositories.
 const supplements = [
-  ["@openai/codex", "0.179.0", "codex", "https://github.com/openai/codex/tree/rust-v0.179.0", ["LICENSE", "NOTICE"]],
+  ["@openai/codex", "0.180.0", "codex", "https://github.com/openai/codex/tree/rust-v0.180.0", ["LICENSE", "NOTICE"]],
   ["standardwebhooks", "1.3.0", "standardwebhooks",
     "https://github.com/standard-webhooks/standard-webhooks/tree/daee8284cfe9d4e435ec16e3e68a8f30084d6aaf/libraries", ["LICENSE"]],
 ];

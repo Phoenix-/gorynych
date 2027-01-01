@@ -26,7 +26,8 @@ public sealed partial class Conductor
     }
 
     static async Task<Task<JsonNode?>> ForwardForInsertionAsync(AgentHost host, SessionFeed feed,
-        SessionFeed.AdapterPrompt pending, ClientConnection client, JsonRpcRequest request, Func<bool> cancelled, CancellationToken ct)
+        SessionFeed.AdapterPrompt pending, ClientConnection client, JsonRpcRequest request, Func<bool> cancelled,
+        CancellationToken ct, NativeDispatch? dispatch = null)
     {
         var route = pending.Route;
         var insertion = pending.Insertion;
@@ -39,14 +40,14 @@ public sealed partial class Conductor
         bool Admit() => host.OnCurrentRoute(feed.SessionId, route.Rpc, current =>
         {
             if (current != route || pending.Revoked || !ReferenceEquals(feed.PendingAdapterPrompt, pending) ||
-                cancelled() || feed.Retired) return false;
+                cancelled() || feed.Retired || dispatch is not null && (route.Stopping || !dispatch.Commit())) return false;
             insertion.ForwardedForAcceptance = true;
             return true;
         }, false);
         try
         {
             return await route.Rpc.StartForwardRequestAsync(AcpMethods.Agent.SessionPrompt, parameters, Admit, ct,
-                canWithdraw: () => !client.Rpc.IsClosed && !insertion.Acknowledged.Task.IsCompleted);
+                canWithdraw: () => dispatch is null && !client.Rpc.IsClosed && !insertion.Acknowledged.Task.IsCompleted);
         }
         catch (JsonRpcException) when (!insertion.ForwardedForAcceptance && cancelled())
         {

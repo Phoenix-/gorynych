@@ -27,6 +27,17 @@ public sealed class ResumableLinkOptions
     /// <summary>How long one request of the handshake (<c>initialize</c>, a <c>session/resume</c>) may take.</summary>
     public TimeSpan HandshakeTimeout { get; init; } = TimeSpan.FromSeconds(60);
 
+    /// <summary>Apply the handshake timeout to silence across the v2
+    /// replays that share a single reconnecting connection.</summary>
+    public bool CountV2ReplayProgress { get; init; }
+
+    /// <summary>When set, show this read-only reason and unknown activity
+    /// to the v2 client if its internal resume is refused.</summary>
+    public string? V2ResumeLossReason { get; init; }
+
+    /// <summary>Classify pre-replay refusals on internal reconnect only.</summary>
+    public Func<JsonRpcException, bool>? RetryV2Resume { get; init; }
+
     public TimeProvider Time { get; init; } = TimeProvider.System;
 }
 
@@ -605,6 +616,12 @@ public sealed class ResumableLink
                 v2 = acceptedV2;
                 var replayRoot = resuming.Contains(sessionId) ? sessionId : v2ReplayChildren.GetValueOrDefault(sessionId);
                 internalReplay = v2 && replayRoot is not null;
+                if (internalReplay && connection.Replay is { } read && !read.Completed.Contains(sessionId))
+                {
+                    read.Started.Add(replayRoot!);
+                    read.Last = options.Time.GetTimestamp();
+                    if (kind == "replay_complete") read.Completed.Add(sessionId);
+                }
                 if (v2SteeringEcho && (kind is "user_message" or "user_message_chunk") &&
                     update["_meta"] is JsonObject steerMeta && Text(steerMeta[GorynychProtocol.MetaPromptId]) is { } steerId)
                     foreach (var request in upstream.Values)
@@ -676,6 +693,9 @@ public sealed class ResumableLink
         long clientFacing = 0;
         lock (state)
         {
+            if (connection.Replay is { } replay && Text(@params?["sessionId"]) is { } target &&
+                (resuming.Contains(target) ? target : v2ReplayChildren.GetValueOrDefault(target)) is { } root)
+                replay.Started.Add(root);
             if (key is not null)
                 asked = downstream.Values.FirstOrDefault(q => q.Key == key && q.Connection.IsLost &&
                     (!acceptedV2 || JsonNode.DeepEquals(q.Parameters, @params)));
@@ -918,13 +938,16 @@ public sealed class ResumableLink
             answer["agentCapabilities"]?["_meta"]?[GorynychProtocol.CapLink] is JsonValue v && v.TryGetValue<int>(out var version) && version >= 1))
             throw new NotResumableException("the service that came back cannot resume the negotiated ACP version");
         await Task.WhenAll(sessions.Select(s => v2 ? ResumeV2Async(connection, s.Id, s.Open) : ResumeAsync(connection, s.Id, s.Open)));
+        // A refused resume removes its session but leaves the link usable.
+        int restored;
+        lock (state) restored = sessions.Count(s => live.ContainsKey(s.Id));
         if (v2)
         {
             await SettleV2SteersAsync();
             await SettleV2PromptsAsync(connection, V2Capability(answer, GorynychProtocol.CapPromptReceipt));
             if (V2Capability(answer, GorynychProtocol.MetaSessionsChanged))
                 await ToClientAsync(Notification(GorynychProtocol.MethodSessionsChanged, new JsonObject { ["change"] = "refresh" }));
-            return sessions.Count;
+            return restored;
         }
         // A prompt in flight for a session the client did not have open runs nowhere now.
         List<Upstream> orphans;
@@ -934,7 +957,7 @@ public sealed class ResumableLink
             foreach (var r in orphans) Forget(r);
         }
         foreach (var r in orphans) await AnswerAsync(r, Result(StopReason.Cancelled));
-        return sessions.Count;
+        return restored;
     }
 
     static bool V2Capability(JsonNode result, string name) =>
@@ -987,16 +1010,64 @@ public sealed class ResumableLink
         }
     }
 
+    // The automatic resume has no caller in the editor. Its last "running"
+    // indicator is stale. Omit stopReason and background because we lost
+    // observation of this tab and the host may still be working.
+    async Task ReportV2ResumeLossAsync(string sessionId, string reason)
+    {
+        Task Send(JsonObject update) => ToClientAsync(Notification(AcpMethods.Client.SessionUpdate,
+            new JsonObject { ["sessionId"] = sessionId, ["update"] = update }));
+
+        await Send(new JsonObject
+        {
+            ["sessionUpdate"] = "session_info_update",
+            ["_meta"] = new JsonObject
+            {
+                [GorynychProtocol.MetaInteractivity] = GorynychProtocol.InteractivityReadOnly,
+                [GorynychProtocol.MetaInteractivityReason] = reason,
+            },
+        });
+        await Send(new JsonObject { ["sessionUpdate"] = "state_update", ["state"] = "unknown" });
+    }
+
     async Task ResumeV2Async(Connection connection, string sessionId, JsonObject open)
     {
         open["sessionId"] = sessionId;
         open["replayFrom"] = new JsonObject { ["type"] = "start" };
-        lock (state) resuming.Add(sessionId);
-        try { await RequestAsync(connection, AcpMethods.Agent.SessionResume, open); }
+        ReplayProgress? read = null;
+        lock (state)
+        {
+            resuming.Add(sessionId);
+            // The adapter can serve several open tabs sequentially. A long
+            // replay at the front of the pipe must not time out the others.
+            if (options.CountV2ReplayProgress)
+                read = connection.Replay ??= new(options.Time.GetTimestamp());
+        }
+        try
+        {
+            // Host inventory can lag behind the new service pipe. Bound the
+            // delay for sibling tabs and never replay an already emitted prefix.
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    await RequestAsync(connection, AcpMethods.Agent.SessionResume, open.DeepClone().AsObject(), read);
+                    break;
+                }
+                catch (JsonRpcException e) when (attempt < 3 && read is not null && options.RetryV2Resume?.Invoke(e) == true)
+                {
+                    lock (state)
+                        if (read.Started.Contains(sessionId)) throw;
+                    await Task.Delay(TimeSpan.FromMilliseconds(250 << attempt), options.Time, stopping.Token);
+                }
+            }
+        }
         catch (JsonRpcException e)
         {
             Log($"session {sessionId} could not be resumed: {e.Message}");
             lock (state) UntrackSession(sessionId);
+            if (options.V2ResumeLossReason is { } reason)
+                await ReportV2ResumeLossAsync(sessionId, reason);
             await WithdrawStaleQuestionsAsync(sessionId);
         }
         finally
@@ -1004,6 +1075,7 @@ public sealed class ResumableLink
             lock (state)
             {
                 resuming.Remove(sessionId);
+                if (resuming.Count == 0) connection.Replay = null;
                 foreach (var child in v2ReplayChildren.Where(pair => pair.Value == sessionId).Select(pair => pair.Key).ToArray())
                     v2ReplayChildren.Remove(child);
             }
@@ -1276,7 +1348,8 @@ public sealed class ResumableLink
     }
 
     /// <summary>A request of the link's own on a connection not yet in use (the handshake).</summary>
-    async Task<JsonObject> RequestAsync(Connection connection, string method, JsonObject @params)
+    async Task<JsonObject> RequestAsync(Connection connection, string method, JsonObject @params,
+        ReplayProgress? replay = null)
     {
         var id = $"gorynych-link-{Interlocked.Increment(ref nextInternal)}";
         var waiting = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1284,7 +1357,29 @@ public sealed class ResumableLink
         if (connection.IsLost) throw new IOException("the connection to the service was lost");
         if (!await TryWriteAsync(connection, new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = @params }))
             throw new IOException("the connection to the service was lost");
-        var answer = await waiting.Task.WaitAsync(options.HandshakeTimeout, stopping.Token);
+        var remaining = options.HandshakeTimeout;
+        JsonObject answer;
+        while (true)
+        {
+            try
+            {
+                answer = await waiting.Task.WaitAsync(remaining,
+                    replay is null ? TimeProvider.System : options.Time, stopping.Token);
+                break;
+            }
+            catch (TimeoutException) when (replay is not null)
+            {
+                // A reply may have reached the reader after the timer fired
+                // but before this continuation ran.
+                if (waiting.Task.IsCompleted)
+                {
+                    answer = await waiting.Task;
+                    break;
+                }
+                lock (state) remaining = options.HandshakeTimeout - options.Time.GetElapsedTime(replay.Last);
+                if (remaining <= TimeSpan.Zero) throw;
+            }
+        }
         if (answer["error"] is JsonObject error)
             throw new JsonRpcException(error["code"] is JsonValue c && c.TryGetValue<int>(out var code) ? code : JsonRpcException.InternalError,
                 Text(error["message"]) ?? "error", error["data"]?.DeepClone());
@@ -1500,6 +1595,13 @@ public sealed class ResumableLink
         public JsonObject? Answer { get; set; }
     }
 
+    sealed class ReplayProgress(long start)
+    {
+        public long Last = start;
+        public readonly HashSet<string> Started = new(StringComparer.Ordinal);
+        public readonly HashSet<string> Completed = new(StringComparer.Ordinal);
+    }
+
     sealed class Connection(int generation, Stream input, Stream output)
     {
         public int Generation { get; } = generation;
@@ -1508,6 +1610,9 @@ public sealed class ResumableLink
         public SemaphoreSlim WriteGate { get; } = new(1, 1);
         public CancellationTokenSource Lost { get; } = new();
         public ConcurrentDictionary<string, TaskCompletionSource<JsonObject>> Internal { get; } = new(StringComparer.Ordinal);
+        // One clock for the ordered handshake, only while recovering.
+        // Unrelated traffic and rows after an address's marker don't count.
+        public ReplayProgress? Replay; // under state
         public int Failed;
 
         /// <summary>The restarts this connection's service called off (<c>_gorynych/restart_aborted</c>). Under <c>state</c>.</summary>

@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Gorynych.Acp.Hosting;
 
 namespace Gorynych.Service;
 
@@ -19,18 +20,21 @@ internal interface INativeIngressStore
 
 /// <summary>One adapter connection, before compatibility conversion. A cursor
 /// only describes this retained window. It cannot acknowledge durable delivery.</summary>
-internal sealed class NativeIngress
+internal sealed partial class NativeIngress
 {
     internal readonly record struct Cursor(Guid Connection, string Root, long Position);
     internal sealed record Batch(Cursor Next, bool Gap, IReadOnlyList<NativeSessionUpdate> Updates);
     // Only the transcript returned by a successful resume from start. This is
     // not an installable snapshot of live sessions or service-owned evidence.
     internal sealed record ReplaySlice(Cursor End, IReadOnlyList<NativeSessionUpdate> History);
-    sealed record Entry(string Session, string? Owner, bool History, Guid? Interval, string? Json, int Bytes)
+    sealed record Entry(string Session, string? Owner, bool History, Guid? Interval, byte[]? Json, int Bytes)
     {
         internal bool AcceptedReplay;
+        internal bool RestrictsInput { get; init; }
+        internal bool PeerReset { get; init; }
+        internal bool? PeerQuiet { get; init; }
         internal NativeSessionUpdate Decode() => new(Session, Owner, JsonNode.Parse(Json!)!.AsObject())
-            { History = this.History, ForegroundInterval = Interval };
+            { History = this.History, ForegroundInterval = Interval, PeerReset = this.PeerReset };
     }
 
     int claimed;
@@ -47,8 +51,14 @@ internal sealed class NativeIngress
     readonly int maxEntries, maxBytes;
     long position, bytes;
 
-    internal NativeIngress(int maxEntries, int maxBytes)
+    internal bool FullCatalog { get; }
+    // A bounded number of simultaneous transfers is independent of the number
+    // of sessions in the directory and how many tabs have been opened before.
+    internal int ConcurrentOpenings => FullCatalog ? 64 : NativeDiscovery.Limit;
+
+    internal NativeIngress(int maxEntries, int maxBytes, bool fullCatalog = false)
     {
+        FullCatalog = fullCatalog;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxEntries);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBytes);
         this.maxEntries = maxEntries;
@@ -58,14 +68,20 @@ internal sealed class NativeIngress
     internal void Append(NativeSessionUpdate update)
     {
         // Freeze before the projection can mutate the patch. No external callbacks or I/O.
-        string json;
-        try { json = update.Update.ToJsonString(); }
+        // The window accounts for UTF-8 bytes. Retain the same bytes
+        // through decoding, including explicit nulls in partial updates.
+        byte[] json;
+        try { json = JsonSerializer.SerializeToUtf8Bytes(update.Update, Acp.V2.AcpV2JsonContext.Default.JsonObject); }
         catch (Exception e) when (e is JsonException or InvalidOperationException or ArgumentException)
         {
             lock (gate) Discontinue();
             return;
         }
-        Retain(update, json);
+        var restrictsInput = !update.History && update.OwnerSessionId is null &&
+            UpdateMetadata.Text(update.Update["sessionUpdate"]) == "session_info_update" &&
+            update.Update["_meta"] is JsonObject meta &&
+            UpdateMetadata.Text(meta[GorynychProtocol.MetaInteractivity]) == GorynychProtocol.InteractivityReadOnly;
+        Retain(update, json, restrictsInput);
     }
 
     // A close and reopen can reuse every entity ID on the same connection.
@@ -74,9 +90,23 @@ internal sealed class NativeIngress
     // The marker consumes a position and shares the window's eviction budget.
     // Success can arrive after live updates. Mark the original start, never
     // the position at which the RPC response happened to be processed.
-    internal Action BeginReplay(string root)
+    internal Action BeginReplay(string root) => BeginReplay(root, out _);
+
+    // The full read begins immediately after this particular opening. Any
+    // intervening reopen or forget invalidates it through Read's gap check.
+    internal Action BeginReplay(string root, out Cursor? after, bool follow = false)
     {
-        var marker = Retain(new(root, null, new()), null);
+        Entry? marker;
+        lock (gate)
+        {
+            marker = Retain(new(root, null, new()), null);
+            after = marker is null ? null : new(connection, root, position);
+            if (follow && after is { } start && marker is not null)
+            {
+                if (follows.Count >= ConcurrentOpenings) after = null;
+                else follows.Add(root, new(start, marker));
+            }
+        }
         return () =>
         {
             if (marker is not null)
@@ -113,9 +143,9 @@ internal sealed class NativeIngress
         return null;
     }
 
-    Entry? Retain(NativeSessionUpdate update, string? json)
+    Entry? Retain(NativeSessionUpdate update, byte[]? json, bool restrictsInput = false)
     {
-        var size = (long)Encoding.UTF8.GetByteCount(json ?? "") + Encoding.UTF8.GetByteCount(update.SessionId)
+        var size = (json?.LongLength ?? 0) + Encoding.UTF8.GetByteCount(update.SessionId)
             + Encoding.UTF8.GetByteCount(update.OwnerSessionId ?? "");
         lock (gate)
         {
@@ -125,12 +155,28 @@ internal sealed class NativeIngress
                 return null;
             }
             while (retained.Count >= maxEntries || bytes + size > maxBytes)
-                bytes -= retained.Dequeue().Bytes;
+            {
+                var old = retained.Dequeue();
+                bytes -= old.Bytes;
+                Evicted(old, position - retained.Count);
+            }
             var entry = new Entry(update.SessionId, update.OwnerSessionId, update.History,
-                update.ForegroundInterval, json, (int)size);
+                update.ForegroundInterval, json, (int)size)
+            {
+                RestrictsInput = restrictsInput || update.PeerReset, PeerReset = update.PeerReset,
+                PeerQuiet = FullCatalog && !update.History && update.OwnerSessionId is null
+                    ? UpdateMetadata.Text(update.Update["sessionUpdate"]) switch
+                    {
+                        "state_update" => UpdateMetadata.Text(update.Update["state"]) == "idle" &&
+                            update.Update["background"] is JsonArray { Count: 0 },
+                        "user_message" or "user_message_chunk" => false,
+                        _ => null,
+                    } : null,
+            };
             retained.Enqueue(entry);
             bytes += size;
             position++;
+            Changed(entry);
             return entry;
         }
     }
@@ -140,6 +186,7 @@ internal sealed class NativeIngress
         retained.Clear();
         bytes = 0;
         position++;
+        Changed(null);
     }
 
     internal Batch Read(string root, Cursor? after = null)

@@ -35,5 +35,6 @@
     <InternalsVisibleTo Include="Gorynych.Tests" />
     <InternalsVisibleTo Include="Gorynych.JournalProbe" />
     <InternalsVisibleTo Include="Gorynych.ReportHostProbe" />
+    <InternalsVisibleTo Include="Gorynych.PilotPair" />
   </ItemGroup>
 </Project>

@@ -15,6 +15,7 @@ internal sealed class UpstreamV2Session
     PromptExchange? prompt;
     bool foregroundActive;
     Guid? observedInterval;
+    bool observedRunning;
     Guid? observedAttachment;
     TaskCompletionSource? replay;
     bool replayComplete;
@@ -148,6 +149,11 @@ internal sealed class UpstreamV2Session
         legacyUserIds[nativeId] = legacyId;
     }
 
+    internal bool InNativeTurn(Guid interval)
+    {
+        lock (gate) return replay is null && foregroundActive && observedRunning && observedInterval == interval;
+    }
+
     public bool CanMatchSteerEcho(string nativeId)
     {
         lock (gate) return replay is null && foregroundActive && !legacyUserIds.ContainsKey(nativeId) &&
@@ -187,6 +193,7 @@ internal sealed class UpstreamV2Session
             }
             if (kind != "state_update") return (false, observedInterval);
             var state = UpdateMetadata.Text(row["state"]);
+            observedRunning = state == "running";
             if (state is "running" or "requires_action") return (false, observedInterval ??= Guid.NewGuid());
             var closing = state == "idle" ? observedInterval : null;
             observedInterval = null;
@@ -199,12 +206,32 @@ internal sealed class UpstreamV2Session
         lock (gate) replayComplete = false;
     }
 
-    public Task BeginReplay()
+    bool nativeFollow, previousFollow, nativeReply;
+    internal bool ReplayingChildren { get { lock (gate) return replay is not null && !nativeReply; } }
+
+    // Runs on the upstream wire reader before it can process another
+    // notification. EndReplay can run later on the request continuation.
+    internal void NativeReplayAnswered()
+    {
+        lock (gate) nativeReply = true;
+    }
+
+    internal void FollowCreation()
+    {
+        lock (gate) nativeFollow = true;
+    }
+
+    public bool NativeFollow { get { lock (gate) return nativeFollow; } }
+
+    public Task BeginReplay(bool follow = false)
     {
         lock (gate)
         {
             if (replay is not null)
                 throw new JsonRpcException(JsonRpcException.InvalidRequest, "This session is already replaying.");
+            previousFollow = nativeFollow;
+            nativeFollow = follow;
+            nativeReply = false;
             updates = new UpstreamV2Updates();
             replayComplete = false;
             chunked.Clear();
@@ -212,10 +239,11 @@ internal sealed class UpstreamV2Session
         }
     }
 
-    public void EndReplay()
+    public void EndReplay(bool accepted = true)
     {
         lock (gate)
         {
+            if (!accepted) nativeFollow = previousFollow;
             replay = null;
             pendingMessage = null;
         }

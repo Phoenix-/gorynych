@@ -13,6 +13,7 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
 {
     public string Name => adapter.Name;
     internal bool PrefersV2 => preferV2;
+    internal NativeIngress? Ingress { get; init; }
     internal Hosts.NativeHostShadow? Shadow { get; } = preferV2 ? new() : null;
     public string DisplayName => adapter.DisplayName;
     public PromptCapabilities PromptCapabilities => adapter.PromptCapabilities;
@@ -20,11 +21,13 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
     public void RefreshGenerationIdentity() => adapter.RefreshGenerationIdentity();
 
     public async Task<AgentInstance> StartAsync(CancellationToken ct) =>
-        Project(await adapter.StartAsync(ct), Name, preferV2: preferV2, shadow: Shadow);
+        Project(await adapter.StartAsync(ct), Name, preferV2: preferV2, shadow: Shadow, ingress: Ingress,
+            nativePermissions: Ingress is not null);
 
     internal static AgentInstance Project(AgentInstance native, string name, TimeProvider? time = null,
         bool preferV2 = true, Func<string, bool?>? holder = null, Action<NativeSessionUpdate>? observeNative = null,
-        Action<NativePromptBinding>? observeBinding = null, Hosts.NativeHostShadow? shadow = null, NativeIngress? ingress = null)
+        Action<NativePromptBinding>? observeBinding = null, Hosts.NativeHostShadow? shadow = null, NativeIngress? ingress = null,
+        bool nativePermissions = false)
     {
         var link = new DuplexLink();
         var (input, output) = link.AgentEnd;
@@ -38,6 +41,7 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
         var connection = new UpstreamV2Connection(local, upstream, name, clock, preferV2, holder)
         {
             ObserveNative = observeNative, ObserveBinding = observeBinding, Shadow = shadow, Ingress = ingress,
+            NativePermissions = nativePermissions,
         };
         connection.Start();
 
@@ -87,6 +91,9 @@ internal sealed class UpstreamV2Adapter(UpstreamAdapter adapter, bool preferV2 =
 internal readonly record struct NativeSessionUpdate(string SessionId, string? OwnerSessionId, JsonObject Update)
 {
     public bool History { get; init; }
+    // Only the host can identify a reset during an admitted tool refresh.
+    internal bool PeerReset { get; init; }
+    internal long Position { get; init; }
     // A connection-local interval, never a durable execution ID. A gap breaks attribution.
     public Guid? ForegroundInterval { get; init; }
 }
@@ -101,6 +108,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     // Observe before echo suppression and legacy conversion. This tap carries no authority
     // to commit, submit or acknowledge input. No payload copy on the normal path.
     internal NativeIngress? Ingress { get; init => field = value?.Claim(); }
+    internal bool NativePermissions { get; init; }
     internal Action<NativeSessionUpdate>? ObserveNative { get; init; }
     internal Hosts.NativeHostShadow? Shadow { get; init; }
     internal Action<NativePromptBinding>? ObserveBinding { get; init; }
@@ -111,6 +119,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     readonly ConcurrentDictionary<string, UpstreamV2Session> sessions = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> openSessions = new(StringComparer.Ordinal);
     readonly SubagentRouting subagents = new();
+    readonly Lock nativeRoutes = new();
     readonly ConcurrentDictionary<string, PromptWrite> promptWrites = new(StringComparer.Ordinal);
     readonly string peerStream = Guid.NewGuid().ToString("N");
     readonly SemaphoreSlim projectionGate = new(1, 1);
@@ -122,7 +131,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     readonly ConcurrentDictionary<string, TitleResponseBoundary> titleResponses = new(StringComparer.Ordinal);
     UpstreamAcpHandshake? handshake;
     bool peerTerminal;
-    const string SteeringMessageId = "gorynych/steeringMessageId";
+    const string SteeringMessageId = GorynychProtocol.MetaSteeringMessageId;
     bool steeringMessageIds;
     bool v2Steering;
     bool steeringClosing;
@@ -144,18 +153,25 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         local.RequestArrived = request =>
         {
             if (request.Method == AcpMethods.Agent.SessionPrompt && UpdateMetadata.Text(request.Params?["sessionId"]) is { } id)
-                promptWrites.TryAdd(id, new PromptWrite(request.Sequence));
+            {
+                if (Ingress?.IsKeyRoot(id) == true)
+                    (nativeWrites ??= new()).Arrived(request.Sequence);
+                else promptWrites.TryAdd(id, new PromptWrite(request.Sequence));
+            }
         };
         local.NotificationHandler = async (method, args) =>
         {
-            if (method == AcpMethods.Agent.SessionCancel && UpdateMetadata.Text(args?["sessionId"]) is { } id &&
-                promptWrites.TryGetValue(id, out var write))
-                await write.Written.Task;
+            if (method == AcpMethods.Agent.SessionCancel && UpdateMetadata.Text(args?["sessionId"]) is { } id)
+            {
+                if (nativeWrites is not null && Ingress?.IsKeyRoot(id) == true)
+                    await nativeWrites.ThroughLatest();
+                else if (promptWrites.TryGetValue(id, out var write)) await write.Written.Task;
+            }
             await upstream.SendNotificationAsync(method, args);
         };
         upstream.RequestArrived = request =>
         {
-            if (IsV2 && request.Method == AcpMethods.Client.SessionRequestPermission &&
+            if (IsV2 && !NativePermissions && request.Method == AcpMethods.Client.SessionRequestPermission &&
                 request.Params is JsonObject permission && UpdateMetadata.Text(permission["sessionId"]) is { } id &&
                 openSessions.ContainsKey(subagents.RootOf(id) ?? id))
                 Session(id).ProjectPermission(permission);
@@ -189,7 +205,8 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 jetbrains.Remove("air");
                 if (jetbrains.Count == 0) meta.Remove("jetbrains");
             }
-            if (name == "codex-acp") (meta ??= new JsonObject())[SteeringMessageId] = true;
+            if (name == "codex-acp" || NativePermissions && Ingress is not null && name == "claude-acp")
+                (meta ??= new JsonObject())[SteeringMessageId] = true;
             var v2 = new V2.ClientCapabilities { Meta = meta is { Count: > 0 } ? meta : null };
             // Both versions support the ordinary form elicitation that the conductor relays.
             if (v1.ClientCapabilities?.Elicitation?.Form is not null)
@@ -214,10 +231,20 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             if (selected is UpstreamAcpHandshake.Version1 && projected?["_meta"] is JsonObject legacyMeta)
                 legacyMeta.Remove(PromptAcceptance);
             v2Steering = selected is UpstreamAcpHandshake.Version2 && AcpSteering.Supports(projected);
+            if (projected?["_meta"] is JsonObject localMeta)
+            {
+                localMeta.Remove(WorkCancel);
+                localMeta.Remove(OrderedSettings);
+                if (selected is UpstreamAcpHandshake.Version2 && Ingress is { FullCatalog: true })
+                {
+                    localMeta[WorkCancel] = true;
+                    localMeta[OrderedSettings] = true;
+                }
+            }
             if (v2Steering && projected?["_meta"] is JsonObject extensions)
             {
                 steeringMessageIds = extensions[SteeringMessageId] is JsonValue flag && flag.TryGetValue<bool>(out var ids) && ids;
-                extensions.Remove(SteeringMessageId);
+                if (!NativePermissions || Ingress is null || !steeringMessageIds) extensions.Remove(SteeringMessageId);
             }
             UpstreamAcp.MarkOptions(projected!.AsObject(), selected.SupportsOptions);
             Volatile.Write(ref handshake, selected);
@@ -226,10 +253,34 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         }
         var parameters = request.Params as JsonObject;
         var sessionId = UpdateMetadata.Text(parameters?["sessionId"]);
+        if (Ingress is not null && request.Method is V2.AcpMethods.Agent.TerminalCancel or V2.AcpMethods.Agent.ToolCallCancel)
+            return await ForwardNativeCancelAsync(request.Method, parameters, sessionId, ct);
+        if (Ingress is { FullCatalog: true } && sessionId is not null &&
+            request.Method is AcpMethods.Agent.SessionSetConfigOption or "session/set_title")
+            return await ForwardNativeSettingAsync(request.Method, sessionId, parameters!, ct);
+        if (request.Method == GorynychProtocol.MethodSteering && NativePermissions && Ingress is not null)
+            return await ForwardNativeSteerAsync(parameters, sessionId, ct);
+        if (Ingress is not null && request.Method == AcpMethods.Agent.SessionList &&
+            parameters?["_meta"] is JsonObject listing && listing.Remove(Hosts.NativeHostRead.Key, out var purpose))
+            return await ListPilotAsync(parameters, listing, purpose, ct);
+        if (Ingress is not null && request.Method == AcpMethods.Agent.SessionNew &&
+            parameters?["_meta"] is JsonObject creation &&
+            creation.Remove(Hosts.NativeHostRead.Key, out var reservation))
+            return UpdateMetadata.Text(reservation) == "pilot"
+                ? await CreatePilotAsync(request, parameters, creation, ct)
+                : await CreateWithKeysAsync(request, parameters, creation, reservation, ct);
         if (request.Method == AcpMethods.Agent.SessionPrompt && sessionId is not null)
         {
             try
             {
+                if (nativeWrites is not null && Ingress?.IsKeyRoot(sessionId) == true)
+                {
+                    await nativeWrites.Before(request.Sequence);
+                    if (parameters!.ContainsKey("idempotencyKey"))
+                        return await SubmitNativeKeyAsync(sessionId, request, ct);
+                }
+                if (Ingress is not null && parameters!.ContainsKey("idempotencyKey"))
+                    throw Conductor.NativeHistoryUnavailable();
                 return IsV2
                     ? await PromptAsync(Session(sessionId), sessionId, request, ct)
                     : await SendPromptAsync(sessionId, request, ct);
@@ -286,12 +337,16 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         if (request.Method is AcpMethods.Agent.SessionNew or AcpMethods.Agent.SessionResume)
         {
             UpstreamV2Projection.UpgradeMcpServers(parameters);
+            if (Ingress is { FullCatalog: true } && parameters?["mcpServers"] is JsonArray { Count: > 0 } tools)
+                NativePeerApprovals.Automatic(tools);
             var opening = sessionId is not null && openSessions.TryAdd(sessionId, 0);
             try
             {
                 var opened = await upstream.SendRequestAsync(request.Method, request.Params, ct);
                 var id = sessionId ?? UpdateMetadata.Text(opened?["sessionId"]);
-                if (id is not null) openSessions.TryAdd(id, 0);
+                if (id is not null && openSessions.TryAdd(id, 0) && request.Method == AcpMethods.Agent.SessionNew &&
+                    NativePermissions && Ingress is not null && v2Steering && steeringMessageIds)
+                    Session(id).FollowCreation();
                 return OpenResult(opened, id, request);
             }
             catch
@@ -301,13 +356,45 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
             }
         }
 
-        var result = await upstream.SendRequestAsync(request.Method, request.Params, ct);
+        JsonNode? result;
+        if (Ingress is { } ingress && request.Method == AcpMethods.Agent.SessionClose &&
+            parameters?["_meta"] is JsonObject close && close.Remove(Hosts.NativeHostRead.Key, out var raw))
+        {
+            if (sessionId is null || Hosts.NativeHostRead.InputCursor(raw, sessionId) is not { } cursor)
+                return Hosts.NativeHostRead.ViewerCloseRefused();
+            if (close.Count == 0) parameters.Remove("_meta");
+            // New work may already be visible in the host while the service
+            // still sees idle. Check under the actual upstream writer.
+            bool admitted = false;
+            try
+            {
+                await upstream.ForwardRequestAsync(request.Method, parameters, () => admitted = ingress.Unchanged(cursor), ct);
+            }
+            catch (JsonRpcException) when (!admitted) { return Hosts.NativeHostRead.ViewerCloseRefused(); }
+            result = new JsonObject(); // Never copy an agent's private-looking outcome into the host reply.
+        }
+        else result = await upstream.SendRequestAsync(request.Method, request.Params, ct);
         if (sessionId is not null && request.Method is AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete)
         {
             if (v2Steering && sessions.TryGetValue(sessionId, out var closing)) await FinishSteerBufferAsync(closing);
             ForgetSession(sessionId);
         }
         return result;
+    }
+
+    // The catalog bypasses the legacy update queue. Preserve the position
+    // of commands returned inline relative to later command replacements.
+    void PublishNativeCommands(string root, JsonNode? reply)
+    {
+        if (Ingress is { FullCatalog: true } ingress && reply is JsonObject obj &&
+            obj["availableCommands"] is JsonArray commands)
+        {
+            obj.Remove("availableCommands");
+            ingress.Append(new(root, null, new JsonObject
+            {
+                ["sessionUpdate"] = "available_commands_update", ["availableCommands"] = commands,
+            }));
+        }
     }
 
     JsonNode? OpenResult(JsonNode? result, string? id, JsonRpcRequest request)
@@ -326,33 +413,149 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         return result;
     }
 
+    bool RequestsNativeHistory(JsonObject parameters) => Ingress is not null && parameters["_meta"] is JsonObject options &&
+        (options[Hosts.NativeHostRead.Key] is JsonValue flag &&
+            (flag.TryGetValue<bool>(out var enabled) && enabled || UpdateMetadata.Text(flag) == "follow") ||
+            Hosts.NativeHostRead.RelayId(options[Hosts.NativeHostRead.Key]) is not null);
+
     async Task<JsonNode?> LoadAsync(UpstreamV2Session session, JsonObject parameters, JsonRpcRequest request, CancellationToken ct)
     {
         var sessionId = (string)parameters["sessionId"]!;
         if (v2Steering) await FinishSteerBufferAsync(session);
-        var replay = session.BeginReplay();
-        var acceptReplay = Ingress?.BeginReplay(sessionId);
-        if (name == "codex-acp" || Ingress is not null || ObserveNative is not null || ObserveBinding is not null || Shadow?.Current is not null)
-            foreach (var (child, projected) in sessions)
-                if (subagents.RootOf(child) == sessionId) projected.ResetReplayCompletion();
-        var opening = openSessions.TryAdd(sessionId, 0);
+        // Private load option on the test host link only. Do not send it to the agent.
+        var requestStart = RequestsNativeHistory(parameters);
+        var option = requestStart ? parameters["_meta"]?[Hosts.NativeHostRead.Key] : null;
+        var transfer = Hosts.NativeHostRead.RelayId(option);
+        var follow = transfer is not null || UpdateMetadata.Text(option) == "follow";
+        NativeIngress.Relay? relay = null;
+        bool accepted = false;
+        if (requestStart) parameters["_meta"]!.AsObject().Remove(Hosts.NativeHostRead.Key);
+        NativeIngress.Cursor? after = null;
+        Task? replay = null;
+        bool opening;
+        Action? acceptReplay = null;
+        // A direct opening and a child's first announcement compete for
+        // the same address. Register the marker and root together.
+        lock (nativeRoutes)
+        {
+            if (follow && subagents.RootOf(sessionId) is not null) throw Conductor.NativeHistoryUnavailable();
+            if (transfer is { } id)
+                relay = Ingress!.StagePeerRefresh(sessionId, id, openSessions.ContainsKey(sessionId));
+            if (relay is null)
+            {
+                replay = session.BeginReplay(follow);
+                try
+                {
+                    if (transfer is { } startId)
+                        relay = Ingress!.StartRelay(sessionId, startId, openSessions.ContainsKey(sessionId));
+                    else acceptReplay = Ingress?.BeginReplay(sessionId, out after, follow);
+                }
+                catch { session.EndReplay(false); throw; }
+            }
+            opening = openSessions.TryAdd(sessionId, 0);
+        }
+        void ResetChildren()
+        {
+            if (name == "codex-acp" || Ingress is not null || ObserveNative is not null || ObserveBinding is not null || Shadow?.Current is not null)
+                foreach (var (child, projected) in sessions)
+                    if (subagents.RootOf(child) == sessionId) projected.ResetReplayCompletion();
+        }
+        // The adapter can still report a live update on the original
+        // subscription while this request waits behind a different write.
+        // Begin classifying history only after that final admission.
+        bool BeginRefresh()
+        {
+            lock (nativeRoutes)
+            {
+                if (!openSessions.ContainsKey(sessionId) || sessions.GetValueOrDefault(sessionId) != session ||
+                    !Ingress!.AdmitPeerRefresh(relay!)) return false;
+                replay = session.BeginReplay(follow);
+                ResetChildren();
+                return true;
+            }
+        }
+        if (replay is not null) ResetChildren();
         try
         {
             parameters["replayFrom"] = new JsonObject { ["type"] = "start" };
             UpstreamV2Projection.UpgradeMcpServers(parameters);
-            var result = await upstream.SendRequestAsync(V2.AcpMethods.Agent.SessionResume, parameters, ct);
-            await WaitForPeerAsync(replay, ct);
+            JsonNode? result;
+            if (requestStart)
+            {
+                // Check on the ordered RPC reader. A late marker must not turn
+                // a successful but incomplete response into a complete opening.
+                bool marked = false;
+                void Receipt(JsonNode? reply)
+                {
+                    marked = replay?.IsCompletedSuccessfully == true;
+                    if (relay is not null)
+                    {
+                        Ingress!.EndRelay(relay, marked,
+                            reply is JsonObject answer ? Conductor.ReadOnlyOf(answer["_meta"]) : null);
+                        marked &= !relay.Failed;
+                        after = relay.End;
+                    }
+                    else if (follow) marked &= after is { } cursor && Ingress!.SealFollowReply(cursor);
+                    if (follow && marked)
+                    {
+                        session.NativeReplayAnswered();
+                        PublishNativeCommands(sessionId, reply);
+                    }
+                }
+                if (relay is not null && parameters["mcpServers"] is JsonArray { Count: > 0 } tools)
+                {
+                    if (relay.Idle is null && !(relay.Automatic && opening && !relay.Repeat))
+                        throw Conductor.NativeHistoryUnavailable();
+                    if (Ingress is { FullCatalog: true }) NativePeerApprovals.Automatic(tools);
+                }
+                var pending = relay?.Idle is not null
+                    ? await upstream.StartForwardRequestAsync(V2.AcpMethods.Agent.SessionResume, parameters,
+                        BeginRefresh, ct, Receipt)
+                    : await upstream.StartRequestWithResultObserverAsync(V2.AcpMethods.Agent.SessionResume,
+                        parameters, Receipt, ct);
+                result = await pending;
+                if (!marked || result is not JsonObject)
+                    throw new JsonRpcException(JsonRpcException.InternalError, "Incomplete native replay response.");
+            }
+            else
+            {
+                result = await upstream.SendRequestAsync(V2.AcpMethods.Agent.SessionResume, parameters, ct);
+                await WaitForPeerAsync(replay!, ct);
+            }
             if (result is JsonObject obj) obj["sessionId"] = sessionId;
             var opened = OpenResult(result, sessionId, request);
             acceptReplay?.Invoke();
+            if (requestStart && opened is JsonObject response)
+            {
+                if (after is not { } start) throw new JsonRpcException(JsonRpcException.InternalError,
+                    "No retained start for this opening.");
+                // Only this bridge can supply the position. Overwrite any agent-supplied value.
+                (response["_meta"] ??= new JsonObject())[Hosts.NativeHostRead.Key] = new JsonObject
+                {
+                    ["connection"] = start.Connection.ToString("D"), ["position"] = start.Position,
+                };
+                if (follow && NativePermissions)
+                {
+                    if (relay is null) Ingress!.RememberOpening(start, response.ToJsonString());
+                    else if (relay.CanRetake && relay.Start is { } origin)
+                    {
+                        var saved = response.DeepClone();
+                        saved["_meta"]![Hosts.NativeHostRead.Key]!["position"] = origin.Position;
+                        Ingress!.RememberRelay(relay, saved.ToJsonString());
+                    }
+                }
+            }
+            accepted = true;
             return opened;
         }
         catch
         {
+            if (relay is not null) Ingress!.EndRelay(relay, false);
+            else if (follow && after is { } start) Ingress!.DiscardOpening(start);
             if (opening) ForgetSession(sessionId);
             throw;
         }
-        finally { session.EndReplay(); }
+        finally { if (replay is not null) session.EndReplay(accepted); }
     }
 
     void ForgetSession(string id)
@@ -475,6 +678,7 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
 
     void PromptWritten(string sessionId, long sequence)
     {
+        nativeWrites?.Complete(sequence);
         if (promptWrites.TryGetValue(sessionId, out var write) && write.Sequence == sequence &&
             promptWrites.TryRemove(new KeyValuePair<string, PromptWrite>(sessionId, write)))
             write.Written.TrySetResult();
@@ -563,6 +767,20 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
         {
             var sessionId = UpdateMetadata.Text(args?["sessionId"]);
             var root = sessionId is null ? null : subagents.RootOf(sessionId);
+            // This isolated host has only v2 readers. The v1 projection
+            // would conflate the question and tool titles, drop the
+            // explanation and reject command subjects. Never relabel a
+            // child's permission as a question from the root.
+            if (NativePermissions && request.Method == AcpMethods.Client.SessionRequestPermission)
+            {
+                if (sessionId is null || root is not null || !openSessions.ContainsKey(sessionId) ||
+                    args is not JsonObject permission || !NativePermission(permission) || Ingress is not { } ingress)
+                    return new JsonObject { ["outcome"] = new JsonObject { ["outcome"] = "cancelled" } };
+                var (connection, position) = ingress.Boundary();
+                var decision = await local.SendRequestAsync(request.Method, permission, ct);
+                return ingress.CoversInput(new(connection, sessionId, position)) ? decision
+                    : new JsonObject { ["outcome"] = new JsonObject { ["outcome"] = "cancelled" } };
+            }
             // The v1 client may have only the owning session attached. The native
             // request still receives its answer on the original JSON-RPC ID.
             if (root is not null && args is JsonObject parameters) parameters["sessionId"] = root;
@@ -572,6 +790,28 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 return new JsonObject { ["outcome"] = new JsonObject { ["outcome"] = "cancelled" } };
         }
         return await local.SendRequestAsync(request.Method, args, ct);
+    }
+
+    static bool NativePermission(JsonObject request)
+    {
+        if (request.ContainsKey("toolCall") || string.IsNullOrWhiteSpace(UpdateMetadata.Text(request["title"])) ||
+            request["subject"] is not JsonObject subject || request["options"] is not JsonArray options)
+            return false;
+        // A hidden choice must not share the ID of an offered one. Check
+        // before any session or persistence policy can remove an option.
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in options)
+            if (item is not JsonObject option || UpdateMetadata.Text(option["optionId"]) is not { } id ||
+                string.IsNullOrWhiteSpace(id) || !ids.Add(id) || UpdateMetadata.Text(option["kind"]) is null)
+                return false;
+        return UpdateMetadata.Text(subject["type"]) switch
+        {
+            "tool_call" => subject["toolCall"] is JsonObject call &&
+                !string.IsNullOrWhiteSpace(UpdateMetadata.Text(call["toolCallId"])),
+            "command" => !string.IsNullOrWhiteSpace(UpdateMetadata.Text(subject["command"])) &&
+                UpdateMetadata.Text(subject["cwd"]) is { } cwd && Path.IsPathFullyQualified(cwd),
+            _ => false,
+        };
     }
 
     async Task ClientNotificationAsync(string method, JsonNode? args)
@@ -617,7 +857,28 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
     {
         var owner = subagents.RootOf(id);
         var session = Session(id);
-        var ownerReplaying = owner is not null && sessions.TryGetValue(owner, out var parent) && parent.Reopening;
+        var ownerReplaying = owner is not null && sessions.TryGetValue(owner, out var parent) && parent.ReplayingChildren;
+        var announcement = SubagentRouting.Announcement(update);
+        if (announcement is { Length: > 0 } address && batch is null && Ingress is { } ingress &&
+            sessions.TryGetValue(owner ?? id, out var followed) && followed.NativeFollow)
+        {
+            var root = owner ?? id;
+            lock (nativeRoutes)
+            {
+                if (openSessions.ContainsKey(root) &&
+                    (openSessions.ContainsKey(address) || !subagents.Announce(id, address, root)))
+                {
+                    // Future packets for this ID would have two possible
+                    // destinations. Fence both streams before the next row.
+                    ingress.Forget(root);
+                    var other = subagents.RootOf(address) ?? address;
+                    if (other != root && openSessions.ContainsKey(other)) ingress.Forget(other);
+                    return;
+                }
+            }
+            announcement = null;
+        }
+        bool relayedHistory = false;
         var subscription = Shadow?.Current;
         if (Ingress is not null || ObserveNative is not null || ObserveBinding is not null || subscription is not null)
         {
@@ -626,8 +887,9 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                 batch?.IsHistory(id, update));
             // _session/read is a separate, possibly filtered or incremental view.
             // Never mix its staged rows into the live connection checkpoint.
-            if (batch is null)
-                Ingress?.Append(new(id, observedOwner, update) { History = history, ForegroundInterval = interval });
+            if (batch is null && Ingress is { } source)
+                relayedHistory = await source.AppendAsync(new(id, observedOwner, update)
+                    { History = history, ForegroundInterval = interval });
             subscription?.Publish(new(id, observedOwner, update.DeepClone().AsObject())
             {
                 History = history, ForegroundInterval = interval,
@@ -638,11 +900,22 @@ internal sealed partial class UpstreamV2Connection(JsonRpcConnection local, Json
                     History = history, ForegroundInterval = interval,
                 });
         }
-        if (SubagentRouting.Announcement(update) is { Length: > 0 } child)
+        if (announcement is { Length: > 0 } child)
         {
             var root = owner ?? id;
             if (openSessions.ContainsKey(root) && !openSessions.ContainsKey(child))
                 subagents.Announce(id, child, root);
+        }
+        // The native subscription owns this child through its root. A
+        // down-converted copy with only the child's address would look like
+        // a separate session to the conductor and create a second journal.
+        // A streamed native opening already has its own ordered reader.
+        // Projecting its history to v1 would build a second tool transcript.
+        if (relayedHistory || owner is not null && batch is null &&
+            sessions.TryGetValue(owner, out var direct) && direct.NativeFollow)
+        {
+            session.ObserveBoundary(update);
+            return;
         }
         if (owner is null && batch is null && !session.Reopening &&
             UpdateMetadata.Text(update["sessionUpdate"]) is "user_message" or "user_message_chunk" &&

@@ -116,6 +116,8 @@ Claude Code и Codex поддерживаются полностью, Oh My Pi �
   каждым агентом.
 - [Messaging](docs/messaging.md): как сессии общаются между собой.
 - [External clients](docs/external-clients.md): Zed, другая машина, агенты вне Горыныча.
+- [Native sessions](docs/native-sessions.md) описывает, как включить локальный режим
+  ACP v2 для Codex и Claude с историей из адаптеров и межагентской связью по выбору.
 - [Design](docs/design.md): архитектура, решения и пробы, на которых они основаны.
 - [Similar solutions](docs/similar-solutions.md): T3 Code, herder, Orca, herdr и другие, и
   чем от них отличается Горыныч (на английском).

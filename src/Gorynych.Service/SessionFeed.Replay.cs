@@ -60,6 +60,7 @@ internal sealed partial class SessionFeed
     // A reopening watcher can still answer requests. Its updates are delivered in the tail.
     ClientConnection[] PublishingClients()
     {
+        if (NativeHistoryOnly) return [];
         lock (clientsGate) return clients.Where(c => !c.Rpc.IsClosed && !replayTails.ContainsKey(c)).ToArray();
     }
 
@@ -133,6 +134,8 @@ internal sealed partial class SessionFeed
             using var phase = timing.Measure(OpenPhase.Journal);
             ct.ThrowIfCancellationRequested();
             if (Retired) return Journal.LastPosition;
+            CheckJournalPosition(after);
+            if (PendingJournalRepair is not null) throw RecoveryUnavailable();
             if (client.IsV2 && after is not null && Journal.ReplayGap)
                 throw new JsonRpcException(JsonRpcException.InternalError,
                     "The cached history is missing an update. A complete replay is unavailable.");

@@ -393,7 +393,16 @@ public sealed class UpstreamSessionReadTests
     [DataRow(false, false)]
     [DataRow(true, false)]
     [DataRow(true, true)]
-    public async Task ReopenWaitsForTheCancelledReadBeforeAcceptingNativeReplay(bool v2, bool peerHangs)
+    public Task ReopenWaitsForTheCancelledReadBeforeAcceptingNativeReplay(bool v2, bool peerHangs) =>
+        CheckCancelledReadAsync(v2, peerHangs, waitForPoll: false);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task PollAfterTimedOutOpenUsesTheLastCommittedCursor(bool v2) =>
+        CheckCancelledReadAsync(v2, peerHangs: true, waitForPoll: true);
+
+    static async Task CheckCancelledReadAsync(bool v2, bool peerHangs, bool waitForPoll)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var clock = new ManualTime();
@@ -402,6 +411,7 @@ public sealed class UpstreamSessionReadTests
         var settle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var lateFrameWritten = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int opens = 0, reads = 0;
+        string? retryCursor = null;
         var adapter = new ScriptedAdapter(v2 ? "codex-acp" : "claude-acp", async (agent, request, ct) =>
         {
             if (request.Method == AcpMethods.Agent.Initialize) return ReadInitialization(v2);
@@ -419,7 +429,17 @@ public sealed class UpstreamSessionReadTests
                 return new JsonObject();
             }
             Assert.AreEqual("_session/read", request.Method);
-            if (Interlocked.Increment(ref reads) == 1) return new JsonObject { ["cursorId"] = "first" };
+            int read = Interlocked.Increment(ref reads);
+            if (read == 1) return new JsonObject { ["cursorId"] = "first" };
+            // A timed-out open leaves the reader active. Its next poll
+            // can win the race with the next open. Only read 2 was cancelled
+            // by the first reopen and may emit the frame under test.
+            if (read > 2)
+            {
+                retryCursor = (string?)request.Params?["replayFrom"]?["cursorId"];
+                await ReplyAsync(agent, Session, "fresh poll");
+                return new JsonObject { ["cursorId"] = "next" };
+            }
             using var registration = ct.Register(() => cancelled.TrySetResult());
             staged.TrySetResult();
             await settle.Task.WaitAsync(limit.Token);
@@ -451,8 +471,25 @@ public sealed class UpstreamSessionReadTests
             Assert.AreEqual(1, opens, "the deadline also preserves the replay boundary");
         }
 
+        if (waitForPoll)
+        {
+            // Advancing to the open timeout also wakes the poll timer.
+            // If control still held the gate, the loop scheduled a new tick.
+            var tick = TimeSpan.FromSeconds(4);
+            bool PollStarted() => clock.WaitingFor(UpstreamV2Connection.ReadTimeout) > 0;
+            await LinkHarness.Until(() => PollStarted() || clock.WaitingFor(tick) > 0, "follow after timeout");
+            if (!PollStarted()) clock.Advance(tick);
+            await LinkHarness.Until(PollStarted, "the next poll is waiting for the cancelled read");
+            Assert.AreEqual(2, Volatile.Read(ref reads));
+        }
         settle.TrySetResult();
         await lateFrameWritten.Task.WaitAsync(limit.Token);
+        if (waitForPoll)
+        {
+            await LinkHarness.Until(() => link.Updates.Contains("fresh poll"), "third read published");
+            Assert.AreEqual(3, Volatile.Read(ref reads));
+            Assert.AreEqual("first", retryCursor);
+        }
         if (peerHangs) await link.OpenAsync(Session, limit.Token);
         else await opening;
         Assert.AreEqual(2, opens);

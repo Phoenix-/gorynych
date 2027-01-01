@@ -177,6 +177,7 @@ public sealed class ManagementCliTests
         var blocked = await cli.RunAsync("acp", "--agent", "codex", "--pipe", cli.Pipe, "--data", cli.Data);
         Assert.AreEqual(1, blocked.ExitCode);
         StringAssert.Contains(blocked.Error, "stop --all");
+        StringAssert.Contains(blocked.Error, "start --all");
 
         var start = await cli.RunAsync("start", "--all", "--pipe", cli.Pipe, "--data", cli.Data);
         Assert.AreEqual(0, start.ExitCode, start.Error + start.Out);

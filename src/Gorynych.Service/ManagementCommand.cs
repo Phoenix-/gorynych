@@ -105,7 +105,10 @@ internal static class ManagementCommand
         if (result?["stopped"] is not JsonValue flag || !flag.TryGetValue<bool>(out var stopped) || !stopped)
         {
             var blockers = result?["blockers"] as JsonArray ?? [];
-            Console.Error.WriteLine($"gorynych stop: {(string?)result?["reason"] ?? "active work would be interrupted"}; nothing was stopped or cancelled.");
+            var reason = (string?)result?["reason"] ?? "active work would be interrupted";
+            if (!reason.Contains("nothing was stopped", StringComparison.Ordinal))
+                reason += "; nothing was stopped or cancelled";
+            Console.Error.WriteLine($"gorynych stop: {reason}.");
             foreach (var blocker in blockers.OfType<JsonObject>()) PrintBlocker(blocker);
             if (blockers.Count > 0)
                 Console.Error.WriteLine(wait

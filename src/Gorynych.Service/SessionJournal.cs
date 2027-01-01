@@ -158,7 +158,8 @@ public sealed partial class SessionJournal
         }
     }
 
-    string TrimmedPath => path + ".trimmed";
+    internal static string TrimmedPathFor(string journal) => journal + ".trimmed";
+    string TrimmedPath => TrimmedPathFor(path);
 
     /// <summary>True when the journal holds any part of a native turn: a message, a thought, a tool call or a plan, except local-command updates.</summary>
     public bool HasTurns
@@ -728,12 +729,15 @@ public sealed partial class SessionJournal
     public void Replace(IEnumerable<JsonNode> entries, DateTimeOffset now, string? mark, bool trimmed) =>
         ReplaceCore(entries, now, mark, trimmed);
 
-    void ReplaceCore(IEnumerable<JsonNode> entries, DateTimeOffset now, string? mark, bool trimmed, long? committedPosition = null)
+    void ReplaceCore(IEnumerable<JsonNode> entries, DateTimeOffset now, string? mark, bool trimmed,
+        long? committedPosition = null, long floor = 0, string? expectedFile = null)
     {
         bool changed;
         lock (gate)
         {
             using var held = JournalLock();
+            if (expectedFile is not null && FileDigestUnderLease() != expectedFile)
+                throw new IOException("Journal changed while loading native history");
             var prior = Load(held);
             if (activeTail) throw new IOException("Journal has an incomplete append in progress");
             var hadTurns = turns;
@@ -751,6 +755,12 @@ public sealed partial class SessionJournal
                         throw new IOException("Journal changed before replacement");
                 }
                 list = entries.ToList();
+                if (expectedFile is not null)
+                {
+                    last = Math.Max(last, floor);
+                    if (list.Count == 0 || last > long.MaxValue - list.Count)
+                        throw new IOException("No safe journal position after replacement");
+                }
                 PrepareBatch(list, committedPosition);
                 held.AdvanceRevision();
                 if (guard is not null)
@@ -772,6 +782,8 @@ public sealed partial class SessionJournal
                 var all = SerializeRows(writeV2Records ? normalized : list);
                 turns = normalized.Any(IsTurn);
                 Compact(all, all.Count > maxEntries, writeMarker: false, out var compactTrimmed);
+                if (expectedFile is not null && compactTrimmed)
+                    throw new IOException("Native history exceeds the journal limit");
                 if (guard is not null) AtomicFile.ReplaceExistingLines(path, all, Encoding.UTF8);
                 else
                 {
@@ -793,6 +805,12 @@ public sealed partial class SessionJournal
                 {
                     AtomicFile.WriteAllText(MarkPath, mark, Encoding.UTF8);
                     this.mark = mark; markRead = true;
+                }
+                else if (expectedFile is not null)
+                {
+                    File.Delete(MarkPath);
+                    this.mark = null;
+                    markRead = true;
                 }
                 File.Delete(TrimmedPath);
                 unmarkedGap = false;

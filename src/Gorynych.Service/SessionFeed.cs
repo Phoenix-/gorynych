@@ -10,7 +10,7 @@ namespace Gorynych.Service;
 /// keeps journal order, live delivery and replay consistent. A client that attaches during
 /// a replay sees the whole history and then every later update exactly once.
 /// </summary>
-internal sealed partial class SessionFeed(string sessionId, SessionJournal journal)
+internal sealed partial class SessionFeed(string sessionId, SessionJournal? journal)
 {
     // Both state ownership and delivery are serialized by gate, so a late host-loss callback
     // cannot replace a newer host's already-delivered observation.
@@ -41,20 +41,21 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     }
     PendingEarlyIdle? pendingEarlyIdle;
     bool strictIdleFromEarly;
-    long assignmentEvidenceEpoch;
+    // Invalidated for every removed route, even when the same RPC is reused.
+    long routeEvidenceEpoch;
     (string Id, string Generation, string Prompt, JsonRpcConnection Route)? initialAssignmentTurn;
-    internal long AssignmentEvidenceEpoch { get { lock (nativeActivityGate) return assignmentEvidenceEpoch; } }
+    internal long RouteEvidenceEpoch { get { lock (nativeActivityGate) return routeEvidenceEpoch; } }
     internal void InvalidateAssignmentEvidence(JsonRpcConnection source)
     {
-        lock (nativeActivityGate) { assignmentEvidenceEpoch++; if (initialAssignmentTurn?.Route == source) { initialAssignmentTurn = null; strictIdleEligible = false; } if (pendingEarlyIdle?.Route == source) pendingEarlyIdle = null; if (strictLoadedIdleRoute == source) { strictLoadedIdleRoute = null; strictIdleFromEarly = false; } }
+        lock (nativeActivityGate) { routeEvidenceEpoch++; if (initialAssignmentTurn?.Route == source) { initialAssignmentTurn = null; strictIdleEligible = false; } if (pendingEarlyIdle?.Route == source) pendingEarlyIdle = null; if (strictLoadedIdleRoute == source) { strictLoadedIdleRoute = null; strictIdleFromEarly = false; } }
     }
     internal void BeginEarlyIdleCandidate(long epoch, string id, string generation, string prompt, JsonRpcConnection source)
     {
-        lock (nativeActivityGate) if (assignmentEvidenceEpoch == epoch) pendingEarlyIdle = new(id, generation, prompt, source, epoch);
+        lock (nativeActivityGate) if (routeEvidenceEpoch == epoch) pendingEarlyIdle = new(id, generation, prompt, source, epoch);
     }
     internal void ObserveInitialAssignmentTurn(long epoch, long responseFence, string id, string generation, string prompt, JsonRpcConnection source, string? nativeTurn = null)
     {
-        lock (nativeActivityGate) if (assignmentEvidenceEpoch == epoch)
+        lock (nativeActivityGate) if (routeEvidenceEpoch == epoch)
         {
             initialAssignmentTurn = (id, generation, prompt, source); strictLoadedIdleRoute = null; strictIdleFromEarly = false;
             strictIdleEligible = responseFence >= 0 && assignmentActivityFence == responseFence && !AgentTurnRunning && Asking == 0 && PendingRequests == 0;
@@ -71,7 +72,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     {
         if (pending.Terminal && pending.Seen && !pending.Revoked && pending.NativeTurn is not null &&
             pending.TerminalTurn == pending.NativeTurn && pending.EarlyFence >= 0 && pending.EarlyFence == pending.ResponseFence &&
-            assignmentActivityFence == pending.ResponseFence && pending.Epoch == assignmentEvidenceEpoch && strictIdleEligible &&
+            assignmentActivityFence == pending.ResponseFence && pending.Epoch == routeEvidenceEpoch && strictIdleEligible &&
             initialAssignmentTurn is { } fact && fact.Route == pending.Route && fact.Prompt == pending.Prompt &&
             fact.Id == pending.Id && fact.Generation == pending.Generation && evidencePrompts <= 1 &&
             !AgentTurnRunning && Asking == 0 && PendingRequests == 0)
@@ -81,7 +82,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     {
         lock (nativeActivityGate)
         {
-            if (pendingEarlyIdle is not { } pending || pending.Route != source || pending.Prompt != prompt || pending.Epoch != assignmentEvidenceEpoch) return;
+            if (pendingEarlyIdle is not { } pending || pending.Route != source || pending.Prompt != prompt || pending.Epoch != routeEvidenceEpoch) return;
             if (!revoked)
             {
                 if (pending.Seen || pending.Revoked || pending.EarlyFence < 0) return;
@@ -105,7 +106,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         lock (nativeActivityGate)
         {
             if (discontinuity) { assignmentActivityFence++; strictIdleEligible = false; }
-            if (strict && pendingEarlyIdle is { } pending && pending.Route == source && pending.Epoch == assignmentEvidenceEpoch && !pending.Terminal)
+            if (strict && pendingEarlyIdle is { } pending && pending.Route == source && pending.Epoch == routeEvidenceEpoch && !pending.Terminal)
                 pending.EarlyFence = assignmentActivityFence;
             strictIdleFromEarly = false;
             strictLoadedIdleRoute = strict && strictIdleEligible && initialAssignmentTurn?.Route == source &&
@@ -133,7 +134,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 !ReferenceEquals(completeBackgroundRoute, route.Rpc) || completeBackgroundStream != bg.Stream || backgroundUse || knownBackgroundUse ||
                 initialAssignmentTurn is not { } fact || fact.Route != route.Rpc || fact.Id != id || fact.Generation != generation || !strictIdleEligible ||
                 TurnGate.CurrentCount != 1 || evidencePrompts != 0 || AgentTurnRunning || Asking != 0 || PendingRequests != 0) return null;
-            return new ClaudeObservationFence(route.Rpc, route.HostId, fact.Prompt, assignmentEvidenceEpoch, assignmentActivityFence, bg.Stream, bg.Revision);
+            return new ClaudeObservationFence(route.Rpc, route.HostId, fact.Prompt, routeEvidenceEpoch, assignmentActivityFence, bg.Stream, bg.Revision);
         }
     }
 
@@ -186,12 +187,17 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     }
     internal int UsersOutsideBackground
     {
-        get { lock (nativeActivityGate) return Users - (backgroundUse ? 1 : 0) - (knownBackgroundUse ? 1 : 0); }
+        get
+        {
+            lock (nativeActivityGate)
+                return Volatile.Read(ref users) - (backgroundUse ? 1 : 0) - (knownBackgroundUse ? 1 : 0)
+                    + (nativeUse is { Foreground: true } ? 1 : 0);
+        }
     }
 
     public bool HasBackgroundWork
     {
-        get { lock (nativeActivityGate) return backgroundUse || knownBackgroundUse; }
+        get { lock (nativeActivityGate) return backgroundUse || knownBackgroundUse || nativeUse is { Background: true }; }
     }
     public void PinBackground()
     {
@@ -558,9 +564,10 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
 
     /// <summary>
     /// Operations using the session now: loads, resumes, prompts, opinions, forwarded requests, and
-    /// the agent's requests on their way to a client.
+    /// the agent's requests on their way to a client. Native work holds the
+    /// route even while it has no clients.
     /// </summary>
-    public int Users => Volatile.Read(ref users);
+    public int Users => Volatile.Read(ref users) + (HasNativeWork ? 1 : 0);
 
     public void EnterUse()
     {
@@ -829,10 +836,23 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// </summary>
     public int Asking => Volatile.Read(ref asking);
 
-    public void BeginAsking() { lock (nativeActivityGate) { strictLoadedIdleRoute = null; strictIdleEligible = false; assignmentActivityFence++; Interlocked.Increment(ref asking); } }
-
-    public void EndAsking()
+    public void BeginAsking(JsonRpcConnection? asyncForm = null)
     {
+        lock (nativeActivityGate)
+        {
+            strictLoadedIdleRoute = null;
+            strictIdleEligible = false;
+            assignmentActivityFence++;
+            Interlocked.Increment(ref asking);
+        }
+        if (asyncForm is not null)
+            lock (clientsGate) (asyncForms ??= []).Add(asyncForm);
+    }
+
+    public void EndAsking(JsonRpcConnection? asyncForm = null)
+    {
+        if (asyncForm is not null)
+            lock (clientsGate) asyncForms!.Remove(asyncForm);
         Interlocked.Decrement(ref asking);
         Quieted();
     }
@@ -931,6 +951,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         lock (clientsGate)
         {
             retired = true;
+            native?.StopUnderGate(failed: true);
             clients.Clear();
             attachments.Clear();
             unanswered.Clear();
@@ -1135,7 +1156,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     }
 
     public string SessionId { get; } = sessionId;
-    public SessionJournal Journal { get; } = journal;
+    public SessionJournal Journal => journal ?? throw new InvalidOperationException("The native runtime has no compatibility journal.");
+    internal bool NativeHistoryOnly { get; init; }
     public int PendingRequests => Volatile.Read(ref pendingRequests);
 
     public ClientConnection[] Clients()
@@ -1163,6 +1185,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     {
         lock (clientsGate)
         {
+            if (native is not null) DetachNativeUnderGate(client);
             clients.Remove(client);
             if (attachments.Remove(client)) ClientsChanged();
             unanswered.Remove(client);
@@ -1181,6 +1204,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         lock (clientsGate)
         {
             if (generation is not null && attachments.GetValueOrDefault(client) != generation) return false;
+            if (native is not null) DetachNativeUnderGate(client);
             detached = clients.Remove(client);
             if (attachments.Remove(client)) ClientsChanged();
             unanswered.Remove(client);
@@ -1201,8 +1225,27 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         signal.TrySetResult(); // continuations run outside clientsGate
     }
 
+    // One entry per outstanding async Codex form, under clientsGate. Do
+    // not subtract these from Asking, PendingRequests or the session's uses.
+    // They still pin their host and must reach a real form-capable client.
+    List<JsonRpcConnection>? asyncForms;
+    int pendingAsyncForms; // handlers actually waiting in AskClientsAsync
+
+    bool OnlyAsyncFormsUnderGate(JsonRpcConnection? source) =>
+        source is { IsClosed: false } && asyncForms is { Count: > 0 } forms &&
+        forms.Count == Asking && pendingAsyncForms == PendingRequests && forms.TrueForAll(rpc => rpc == source);
+
+    internal bool QuestionsAllowReplay(JsonRpcConnection? source, NativeStream? previous = null)
+    {
+        lock (clientsGate)
+            return Asking == 0 && PendingRequests == 0 || OnlyAsyncFormsUnderGate(source) &&
+                !HasBackgroundWork && PendingAdapterPrompt is null &&
+                (previous is null || previous is { CurrentUnderGate: true, ExplicitIdle: true, UncertainInput: false, HadActiveReader: true });
+    }
+
     /// <summary>One logical question, with an independent cancellable RPC per recipient.</summary>
-    internal async Task<T> AskClientsAsync<T>(string method, Func<ClientConnection, CancellationToken, Task<T>> ask, CancellationToken ct, string? childId = null)
+    internal async Task<T> AskClientsAsync<T>(string method, Func<ClientConnection, CancellationToken, Task<T>> ask,
+        CancellationToken ct, string? childId = null, bool asyncForm = false)
     {
         var active = new Dictionary<ClientConnection, (object Generation, CancellationTokenSource Stop, Task<T> Answer)>();
         var failed = new Dictionary<ClientConnection, (object Generation, Exception Error)>();
@@ -1217,7 +1260,11 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
 
-        Interlocked.Increment(ref pendingRequests);
+        lock (clientsGate)
+        {
+            Interlocked.Increment(ref pendingRequests);
+            if (asyncForm) pendingAsyncForms++;
+        }
         try
         {
             while (true)
@@ -1232,7 +1279,9 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
                     // A plain client's synthetic decline for a free-text form must
                     // never beat a real form. Use the compatibility path only as a last resort.
                     var native = open.Where(c => c.Accepts(method)).ToArray();
-                    var eligible = native.Length > 0 ? native : open;
+                    // Reopening without form support must not answer an async
+                    // question through the free-text fallback on the user's behalf.
+                    var eligible = native.Length > 0 || asyncForm ? native : open;
                     // Prefer clients that can show the actual child over root-only fallbacks.
                     if (childId is not null)
                     {
@@ -1287,7 +1336,11 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         finally
         {
             foreach (var client in active.Keys.ToArray()) Withdraw(client);
-            Interlocked.Decrement(ref pendingRequests);
+            lock (clientsGate)
+            {
+                if (asyncForm) pendingAsyncForms--;
+                Interlocked.Decrement(ref pendingRequests);
+            }
         }
 
         async Task<T> InvokeAsync(ClientConnection client, CancellationToken token) => await ask(client, token);
@@ -1466,6 +1519,7 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     internal sealed record AdapterPrompt(string PromptId, HostLink Route, V2Insertion Insertion)
     {
         public bool Revoked; // AgentHost route lock, including reopen on the same connection
+        internal Task? NativeTurn { get; init; }
     }
     internal volatile AdapterPrompt? PendingAdapterPrompt;
 
@@ -1848,7 +1902,19 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     /// <param name="HostTurn">The host's number for it, which its <c>_gorynych/turn_ended</c> carries.</param>
     /// <param name="HostId">The host it runs in.</param>
     public sealed record AdoptedTurn(long Key, string? PromptId, string Agent, long? HostTurn, string? HostId = null,
-        string TurnKind = "unknown", string? ReportId = null);
+        string TurnKind = "unknown", string? ReportId = null)
+    {
+        internal JsonRpcConnection? NativeOwner { get; init; }
+
+        internal bool MatchesNativeEnd(string agent, string? hostId, JsonRpcConnection? source, JsonObject report) =>
+            NativeOwner is not null && NativeOwner == source && Agent == agent && HostId == hostId &&
+            PromptId is { Length: > 0 } && PromptId == UpdateMetadata.Text(report["promptId"]) &&
+            report["turn"] is JsonValue turn && turn.TryGetValue<long>(out var n) && n > 0 && HostTurn == n &&
+            (report["result"] is JsonObject ^ report["error"] is JsonObject) &&
+            report["_meta"] is JsonObject meta &&
+            SessionJournal.TryParseHostSeq(UpdateMetadata.Text(meta[GorynychProtocol.MetaHostSeq]),
+                out var producer, out var end) && producer == hostId && end > 0;
+    }
 
     AdoptedTurn? adopted; // under clientsGate
 
@@ -1976,7 +2042,8 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
         lock (clientsGate)
         {
             if (hostSeen.TryGetValue(hostId, out var seen)) return seen;
-            var cursor = Math.Max(Journal.LastHostSeq(hostId), keptCursors.GetValueOrDefault(hostId));
+            var kept = keptCursors.GetValueOrDefault(hostId);
+            var cursor = !NativeHistoryOnly && PendingJournalRepair is null ? Math.Max(Journal.LastHostSeq(hostId), kept) : kept;
             hostSeen[hostId] = cursor;
             return cursor;
         }
@@ -2364,8 +2431,14 @@ internal sealed partial class SessionFeed(string sessionId, SessionJournal journ
     internal async Task DetachV2Async(ClientConnection client, CancellationToken ct)
     {
         await gate.WaitAsync(ct);
-        try { Detach(client, notify: false); }
+        Task drain = Task.CompletedTask;
+        try
+        {
+            if (NativeHistoryOnly) lock (clientsGate) drain = DetachNativeUnderGate(client);
+            Detach(client, notify: false);
+        }
         finally { gate.Release(); }
+        await drain;
     }
 
     async Task<bool> SendV2UpdateAsync(ClientConnection client, JsonObject row, bool history = false, bool snapshot = false,

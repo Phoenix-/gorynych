@@ -90,7 +90,7 @@ public sealed class AdapterHostOptions
 /// With no conductor for a while it exits: at once when idle after <see cref="AdapterHostOptions.OrphanIdle"/>,
 /// else after <see cref="AdapterHostOptions.OrphanBusy"/>, cancelling what still runs.
 /// </summary>
-public sealed class AdapterHost
+public sealed partial class AdapterHost
 {
     static readonly JsonSerializerOptions Wire = AcpJson.TextOptions;
 
@@ -122,6 +122,9 @@ public sealed class AdapterHost
     readonly Dictionary<string, TaskCompletionSource> airTurnEnds = new(StringComparer.Ordinal);
     readonly Dictionary<string, Asked> asked = new(StringComparer.Ordinal);
     readonly HashSet<string> live = new(StringComparer.Ordinal);
+    // Only the conductor's own successful follow request can supply the
+    // workspace of a busy opening. Never take it from adapter metadata.
+    readonly Dictionary<string, string> nativeWorkspaces = new(StringComparer.Ordinal);
     readonly Dictionary<string, SessionConfiguration> configurations = new(StringComparer.Ordinal);
     readonly Dictionary<string, JsonObject> activities = new(StringComparer.Ordinal);
     readonly UpstreamAirTasks? airTasks;
@@ -239,7 +242,7 @@ public sealed class AdapterHost
     {
         lock (state)
         {
-            var dependencies = forwarded.Where(p => p.Value.Method == GorynychProtocol.MethodSteering
+            var dependencies = forwarded.Where(p => p.Value.JournalsSteer
                 && p.Value.SessionId == sessionId).Select(p => p.Key).ToArray();
             if (dependencies.Length == 0) return false;
             var bytes = Encoding.UTF8.GetByteCount(message.ToJsonString());
@@ -279,7 +282,7 @@ public sealed class AdapterHost
         if (own is not null) { own.TrySetResult(message); return; }
         if (!released)
             lock (state)
-                if (forwarded.TryGetValue(key, out var arriving) && arriving.Method == AcpMethods.Agent.SessionPrompt)
+                if (forwarded.TryGetValue(key, out var arriving) && arriving.ExpectsTerminal)
                     arriving.TerminalReceived = true;
         Forwarded? request;
         await sendGate.WaitAsync();
@@ -294,12 +297,12 @@ public sealed class AdapterHost
             {
                 if (stopping.IsCancellationRequested) return;
                 if (!released && forwarded.TryGetValue(key, out var pending)
-                    && pending.Method == AcpMethods.Agent.SessionPrompt && pending.SessionId is { } pendingSession
+                    && pending.ExpectsTerminal && pending.SessionId is { } pendingSession
                     && DeferTerminal(message, key, pendingSession)) return;
                 if (!forwarded.TryGetValue(key, out request)) return;
                 forwarded.Remove(key);
                 Track(request, message);
-                if (request.Method == AcpMethods.Agent.SessionPrompt && request.SessionId is { } sessionId)
+                if (request.ExpectsTerminal && request.SessionId is { } sessionId)
                 {
                     var report = new JsonObject { ["sessionId"] = sessionId, ["turn"] = key };
                     if (request.PromptId is { } promptId) report["promptId"] = promptId;
@@ -321,7 +324,7 @@ public sealed class AdapterHost
                 }
                 // An accepted steer is kept before its answer, like a turn's end: a conductor that
                 // journals it and then goes without recording the reply finds it after its cursor.
-                else if (request.Method == GorynychProtocol.MethodSteering && request.SessionId is { } steered
+                else if (request.JournalsSteer && request.SessionId is { } steered
                     && message["result"] is JsonObject accepted && (string?)accepted["outcome"] is AcpSteering.Injected or AcpSteering.StartedNewTurn)
                 {
                     var report = new JsonObject
@@ -450,7 +453,7 @@ public sealed class AdapterHost
         message["id"] = request.ConductorId.DeepClone();
         var answered = !request.Connection.IsLost && await TryWriteAsync(request.Connection, message);
         if (answered && IdleSupported(request.Connection) &&
-            request.Method == AcpMethods.Agent.SessionPrompt && request.SessionId is { } eligibleSession &&
+            request.ExpectsTerminal && request.SessionId is { } eligibleSession &&
             request.PromptId is { Length: > 0 and <= 256 } eligiblePrompt &&
             Text(message["result"]?["stopReason"]) == "end_turn" &&
             Text(message["result"]?["_meta"]?[GorynychProtocol.MetaHistoryMark]) is { Length: > 0 and <= 256 } nativeTurn)
@@ -466,7 +469,7 @@ public sealed class AdapterHost
             }
             finally { sendGate.Release(); }
         }
-        if (answered && ClaudeObservationSupported(request.Connection) && request.Method == AcpMethods.Agent.SessionPrompt &&
+        if (answered && ClaudeObservationSupported(request.Connection) && request.ExpectsTerminal &&
             request.TurnKind != "report" && request.SessionId is { } observedSession && request.PromptId is { Length: > 0 and <= 256 } observedPrompt &&
             Text(message["result"]?["stopReason"]) == "end_turn")
         {
@@ -483,13 +486,14 @@ public sealed class AdapterHost
             }
             finally { sendGate.Release(); }
         }
-        if (request.Method == GorynychProtocol.MethodSteering) await FlushTerminalsAsync();
+        if (request.JournalsSteer) await FlushTerminalsAsync();
     }
 
     /// <summary>Follows the sessions open in the agent and its prompts. Under <see cref="state"/>.</summary>
     void Track(Forwarded request, JsonObject response)
     {
         var result = response["result"] as JsonObject;
+        if (request.ViewerClose && NativeHostRead.CloseRefused(result)) return;
         if (airTasks is not null && request.SessionId is { } importing && IsHistoryOperation(request.Method))
             airTasks.EndImport(importing);
         switch (request.Method)
@@ -503,7 +507,15 @@ public sealed class AdapterHost
                 break;
             case AcpMethods.Agent.SessionNew when Text(result?["sessionId"]) is { } created:
                 unloaded.Remove(created);
-                live.Add(created);
+                var added = live.Add(created);
+                if (request.Pilot is not null && (!added || !NotePilotResult(request, created, result!)))
+                {
+                    // Without a bounded, unique host opening the conductor
+                    // cannot confirm this creation to its client.
+                    (result?["_meta"] as JsonObject)?.Remove(NativeHostRead.Key);
+                    break;
+                }
+                nativeWorkspaces.Remove(created);
                 Configuration(created).Capture(result);
                 break;
             case AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume when result is not null && request.SessionId is { } opened:
@@ -518,6 +530,9 @@ public sealed class AdapterHost
                 }
                 unloaded.Remove(opened);
                 live.Add(opened);
+                request.Connection.PilotCreations.Remove(opened);
+                if (request.FollowWorkspace is { } cwd) nativeWorkspaces[opened] = cwd;
+                else nativeWorkspaces.Remove(opened);
                 Configuration(opened).Capture(result);
                 break;
             case AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume when result is null && request.SessionId is { } failed && !live.Contains(failed):
@@ -536,6 +551,8 @@ public sealed class AdapterHost
                 break;
             case AcpMethods.Agent.SessionClose or AcpMethods.Agent.SessionDelete when request.SessionId is { } closed:
                 unloaded.Remove(closed);
+                request.Connection.PilotCreations.Remove(closed);
+                nativeWorkspaces.Remove(closed);
                 if (live.Remove(closed) && request.Unload is { } saved && response.ContainsKey("result") &&
                     response["error"] is null) unloaded[closed] = saved;
                 subagents.Forget(closed);
@@ -1020,7 +1037,7 @@ public sealed class AdapterHost
             alone = Stopwatch.GetElapsedTime(aloneSince);
             quiet = Stopwatch.GetElapsedTime(lastOrphanActivity);
             if (alone < (busy ? options.OrphanBusy : options.OrphanIdle) || !busy && quiet < options.OrphanQuietPeriod) return false;
-            running = forwarded.Values.Where(f => f.Method == AcpMethods.Agent.SessionPrompt).Select(f => f.SessionId).OfType<string>()
+            running = forwarded.Values.Where(f => f.ExpectsTerminal).Select(f => f.SessionId).OfType<string>()
                 .Concat(activities.Where(pair => (bool?)pair.Value["agentTurn"] == true).Select(pair => pair.Key)).Distinct().ToList();
             orphanExitCommitted = true;
         }
@@ -1421,12 +1438,71 @@ public sealed class AdapterHost
                     meta[NativeHostRead.Key] is JsonObject read)
                 {
                     var root = Text(read["root"]);
+                    if (root is { Length: > 0 } && read.ContainsKey("relay") && options.Ingress is { } relayIngress)
+                    {
+                        _ = AnswerRelayAsync(connection, id, relayIngress, root, read);
+                        return;
+                    }
+                    var revoke = read.Count == 1 ? NativeHostRead.Id(read["revokeKeys"]) : null;
+                    var keys = read.Count == 2 && read["promptKeys"] is JsonValue flag &&
+                        flag.TryGetValue<bool>(out var askKeys) && askKeys;
+                    var beforeNew = (read.Count == 1 || keys) && read["beforeNew"] is JsonValue before &&
+                        before.TryGetValue<bool>(out var requested) && requested;
                     bool allowed;
                     lock (state) allowed = current == connection && !connection.IsLost &&
-                        root is { Length: > 0 } && live.Contains(root) && subagents.RootOf(root) is null;
-                    var reply = allowed && options.Ingress is { } ingress
-                        ? NativeHostRead.Reply(ingress, root!, read) : new JsonObject();
+                        (beforeNew || revoke is not null || root is { Length: > 0 } && live.Contains(root) && subagents.RootOf(root) is null);
+                    var reply = new JsonObject();
+                    Task<bool>? changed = null;
+                    if (allowed && options.Ingress is { } ingress)
+                    {
+                        if (revoke is { } rejected) ingress.RevokeNewKeys(connection.Lost.Token, rejected);
+                        else if (beforeNew && keys)
+                        {
+                            lock (state)
+                                if (current == connection && live.Count == 0 && unloaded.Count == 0 &&
+                                    options.Adapter is "codex-acp" or "claude-acp" &&
+                                    UpstreamV2Projection.ReportsPromptAcceptance(initialize?["_meta"]))
+                                    reply = NativeHostRead.NewBoundary(ingress, connection.Lost.Token);
+                        }
+                        else if (read.Count == 2 && Text(read["publishPilot"]) is { } scope && root is not null)
+                        {
+                            if (PublishPilot(connection, root, scope, ingress)) reply = NativeHostRead.PilotPublished();
+                        }
+                        else if (beforeNew) reply = NativeHostRead.NewBoundary(ingress);
+                        else if (read.ContainsKey("retakeBackground"))
+                        {
+                            if (read["retakeBackground"] is JsonValue bg && bg.TryGetValue<bool>(out var requestedWork) && requestedWork)
+                            {
+                                if (read.Count == 2 && connection.ReturnedBackgrounds.TryGetValue(root!, out var previous))
+                                    reply = NativeHostRead.RetakeReply(ingress, previous);
+                                else if (read.Count == 3 && Text(read["neighbor"]) is { } busy &&
+                                    ReturnedPilotTab(connection, ingress, root!, busy) is { } tab)
+                                    reply = NativeHostRead.RetakeReply(ingress, tab);
+                            }
+                        }
+                        else if (read.ContainsKey("retake"))
+                        {
+                            NativeIngress.Cursor? input = null;
+                            var neighbor = Text(read["neighbor"]);
+                            lock (state)
+                                if (current == connection && !connection.IsLost && read.Count == (neighbor is null ? 3 : 4) &&
+                                    read["turn"] is JsonValue t && t.TryGetValue<long>(out var turn) &&
+                                    forwarded.TryGetValue(turn, out var f) && f.ExpectsTerminal &&
+                                    f.SessionId == (neighbor ?? root) && f.PromptId is { Length: > 0 } idOfPrompt &&
+                                    Text(read["retake"]) == idOfPrompt && f.Connection.IsLost && f.NativeInput is { } cursor)
+                                {
+                                    if (neighbor is null) input = cursor;
+                                    else if (neighbor != root && connection.ReturnedTabs.TryGetValue(root!, out var tab) &&
+                                        cursor.Connection == tab.Connection) input = tab;
+                                }
+                            if (input is { } previous) reply = NativeHostRead.RetakeReply(ingress, previous);
+                        }
+                        else if (read.ContainsKey("authorizeKey") || read.ContainsKey("activateKeys"))
+                            reply = NativeHostRead.KeyControl(ingress, connection.Lost.Token, root!, read);
+                        else reply = NativeHostRead.Reply(ingress, root!, read, out changed, connection.Lost.Token);
+                    }
                     await TryWriteAsync(connection, Response(id, reply));
+                    if (changed is not null) _ = AnnounceNativeChangeAsync(connection, root!, changed);
                     return;
                 }
                 await TryWriteAsync(connection, Response(id, Report()));
@@ -1444,6 +1520,8 @@ public sealed class AdapterHost
         long key = 0;
         var @params = message["params"] as JsonObject;
         var sessionId = observationSession ?? Text(@params?["sessionId"]);
+        var viewerClose = options.Ingress is not null && method == AcpMethods.Agent.SessionClose &&
+            @params?["_meta"] is JsonObject closing && closing.ContainsKey(NativeHostRead.Key);
         (long, string)? unload = null;
         if (method == AcpMethods.Agent.SessionClose && @params?["_meta"] is JsonObject close &&
             close.Remove(GorynychProtocol.MetaHost, out var stamp))
@@ -1474,6 +1552,21 @@ public sealed class AdapterHost
               try
               {
                 if (stopping.IsCancellationRequested) throw new InvalidOperationException("The host is stopping");
+                var nativeSteer = method == GorynychProtocol.MethodSteering && options.Ingress is not null &&
+                    @params?["_meta"] is JsonObject steerMeta && steerMeta.ContainsKey(NativeHostRead.Key);
+                if (nativeSteer && (current != connection || connection.IsLost || sessionId is null ||
+                    !live.Contains(sessionId) || subagents.RootOf(sessionId) is not null))
+                    throw new InvalidOperationException("The native turn is no longer available.");
+                var receiptOnly = false;
+                if (method == AcpMethods.Agent.SessionPrompt && options.Ingress is { } retained && @params is not null &&
+                    (@params.ContainsKey("idempotencyKey") || @params["_meta"] is JsonObject inputMeta &&
+                        inputMeta[NativeHostRead.Key] is JsonObject guard && guard.ContainsKey("keyPermit")))
+                {
+                    if (current != connection || sessionId is null || !live.Contains(sessionId) ||
+                        !NativeHostRead.TakeKeyWrite(retained, connection.Lost.Token, sessionId, @params))
+                        throw new InvalidOperationException("The private prompt permission is missing or stale.");
+                    receiptOnly = true;
+                }
                 var history = IsHistoryOperation(method);
                 long? idleAdmission = null;
                 if (idleAdmissionGate && sessionId is not null && (sharedIdleAdmission || claudeInputAdmission))
@@ -1523,6 +1616,18 @@ public sealed class AdapterHost
                 {
                 Connection = connection, ConductorId = id.DeepClone(), Method = method, SessionId = sessionId, IdleAdmission = idleAdmission,
                 Unload = unload,
+                Pilot = options.Ingress is not null && method == AcpMethods.Agent.SessionNew ? TakePilotStart(@params) : null,
+                ReceiptOnly = receiptOnly,
+                JournalsSteer = method == GorynychProtocol.MethodSteering && !nativeSteer,
+                ViewerClose = viewerClose,
+                FollowWorkspace = options.Ingress is not null &&
+                    method is AcpMethods.Agent.SessionLoad or AcpMethods.Agent.SessionResume &&
+                    @params?["_meta"] is JsonObject follow &&
+                    (Text(follow[NativeHostRead.Key]) == "follow" || NativeHostRead.RelayId(follow[NativeHostRead.Key]) is not null) &&
+                    Text(@params["cwd"]) is { } cwd && Path.IsPathFullyQualified(cwd) ? cwd : null,
+                NativeInput = options.Ingress is not null && !receiptOnly && sessionId is not null &&
+                    method == AcpMethods.Agent.SessionPrompt && @params?["_meta"] is JsonObject inputOptions
+                    ? NativeHostRead.InputCursor(inputOptions[NativeHostRead.Key], sessionId) : null,
                 ClaudeObservationAdmission = observationAdmission,
                 ClaudeObservationEpoch = observationCapabilityEpoch ?? connection.ClaudeObservationEpoch, PeerRoute = peerRoute, PromptId = observationPrompt ?? Text(@params?["_meta"]?[GorynychProtocol.MetaPromptId]), ReportId = reportId, Capture = capture, RequireBoundCapture = requireBoundCapture,
                 NoteStatusReport = noteStatusReport, NoteAttempt = noteAttempt, NoteDigest = noteDigest,
@@ -1535,7 +1640,7 @@ public sealed class AdapterHost
                 MessageId = method == GorynychProtocol.MethodSteering ? Text(@params?["_meta"]?[GorynychProtocol.MetaMessageId]) : null,
                 SteerOrigin = method == GorynychProtocol.MethodSteering ? Text(@params?["_meta"]?[GorynychProtocol.MetaSteerOrigin]) : null,
                 SteerMailboxMeta = method == GorynychProtocol.MethodSteering ? @params?["_meta"]?["gorynych/steerMailboxMeta"]?.DeepClone() as JsonObject : null,
-                Prompt = method == GorynychProtocol.MethodSteering ? @params?["prompt"]?.DeepClone() as JsonArray : null,
+                Prompt = method == GorynychProtocol.MethodSteering && !nativeSteer ? @params?["prompt"]?.DeepClone() as JsonArray : null,
                 };
               }
               catch
@@ -1571,7 +1676,7 @@ public sealed class AdapterHost
         if (method == AcpMethods.Agent.SessionClose && sessionId is not null)
         {
             // Order a successful close write before any resulting native end notification.
-            var native = CapturedNativeTurn(sessionId);
+            var native = viewerClose ? null : CapturedNativeTurn(sessionId);
             await WriteToAgentAsync(message, () => MarkNativeCancel(native, "service"), ordered: true);
         }
         else await WriteToAgentAsync(message);
@@ -1806,12 +1911,26 @@ public sealed class AdapterHost
             foreach (var (id, saved) in unloaded)
                 if (!buffered.Contains(id) && dropped.GetValueOrDefault(id) == saved.Through)
                     checks[id] = new JsonObject { ["through"] = saved.Through, ["sha256"] = saved.Digest };
+            var host = new JsonObject { ["unloaded"] = checks };
+            ReportPilot(host);
+            // Classify the exact set counted in this report under the same lock.
+            // Keep the full request count for shutdown and unload guards.
+            if (options.Ingress is not null && asked.Count > 0 && asked.Values.All(q =>
+                    q.Message["params"] is JsonObject p &&
+                    NativeHostRead.IsAsyncForm(options.Adapter, UpdateMetadata.Text(q.Message["method"]), p)))
+                host["onlyAsyncForms"] = true;
+            if (nativeWorkspaces.Count != 0)
+            {
+                var folders = new JsonObject();
+                foreach (var (id, cwd) in nativeWorkspaces) folders[id] = cwd;
+                host["nativeWorkspaces"] = folders;
+            }
             return new JsonObject
             {
                 ["sessions"] = new JsonArray(live.Select(s => (JsonNode)s).ToArray()),
                 ["sessionStates"] = SessionConfigurations(),
                 ["sessionActivities"] = SessionActivities(),
-                ["turns"] = new JsonArray(forwarded.Where(f => f.Value.Method == AcpMethods.Agent.SessionPrompt && f.Value.SessionId is not null)
+                ["turns"] = new JsonArray(forwarded.Where(f => f.Value.ExpectsTerminal && f.Value.SessionId is not null)
                     .Select(f => (JsonNode)new JsonObject { ["sessionId"] = f.Value.SessionId, ["turn"] = f.Key, ["promptId"] = f.Value.PromptId,
                         ["_meta"] = new JsonObject { [GorynychProtocol.MetaReportId] = f.Value.ReportId,
                             [GorynychProtocol.MetaHostTurnKind] = f.Value.TurnKind,
@@ -1821,7 +1940,7 @@ public sealed class AdapterHost
                 ["_meta"] = new JsonObject
                 {
                     [GorynychProtocol.CapHostReportNote] = new JsonObject { ["failure"] = noteReceiptFailure },
-                    [GorynychProtocol.MetaHost] = new JsonObject { ["unloaded"] = checks },
+                    [GorynychProtocol.MetaHost] = host,
                 },
                 ["seq"] = seq,
             };
@@ -1855,6 +1974,15 @@ public sealed class AdapterHost
             JsonObject snapshot;
             lock (state) snapshot = new JsonObject { ["sessionStates"] = SessionConfigurations(), ["sessionActivities"] = SessionActivities(),
                 ["_meta"] = new JsonObject { [GorynychProtocol.CapHostReportNote] = new JsonObject { ["failure"] = noteReceiptFailure } } };
+            // Bind a possible background retake to this connection's
+            // actual replay, before any client of the new service can open.
+            if (options.Ingress is { } ingress)
+                foreach (var prior in ingress.CompletedBoundaries())
+                {
+                    if (NativeHostRead.HasBackground(snapshot["sessionActivities"]?[prior.Root]))
+                        connection.ReturnedBackgrounds.Add(prior.Root, prior);
+                    else connection.ReturnedTabs.Add(prior.Root, prior);
+                }
             if (!await TryWriteAsync(connection, Notification(GorynychProtocol.MethodHostState, snapshot)))
                 throw new IOException("the connection went");
             current = connection;
@@ -1886,6 +2014,19 @@ public sealed class AdapterHost
         {
             sendGate.Release();
         }
+    }
+
+    // A one-shot wakeup carries no updates or authority. The conductor
+    // fetches the next range using the cursor it actually consumed.
+    async Task AnnounceNativeChangeAsync(Connection connection, string root, Task<bool> signal)
+    {
+        try
+        {
+            if (await signal.WaitAsync(connection.Lost.Token))
+                await TryWriteAsync(connection, Notification(GorynychProtocol.MethodHostState, NativeHostRead.Change(root)));
+        }
+        catch (OperationCanceledException) when (connection.IsLost) { }
+        finally { options.Ingress!.Disarm(root, signal); }
     }
 
     async Task LostAsync(Connection connection)
@@ -2049,6 +2190,16 @@ public sealed class AdapterHost
         public required Connection Connection { get; init; }
         public required JsonNode ConductorId { get; init; }
         public required string Method { get; init; }
+        // A delegated v2 prompt reply reports insertion or a retained ID.
+        // Its lifetime says nothing about the foreground turn.
+        public bool ReceiptOnly { get; init; }
+        // Only a journalled turn needs a synthetic acceptance before its terminal.
+        public bool JournalsSteer { get; init; }
+        public bool ViewerClose { get; init; }
+        public PilotStart? Pilot { get; init; }
+        public string? FollowWorkspace { get; init; }
+        public NativeIngress.Cursor? NativeInput { get; init; }
+        public bool ExpectsTerminal => Method == AcpMethods.Agent.SessionPrompt && !ReceiptOnly;
         public string? SessionId { get; init; }
         public string? PromptId { get; init; }
         public long? IdleAdmission { get; init; }
@@ -2106,6 +2257,9 @@ public sealed class AdapterHost
         public long NextAsk;
         public bool AcceptsIdle;
         public bool WantsShadow;
+        public readonly Dictionary<string, PilotAnswer> PilotCreations = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, NativeIngress.Cursor> ReturnedTabs = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, NativeIngress.Cursor> ReturnedBackgrounds = new(StringComparer.Ordinal);
         public bool AcceptsClaudeObservation;
         public long ClaudeObservationEpoch;
         public bool IsLost => Lost.IsCancellationRequested;

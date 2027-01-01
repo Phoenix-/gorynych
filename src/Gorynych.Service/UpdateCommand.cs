@@ -136,6 +136,8 @@ internal static class UpdateCommand
             }
             try
             {
+                if (OperatingSystem.IsWindows() && hooks is null && status is { Hosts: true })
+                    RememberNativeHosts(status.Status, dataDirectory);
                 return await ApplyAsync(plan, pipe, dataDirectory, hooks, ct);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or PackageException)
@@ -430,6 +432,27 @@ internal static class UpdateCommand
         try { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         return ok;
+    }
+
+    // Bootstrap the first update from a Windows native service that has
+    // mutexes but predates the empty host lock files. Do not copy any
+    // session identifiers, adapter options or prompts out of status.
+    internal static void RememberNativeHosts(JsonObject status, string dataDirectory)
+    {
+        if (status["_meta"]?["gorynych/nativeSessions"] is not JsonObject) return;
+        if (!SameDirectory((string?)status["dataDirectory"], dataDirectory))
+            throw new PackageException("use --data with the running native service's data directory");
+        foreach (var agent in (status["agents"] as JsonArray ?? []).OfType<JsonObject>())
+        {
+            var name = (string?)agent["name"];
+            if (name is not ("codex-acp" or "claude-acp")) continue;
+            foreach (var host in (agent["hosts"] as JsonArray ?? []).OfType<JsonObject>())
+            {
+                if (host["slot"] is not JsonValue value || !value.TryGetValue<string>(out var slot))
+                    throw new PackageException("missing slot in the native host inventory");
+                HostNames.RememberNativeSlot(dataDirectory, name, slot);
+            }
+        }
     }
 
     static async Task<ActivationResult> ActivateAsync(UpdatePlan plan, string pipe, string dataDirectory, CancellationToken ct)

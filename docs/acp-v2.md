@@ -203,7 +203,7 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      An inserted prompt remains part of the cancelled turn. The on-disk writer stays v1.
 
      **Steering follows the negotiated capability.** The bundled Claude ACP
-     0.119.2-gorynych.2 advertises `_meta.steering.supported` on v2. The service
+     0.120.1-gorynych.1 advertises `_meta.steering.supported` on v2. The service
      forwards `_session/steering` with `idleBehavior: "promptRequired"` so a late
      steer cannot start a turn. On connections without this extension (including
      Claude ACP 0.115.0 on v2), steering stays unavailable and mail uses the queue.
@@ -238,7 +238,8 @@ Each step is a separate PR, mergeable alone, and leaves v1 clients unchanged.
      current child and background state again after its load or resume answer.
      Codex ACP 2.13.0 retains [insert-only steering](https://github.com/agentclientprotocol/codex-acp/blob/v2.13.0/docs/steering.md)
      through its advertised `_session/steering` extension with `idleBehavior: "promptRequired"`.
-     For Codex ACP v2 the bridge offers `capabilities._meta["gorynych/steeringMessageId"]: true`
+     For Codex ACP v2 and for Claude ACP v2 on the native path, the bridge
+     offers `capabilities._meta["gorynych/steeringMessageId"]: true`
      and checks for the same flag in the initialize result's top-level `_meta`.
      When negotiated, an `injected` reply carries the native user message ID in
      `_meta["gorynych/steeringMessageId"]`. The bridge maps it to the conductor's

@@ -249,7 +249,9 @@ internal sealed partial class SqliteSessionBackend(string path)
             cmd.Parameters.AddWithValue("$deleted", record.Deleted ? 1 : 0);
             cmd.Parameters.AddWithValue("$archived", record.Archived ? 1 : 0);
             cmd.Parameters.AddWithValue("$json", json.ToJsonString(AcpJson.TextOptions));
-            cmd.ExecuteNonQuery();
+            // The commit marker alone cannot confirm a skipped checkpoint row.
+            if (cmd.ExecuteNonQuery() != 1 && record.JournalCheckpoint is not null)
+                throw new IOException("Session checkpoint was not saved");
         }
         var state = record.SpawnAssignment;
         string? existing;
